@@ -5,7 +5,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
-from ytmusicfs.yt_dlp_utils import MAX_UNPRODUCTIVE_QUALITY_RETRIES, YTDLPUtils
+from ytmusicfs.yt_dlp_utils import (
+    MAX_UNPRODUCTIVE_QUALITY_RETRIES,
+    YTDLPUtils,
+    _detect_js_runtimes,
+)
 
 
 class TestYTDLPUtils(unittest.TestCase):
@@ -26,6 +30,17 @@ class TestYTDLPUtils(unittest.TestCase):
             cookies if cookies is not None else default_cookies
         )
         return ydl
+
+    def test_detect_js_runtimes_uses_only_executables_on_path(self):
+        binaries = {"node": "/fixture/node", "qjs": "/fixture/qjs"}
+
+        with patch("ytmusicfs.yt_dlp_utils.shutil.which", side_effect=binaries.get):
+            runtimes = _detect_js_runtimes()
+
+        self.assertEqual(
+            runtimes,
+            {"node": {"path": "/fixture/node"}, "quickjs": {"path": "/fixture/qjs"}},
+        )
 
     @patch("ytmusicfs.yt_dlp_utils.YoutubeDL")
     def test_playlist_extraction_retries_known_partial_results(self, mock_youtube_dl):

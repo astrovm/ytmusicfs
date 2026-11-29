@@ -1359,6 +1359,7 @@ class TestContentFetcherRegistryStartup(unittest.TestCase):
                 "Mix": {"playlistId": "PL1"},
                 "NoId": {},
                 "Broken": "not a dict",
+                "Later": {"playlistId": "PL2"},
             },
             "/albums": {"Alb": {"browseId": "MPREb_1"}, "Legacy": {"id": "MPREb_2"}},
         }
@@ -1371,6 +1372,7 @@ class TestContentFetcherRegistryStartup(unittest.TestCase):
         self.assertEqual(fetcher.get_playlist_id_from_name("Alb", "album"), "MPREb_1")
         self.assertIsNone(fetcher.get_playlist_id_from_name("NoId"))
         self.assertIsNone(fetcher.get_playlist_id_from_name("Broken"))
+        self.assertEqual(fetcher.get_playlist_id_from_name("Later", "playlist"), "PL2")
         self.assertIsNone(fetcher.get_playlist_id_from_name("."))
         self.assertIsNone(fetcher.get_playlist_id_from_name(".."))
         self.assertEqual(
@@ -1419,6 +1421,9 @@ class TestContentFetcherRegistryStartup(unittest.TestCase):
         }.get
         fetcher = build_fetcher(self.cache, self.client)
 
+        self.assertTrue(fetcher.registry_loaded_from_cache)
+        self.client.get_library_playlists.assert_not_called()
+
         with patch.object(
             fetcher, "_set_playlist_registry", wraps=fetcher._set_playlist_registry
         ) as rebuild:
@@ -1462,6 +1467,27 @@ class TestContentFetcherRegistryStartup(unittest.TestCase):
             fetcher.get_playlist_entry_from_path("/albums/Old"), cached_album
         )
         self.assertIsNone(fetcher.get_playlist_entry_from_path("/playlists/New"))
+
+    def test_registry_retention_does_not_count_the_builtin_liked_songs_path(self):
+        cached = [
+            {
+                "name": f"P{i}",
+                "id": f"PL{i}",
+                "type": "playlist",
+                "path": f"/playlists/P{i}",
+            }
+            for i in range(4)
+        ]
+        self.cache.get.return_value = [SAVED_REGISTRY[0], *cached]
+        fetcher = build_fetcher(self.cache, self.client)
+        self.client.get_library_playlists.return_value = [
+            {"title": entry["name"], "playlistId": entry["id"]} for entry in cached[:3]
+        ] + [{"title": "New", "playlistId": "PLnew"}]
+
+        fetcher.refresh_library_roots()
+
+        self.cache.set.assert_not_called()
+        self.assertEqual(fetcher.get_playlist_id_from_name("P3"), "PL3")
 
     def test_registry_accepts_four_of_five_cached_entries(self):
         playlists = [
