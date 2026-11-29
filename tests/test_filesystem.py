@@ -696,6 +696,10 @@ class TestYouTubeMusicFS(YouTubeMusicFSTestCase):
         self.assertEqual(attrs["st_nlink"], 2)
         self.assertEqual(attrs["st_size"], 4096)
         self.mock_router.validate_path.assert_called_once_with("/playlists/my_playlist")
+        self.assertEqual(
+            self.mock_cache.get_directory_listing_with_attrs.call_args,
+            call("/playlists"),
+        )
         self.mock_cache.update_file_attrs_in_parent_dir.assert_not_called()
         self.assertNotIn(
             call("/playlists/my_playlist", is_directory=True),
@@ -1070,13 +1074,31 @@ class TestYouTubeMusicFS(YouTubeMusicFSTestCase):
         self.assertIsNone(self.fs.hot_paths["/albums/LP"].video_id)
 
     def test_mkdir_and_rmdir_are_not_permitted(self):
-        for operation in (
-            lambda: self.fs.mkdir("/playlists/new", 0o755),
-            lambda: self.fs.rmdir("/playlists/old"),
+        for operation, reason in (
+            (
+                lambda: self.fs.mkdir("/playlists/new", 0o755),
+                "Directory creation not supported",
+            ),
+            (
+                lambda: self.fs.rmdir("/playlists/old"),
+                "Directory removal not supported",
+            ),
         ):
             with self.assertRaises(OSError) as cm:
                 operation()
             self.assertEqual(cm.exception.errno, errno.EPERM)
+            self.assertEqual(cm.exception.strerror, reason)
+
+    def test_mount_publishes_each_static_library_directory(self):
+        self.assertEqual(
+            self.mock_cache.mark_valid.call_args_list,
+            [
+                call("/", is_directory=True),
+                call("/playlists", is_directory=True),
+                call("/albums", is_directory=True),
+                call("/liked_songs", is_directory=True),
+            ],
+        )
 
     def test_destroy_releases_resources_even_when_each_step_fails(self):
         self.mock_yt_dlp_utils.cleanup.side_effect = RuntimeError("a")
@@ -1145,6 +1167,29 @@ class TestYouTubeMusicFSUnlistedPaths(YouTubeMusicFSTestCase):
             self.assertEqual(self.fs._resolve_video_id(self.PATH), "vid123")
 
         readdir.assert_called_once_with("/playlists/Mix")
+        self.assertEqual(
+            self.mock_metadata.get_video_id.call_args_list, [call(self.PATH)] * 2
+        )
+
+    def test_open_uses_the_video_id_published_during_the_first_parent_listing(self):
+        parent = "/playlists/Mix"
+        self.mock_router.validate_path.return_value = True
+        self.mock_metadata.get_video_id.side_effect = OSError(errno.ENOENT, "missing")
+        self.mock_file_handler.open.return_value = 9
+
+        def list_parent(path):
+            self.assertEqual(path, parent)
+            self.fs._update_hot_metadata(
+                parent, {"Artist - Song.m4a": {"videoId": "newly-listed"}}
+            )
+            return [".", "..", "Artist - Song.m4a"]
+
+        with patch.object(self.fs, "readdir", side_effect=list_parent) as readdir:
+            self.assertEqual(self.fs.open(self.PATH, os.O_RDONLY), 9)
+
+        readdir.assert_called_once_with(parent)
+        self.mock_metadata.get_video_id.assert_called_once_with(self.PATH)
+        self.mock_file_handler.open.assert_called_once_with(self.PATH, "newly-listed")
 
     def test_resolve_video_id_raises_when_folder_was_already_listed(self):
         self.mock_cache.get_directory_listing_with_attrs.return_value = {}
@@ -1194,6 +1239,9 @@ class TestYouTubeMusicFSOpen(YouTubeMusicFSTestCase):
         self.assertEqual(file_handle, 42)
         self.mock_file_handler.open.assert_called_once_with(file_path, "dQw4w9WgXcQ")
         self.mock_cache.mark_valid.assert_any_call(file_path, is_directory=False)
+        self.mock_cache.get_entry_type.assert_called_once_with(file_path)
+        self.mock_router.validate_path.assert_called_once_with(file_path)
+        self.mock_metadata.get_video_id.assert_called_once_with(file_path)
 
     def test_open_uses_hot_video_id_without_validating_path(self):
         path = "/liked_songs/a.m4a"
@@ -1216,6 +1264,7 @@ class TestYouTubeMusicFSOpen(YouTubeMusicFSTestCase):
             self.fs.open(path, os.O_RDONLY)
 
         self.assertEqual(cm.exception.errno, errno.ENOENT)
+        self.assertIsNone(cm.exception.__cause__)
         self.mock_file_handler.open.assert_not_called()
         self.mock_cache.is_track_unavailable.assert_called_once_with("hot1")
 
@@ -1227,6 +1276,7 @@ class TestYouTubeMusicFSOpen(YouTubeMusicFSTestCase):
             self.fs.open(file_path, os.O_RDONLY)
 
         self.assertEqual(cm.exception.errno, errno.ENOENT)
+        self.assertIsNone(cm.exception.__cause__)
         self.mock_cache.is_path_unavailable.assert_called_once_with(file_path)
         self.mock_router.validate_path.assert_not_called()
         self.mock_file_handler.open.assert_not_called()
@@ -1246,6 +1296,7 @@ class TestYouTubeMusicFSOpen(YouTubeMusicFSTestCase):
             self.fs.open("/liked_songs/missing.m4a", os.O_RDONLY)
 
         self.assertEqual(cm.exception.errno, errno.ENOENT)
+        self.assertIsNone(cm.exception.__cause__)
         self.mock_file_handler.open.assert_not_called()
 
     def test_open_without_resolvable_video_id_raises_enoent(self):
@@ -1261,6 +1312,7 @@ class TestYouTubeMusicFSOpen(YouTubeMusicFSTestCase):
                 with self.assertRaises(FuseOSError) as cm:
                     self.fs.open("/liked_songs/a.m4a", os.O_RDONLY)
                 self.assertEqual(cm.exception.errno, errno.ENOENT)
+                self.assertIs(cm.exception.__cause__, lookup.get("side_effect"))
         self.mock_file_handler.open.assert_not_called()
 
     def test_open_unexpected_error_raises_enoent(self):
@@ -1804,6 +1856,7 @@ class TestYouTubeMusicFSBackgroundWork(YouTubeMusicFSTestCase):
 
     def test_automatic_refresh_prefetches_after_liked_songs(self):
         self.fs.last_fs_activity = 92.75
+        self.fs.refresh_state["running"] = True
 
         def wait_for_quiet(seconds):
             self.assertEqual(seconds, 15)
@@ -1912,9 +1965,10 @@ class TestYouTubeMusicFSBackgroundWork(YouTubeMusicFSTestCase):
 
         with patch.object(
             self.fs, "_sleep_refresh_delay", side_effect=[True, True, False]
-        ):
+        ) as delay:
             self.fs._automatic_refresh_after_mount()
 
+        self.assertEqual(delay.call_args_list, [call(15), call(5), call(5)])
         self.assertEqual(self.refresh_state()["backoffs"], 2)
         self.mock_fetcher.refresh_liked_songs_automatic.assert_not_called()
 
@@ -1940,6 +1994,7 @@ class TestYouTubeMusicFSBackgroundWork(YouTubeMusicFSTestCase):
         )
 
         with (
+            patch("ytmusicfs.filesystem.time.time", return_value=123.0),
             patch.object(self.fs, "_sleep_refresh_delay", return_value=True),
             patch.object(self.fs, "_prefetch_playlist_album_contents") as prefetch,
         ):
@@ -1949,7 +2004,8 @@ class TestYouTubeMusicFSBackgroundWork(YouTubeMusicFSTestCase):
         state = self.refresh_state()
         self.assertEqual(state["last_result"], "failed: quota")
         self.assertEqual(state["phase"], "idle")
-        self.assertFalse(state["running"])
+        self.assertIs(state["running"], False)
+        self.assertEqual(state["last_finished"], 123)
 
     def test_sleep_refresh_delay_sleeps_each_second_until_shutdown(self):
         with patch("ytmusicfs.filesystem.time.sleep") as sleep:

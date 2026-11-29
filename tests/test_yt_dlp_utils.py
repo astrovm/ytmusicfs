@@ -686,7 +686,15 @@ class TestYTDLPUtils(unittest.TestCase):
         failing.extract_info.side_effect = RuntimeError("redirect failed")
         cases = [
             ("error", failing),
-            ("not a redirect", self._ydl({"_type": "playlist"})),
+            (
+                "not a redirect",
+                self._ydl(
+                    {
+                        "_type": "playlist",
+                        "url": "https://music.youtube.com/playlist?list=OLAK5uy_wrong",
+                    }
+                ),
+            ),
             ("non-string url", self._ydl({"_type": "url", "url": 5})),
             ("url without OLAK list", self._ydl({"_type": "url", "url": "x?y=1"})),
             ("empty info", self._ydl({})),
@@ -701,6 +709,23 @@ class TestYTDLPUtils(unittest.TestCase):
                 self.assertEqual(
                     utils._playlist_url("MPREb_album", "brave"), browse_url
                 )
+
+    @patch("ytmusicfs.yt_dlp_utils.YoutubeDL")
+    def test_playlist_extraction_ignores_a_nonmapping_adapter_result(self, ydl_class):
+        ydl_class.return_value.__enter__.side_effect = [
+            self._ydl(),
+            self._ydl("error text mentions entries but is not a playlist"),
+        ]
+        utils = self._utils()
+
+        self.assertEqual(utils.extract_playlist_content("LM", 20, "brave"), [])
+        self.assertIsNone(utils.get_last_playlist_total_count("LM"))
+
+    def test_playlist_count_rejects_a_noninteger_cached_value(self):
+        utils = self._utils()
+        utils._playlist_total_counts["LM"] = "12"
+
+        self.assertIsNone(utils.get_last_playlist_total_count("LM"))
 
     @patch("ytmusicfs.yt_dlp_utils.YoutubeDL")
     def test_stream_extraction_raises_when_info_is_missing(self, mock_youtube_dl):

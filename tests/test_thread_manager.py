@@ -67,12 +67,14 @@ class TestThreadManager:
         assert pool._thread_name_prefix == "mine"
 
     def test_get_pool_replaces_pool_that_was_shut_down(self, manager):
-        old_pool = manager.get_pool("api")
+        old_pool = manager.get_pool("io")
         old_pool.shutdown(wait=True)
 
-        new_pool = manager.get_pool("api")
+        new_pool = manager.get_pool("io")
 
         assert new_pool is not old_pool
+        assert new_pool._max_workers == 8
+        assert new_pool._thread_name_prefix == "io_pool"
         assert new_pool.submit(lambda: 5).result(timeout=1) == 5
 
     def test_submit_task_runs_function_and_tracks_completion(self, manager):
@@ -82,6 +84,31 @@ class TestThreadManager:
         deadline = time.monotonic() + 1
         while manager.get_active_tasks() and time.monotonic() < deadline:
             time.sleep(0.001)
+        assert manager.get_active_tasks() == 0
+
+    def test_submit_task_counts_work_in_two_pools_until_both_finish(self, manager):
+        release = threading.Event()
+        started = [threading.Event(), threading.Event()]
+        finished = [threading.Event(), threading.Event()]
+
+        def wait_for_release(event):
+            event.set()
+            return release.wait(5)
+
+        futures = [
+            manager.submit_task(pool, wait_for_release, event)
+            for pool, event in zip(("io", "api"), started, strict=True)
+        ]
+        for future, completed in zip(futures, finished, strict=True):
+            future.add_done_callback(lambda _, event=completed: event.set())
+        try:
+            assert all(event.wait(5) for event in started)
+            assert manager.get_active_tasks() == 2
+        finally:
+            release.set()
+            assert all(future.result(timeout=5) for future in futures)
+            assert all(event.wait(5) for event in finished)
+
         assert manager.get_active_tasks() == 0
 
     def test_submit_task_logs_task_exceptions(self, manager):
@@ -233,3 +260,10 @@ class TestThreadManager:
         manager.__del__()
 
         manager.logger.info.assert_not_called()
+
+    def test_destructor_does_not_leak_shutdown_errors_or_ask_to_wait(self, manager):
+        shutdown_error = RuntimeError("pool unavailable during cleanup")
+        with patch.object(manager, "shutdown", side_effect=shutdown_error) as shutdown:
+            manager.__del__()
+
+        shutdown.assert_called_once_with(wait=False)
