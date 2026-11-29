@@ -942,14 +942,18 @@ class TestDownloader(unittest.TestCase):
 
     def test_validate_file_format_uses_only_the_header_for_standard_m4a(self):
         self.audio_path.write_bytes(self.VALID_M4A)
-        with self.audio_path.open("rb") as audio:
-            source = Mock(wraps=audio)
+        # Eight bytes are enough to identify a short read; trailing header
+        # bytes must not change which part of the box identifies the format.
+        for header in (self.VALID_M4A[:8], self.VALID_M4A[:12]):
+            source = Mock()
+            source.read.return_value = header
             context = MagicMock()
             context.__enter__.return_value = source
             with patch("ytmusicfs.downloader.open", return_value=context):
                 self.assertTrue(self.downloader._validate_file_format(self.audio_path))
 
-        source.read.assert_called_once_with(12)
+            source.read.assert_called_once_with(12)
+            source.seek.assert_not_called()
 
     def test_validate_file_format_returns_false_on_read_error(self):
         self.audio_path.write_bytes(self.VALID_M4A)

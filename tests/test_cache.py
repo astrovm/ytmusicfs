@@ -152,22 +152,33 @@ class TestCacheManager(unittest.TestCase):
         self.assertEqual(self.cache.stats["db_hits"], 1)
         self.assertEqual(self.cache.get("key"), {"name": "Test", "id": 123})
         self.assertEqual(self.cache.stats["hits"], 1)
+        self.assertEqual(self.cache.get("key"), {"name": "Test", "id": 123})
+        self.assertEqual(self.cache.stats["hits"], 2)
+        self.cache.hotcache.clear()
+        self.assertEqual(self.cache.get("key"), {"name": "Test", "id": 123})
+        self.assertEqual(self.cache.stats["db_hits"], 2)
 
     def test_get_returns_none_for_missing_key(self):
-        self.assertIsNone(self.cache.get("missing"))
-        self.assertEqual(self.cache.stats["db_misses"], 1)
+        for path in ("missing-one", "missing-two"):
+            self.assertIsNone(self.cache.get(path))
+        self.assertEqual(self.cache.stats["db_misses"], 2)
 
     def test_get_returns_none_for_expired_entry(self):
-        self.cache.set("key", "value")
-        later = time.time() + self.cache.cache_timeout + 1
+        with patch("ytmusicfs.cache.time.time", return_value=1000):
+            self.cache.set("key", "value")
+        later = 1000 + self.cache.cache_timeout
         with patch("ytmusicfs.cache.time.time", return_value=later):
+            self.assertEqual(self.cache.get_many(["key"]), {})
             self.assertIsNone(self.cache.get("key"))
-        self.assertEqual(self.cache.stats["db_misses"], 1)
+            self.cache.hotcache.clear()
+            self.assertIsNone(self.cache.get("key"))
+        self.assertEqual(self.cache.stats["db_misses"], 2)
 
     def test_get_returns_none_when_database_errors(self):
         with self._broken_db():
-            self.assertIsNone(self.cache.get("key"))
-        self.assertEqual(self.cache.stats["db_misses"], 1)
+            self.assertIsNone(self.cache.get("key1"))
+            self.assertIsNone(self.cache.get("key2"))
+        self.assertEqual(self.cache.stats["db_misses"], 2)
 
     def test_set_logs_and_skips_unserializable_value(self):
         with self.assertLogs(self.logger, level="ERROR"):
@@ -181,6 +192,8 @@ class TestCacheManager(unittest.TestCase):
     def test_set_batch_values_readable_after_hotcache_cleared(self):
         entries = {"key1": "value1", "key2": {"name": "value2"}, "key3": [1, 2, 3]}
         self.cache.set_batch(entries)
+        self.assertEqual(self.cache._pending_writes, 0)
+        self.assertFalse(self.cache.conn.in_transaction)
         self.cache.hotcache.clear()
 
         for key, expected in entries.items():
@@ -202,6 +215,8 @@ class TestCacheManager(unittest.TestCase):
         self.cache.delete("key")
         self.assertNotIn("hotcache:key", self.cache.hotcache)
         self.assertIsNone(self.cache.get("key"))
+        self.assertEqual(self.cache._pending_writes, 0)
+        self.assertIsNone(self._new_cache().get("key"))
 
     def test_delete_logs_database_error(self):
         self.cache.set("key", "value")
@@ -221,21 +236,31 @@ class TestCacheManager(unittest.TestCase):
         self.cache.GET_MANY_CHUNK_SIZE = 2
         self.cache.set_batch({f"k{i}": i for i in range(5)})
         self.cache.hotcache.clear()
+        statements = []
+        self.cache.conn.set_trace_callback(statements.append)
 
         self.assertEqual(
             self.cache.get_many([f"k{i}" for i in range(5)]),
             {f"k{i}": i for i in range(5)},
         )
+        queries = [
+            sql for sql in statements if sql.lstrip().upper().startswith("SELECT")
+        ]
+        self.assertEqual(len(queries), 3)
 
     def test_get_many_skips_expired_and_corrupt_rows(self):
         self.cache.set("old", 1)
         self._insert_raw("corrupt", "not json")
+        self._insert_raw("incomplete", json.dumps({"data": "missing timestamp"}))
+        self._insert_raw("wrong-shape", json.dumps([1, 2]))
         self.cache.hotcache.clear()
         later = time.time() + self.cache.cache_timeout + 1
         with patch("ytmusicfs.cache.time.time", return_value=later):
             self.cache.set("fresh", 2)
             self.cache.hotcache.clear()
-            result = self.cache.get_many(["old", "corrupt", "fresh"])
+            result = self.cache.get_many(
+                ["old", "corrupt", "incomplete", "wrong-shape", "fresh"]
+            )
         self.assertEqual(result, {"fresh": 2})
 
     def test_get_many_returns_hot_results_when_database_errors(self):
@@ -257,9 +282,16 @@ class TestCacheManager(unittest.TestCase):
         self.assertEqual(self.cache._pending_writes, 0)
 
     def test_forced_write_commits_immediately(self):
-        self.cache.set("valid_files:/albums/X", ["a.m4a"])
-        self.assertFalse(self.cache.conn.in_transaction)
-        self.assertEqual(self.cache._pending_writes, 0)
+        for key in (
+            "valid_files:/albums/X",
+            "unavailable:vid",
+            "/x_listing_with_attrs",
+        ):
+            with self.subTest(key=key):
+                self.cache.set("pending", {"data": "older write"})
+                self.cache.set(key, ["a.m4a"])
+                self.assertFalse(self.cache.conn.in_transaction)
+                self.assertEqual(self.cache._pending_writes, 0)
 
     def test_flush_makes_pending_write_visible_to_new_connection(self):
         self.cache.set("pending-key", {"value": 1})
@@ -291,6 +323,20 @@ class TestCacheManager(unittest.TestCase):
 
     def test_key_to_path_reverses_simple_keys(self):
         self.assertEqual(self.cache.key_to_path("_albums_X"), "/albums/X")
+        self.assertEqual(
+            self.cache.key_to_path("_albums_O''Connor"), "/albums/O'Connor"
+        )
+
+    def test_cache_key_preserves_short_paths_and_hashes_overlong_paths(self):
+        path = "/albums/A B/O'Connor"
+        self.assertEqual(self.cache.path_to_key(path), "_albums_A_B_O''Connor")
+        at_limit = "/" + "a" * 199
+        beyond_limit = at_limit + "b"
+        self.assertEqual(self.cache.path_to_key(at_limit), "_" + "a" * 199)
+        key = self.cache.path_to_key(beyond_limit)
+        self.assertEqual(len(key), 63)
+        self.assertEqual(self.cache.key_to_path(key), beyond_limit)
+        self.assertEqual(self.cache._pending_writes, 0)
 
     def test_path_to_key_still_returns_key_when_mapping_store_fails(self):
         long_path = "/" + "y" * 300
@@ -305,7 +351,14 @@ class TestCacheManager(unittest.TestCase):
     # --- durations ------------------------------------------------------------
 
     def test_set_durations_batch_persists_durations(self):
-        self.cache.set_durations_batch({"v1": 100, "v2": 200})
+        now = time.time()
+        with patch("ytmusicfs.cache.time.time", return_value=now):
+            self.cache.set_durations_batch({"v1": 100, "v2": 200})
+            self.assertEqual(self.cache.get_duration("v1"), 100)
+            self.assertEqual(self.cache.stats["hits"], 1)
+            self.assertEqual(
+                self.cache.hotcache["hotcache:duration:v2"], {"data": 200, "time": now}
+            )
         self.cache.hotcache.clear()
         self.assertEqual(self.cache.get_duration("v1"), 100)
         self.assertEqual(self.cache.get_duration("v2"), 200)
@@ -871,8 +924,11 @@ class TestCacheManager(unittest.TestCase):
     def test_refresh_metadata_preserves_each_valid_status_after_reopen(self):
         for timestamp, status in enumerate(("fresh", "pending", "stale"), 100):
             self.cache.set_refresh_metadata(f"/albums/{status}", timestamp, status)
+        self.cache.set_refresh_metadata("/albums/default", 150)
+        self.assertEqual(self.cache._pending_writes, 0)
 
         cache = self._reopen()
+        self.assertEqual(cache.get_refresh_metadata("/albums/default"), (150, "fresh"))
 
         for timestamp, status in enumerate(("fresh", "pending", "stale"), 100):
             self.assertEqual(
@@ -1047,6 +1103,7 @@ class TestCacheManager(unittest.TestCase):
         self.cache.path_to_key("/" + "z" * 300)
 
         self.cache.clear_metadata()
+        self.assertEqual(self.cache._pending_writes, 0)
 
         for table in ("cache_entries", "hash_mappings", "refresh_tracker"):
             self.assertEqual(self._row_count(table), 0)

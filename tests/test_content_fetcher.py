@@ -1481,6 +1481,29 @@ class TestContentFetcherRegistryStartup(unittest.TestCase):
         )
         self.assertIsNone(fetcher.get_playlist_entry_from_path("/playlists/New"))
 
+    def test_registry_retention_checks_album_paths_on_both_sides(self):
+        fetcher = build_fetcher(self.cache, self.client)
+        albums = [
+            {
+                "name": f"Record {i}",
+                "id": f"MPREb_{i}",
+                "type": "album",
+                "path": f"/albums/Record {i}",
+            }
+            for i in range(5)
+        ]
+        self.assertFalse(fetcher._is_suspiciously_partial_registry(albums[:4], albums))
+        other = {**albums[-1], "path": "/albums/New"}
+        malformed = {**albums[0], "path": ""}
+        self.assertTrue(
+            fetcher._is_suspiciously_partial_registry(
+                [*albums[1:4], other, malformed], albums
+            )
+        )
+        self.assertFalse(
+            fetcher._is_suspiciously_partial_registry(albums, [*albums, malformed])
+        )
+
     def test_registry_retention_does_not_count_the_builtin_liked_songs_path(self):
         cached = [
             {

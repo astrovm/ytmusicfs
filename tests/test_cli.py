@@ -9,7 +9,7 @@ import sys
 import warnings
 from contextlib import closing
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -107,12 +107,14 @@ def _init_cache_db(cache_dir: Path) -> None:
 
 
 class TestPositiveInt:
-    def test_positive_int_rejects_zero(self):
+    @pytest.mark.parametrize("value", ["0", "-5"])
+    def test_positive_int_rejects_nonpositive_values(self, value):
         with pytest.raises(argparse.ArgumentTypeError):
-            positive_int("0")
+            positive_int(value)
 
-    def test_positive_int_returns_parsed_value(self):
-        assert positive_int("7") == 7
+    @pytest.mark.parametrize("value", [1, 7])
+    def test_positive_int_returns_parsed_value(self, value):
+        assert positive_int(str(value)) == value
 
 
 class TestSetupLogging:
@@ -147,6 +149,23 @@ class TestSetupLogging:
             isinstance(h, logging.FileHandler) for h in restore_root_logging.handlers
         )
         assert not (tmp_path / "logs").exists()
+
+    def test_followup_setup_replaces_handlers_and_writes_one_record(
+        self, tmp_path, capsys
+    ):
+        args = argparse.Namespace(debug=False, foreground=False)
+        setup_logging(args)
+        logger = setup_logging(args)
+
+        logger.debug("filtered fixture")
+        logger.warning("visible fixture")
+
+        out = capsys.readouterr()
+        log = (tmp_path / "logs" / "ytmusicfs.log").read_text()
+        assert out.err == ""
+        assert out.out == log
+        assert log.count("YTMusicFS - WARNING - visible fixture") == 1
+        assert "filtered fixture" not in log
 
 
 class TestMountFilesystem:
@@ -440,6 +459,7 @@ class TestUnmountCommandHandler:
     @patch("ytmusicfs.cli.shutil.which", side_effect=[None, "/usr/bin/fusermount3"])
     def test_find_unmount_command_falls_back_to_fusermount3(self, mock_which):
         assert UnmountCommandHandler.find_unmount_command() == "/usr/bin/fusermount3"
+        assert mock_which.call_args_list == [call("fusermount"), call("fusermount3")]
 
     @patch("ytmusicfs.cli.subprocess.run")
     @patch("ytmusicfs.cli.shutil.which", return_value="/usr/bin/fusermount")
@@ -540,6 +560,28 @@ class TestStatusCommandHandler:
         assert result == 0
         assert "Active mount: none\n" in out
         assert "Saved browser: not set" in out
+        assert "Saved mount point: not set" in out
+
+    def test_status_identifies_the_config_and_saved_paths(self, tmp_path, capsys):
+        args = make_command_args(tmp_path)
+        config = ConfigManager(cache_dir=args.cache_dir)
+        music = tmp_path / "my music"
+        config.save_user_config(
+            {"last_browser": "brave", "last_mount_point": str(music)}
+        )
+
+        with patch.object(MountInspector, "find_active_mount_point", return_value=None):
+            assert (
+                StatusCommandHandler(args, logging.getLogger("test.status")).execute()
+                == 0
+            )
+
+        out = capsys.readouterr().out
+        assert f"Version: {__version__}" in out
+        assert f"Cache dir: {config.cache_dir}" in out
+        assert f"Config file: {config.config_file}" in out
+        assert f"Saved mount point: {music}" in out
+        assert "Saved browser: brave" in out
 
 
 class TestConfigCommandHandler:
@@ -599,6 +641,26 @@ class TestDoctorCommandHandler:
         assert result == 0
         assert "missing" not in out
         assert "fusermount: ok" in out
+
+    def test_doctor_reports_unwritable_cache_after_other_checks_succeed(
+        self, tmp_path, capsys
+    ):
+        args = make_command_args(tmp_path)
+        with (
+            patch(
+                "ytmusicfs.cli.importlib.util.find_spec", return_value=object()
+            ) as find,
+            patch("ytmusicfs.cli.shutil.which", return_value="/usr/bin/tool"),
+            patch("ytmusicfs.cli.os.access", return_value=False) as access,
+        ):
+            result = DoctorCommandHandler(
+                args, logging.getLogger("test.doctor")
+            ).execute()
+
+        assert result == 1
+        assert "cache dir writable: missing" in capsys.readouterr().out
+        find.assert_called_once_with("fuse")
+        access.assert_called_once_with(Path(args.cache_dir), os.W_OK)
 
     @patch("ytmusicfs.cli.importlib.util.find_spec", return_value=None)
     @patch("ytmusicfs.cli.shutil.which", return_value=None)

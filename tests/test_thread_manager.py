@@ -130,20 +130,27 @@ class TestThreadManager:
         assert manager.get_active_tasks() == 0
 
     def test_shutdown_deadline_never_blocks_on_a_pool_with_active_work(self, manager):
-        manager._active_tasks = 1
+        release = threading.Event()
+        future = manager.submit_task("io", release.wait, 5)
         io = manager.get_pool("io")
 
-        with (
-            patch.object(io, "shutdown", wraps=io.shutdown) as shutdown,
-            patch("ytmusicfs.thread_manager.time.monotonic", side_effect=[100, 101]),
-            patch(
-                "ytmusicfs.thread_manager.time.sleep",
-                side_effect=AssertionError("slept past deadline"),
-            ),
-        ):
-            assert manager.shutdown(timeout=1.0) is False
+        try:
+            with (
+                patch.object(io, "shutdown", wraps=io.shutdown) as shutdown,
+                patch(
+                    "ytmusicfs.thread_manager.time.monotonic",
+                    side_effect=[100.0, 100.9375, 101.0],
+                ),
+                patch("ytmusicfs.thread_manager.time.sleep") as sleep,
+            ):
+                assert manager.shutdown(timeout=1.0) is False
+                assert not future.done()
 
-        shutdown.assert_called_once_with(wait=False)
+            sleep.assert_called_once_with(0.0625)
+            shutdown.assert_called_once_with(wait=False)
+        finally:
+            release.set()
+            future.result(timeout=5)
 
     def test_shutdown_waits_by_default_without_a_deadline(self, manager):
         io = manager.get_pool("io")
