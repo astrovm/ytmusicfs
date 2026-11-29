@@ -2337,11 +2337,26 @@ class TestFileHandlerCaches(_RealFileHandlerMixin, unittest.TestCase):
         range_dir.mkdir(parents=True)
         (range_dir / "junk.part").write_bytes(b"x")
         (range_dir / "-2-5.part").write_bytes(b"invalid")
+        (range_dir / "0--1.part").write_bytes(b"invalid")
+        (range_dir / "0-0.part").write_bytes(b"invalid")
+        (range_dir / "5-2.part").write_bytes(b"invalid")
         (range_dir / "0-1.part").write_bytes(b"x")
 
         ranges = self.handler._cached_ranges(range_dir)
 
         self.assertEqual([(start, end) for start, end, _ in ranges], [(0, 1)])
+
+    def test_corrupt_range_and_size_cannot_supply_stale_bytes(self):
+        path = "/liked_songs/a.m4a"
+        fh = self._open(stream_url=None)
+        range_dir = self.handler._range_cache_dir("vid", "141")
+        range_dir.mkdir(parents=True)
+        (range_dir / "0--1.part").write_bytes(b"stale")
+        self.file_sizes[path] = -1
+
+        self.assertIsNone(
+            self.handler._read_cached_range(path, self.handler.open_files[fh], 0, 4)
+        )
 
     def test_cache_range_does_not_rewrite_existing_part(self):
         fh = self._open()

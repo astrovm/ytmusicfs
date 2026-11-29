@@ -750,9 +750,11 @@ class FileHandler:
         for path in range_dir.glob("*.part"):
             try:
                 start_text, end_text = path.stem.split("-", 1)
-                ranges.append((int(start_text), int(end_text), path))
+                start, end = int(start_text), int(end_text)
             except ValueError:
                 continue
+            if start < end:
+                ranges.append((start, end, path))
         with self.range_index_lock:
             self.range_index[range_dir] = ranges
         return list(ranges)

@@ -198,8 +198,8 @@ pytest_add_cli_args = [
 "ccccbe9198f24fe260961f66a05ec07810551c4d1f03f7250dea76941fe8b54f" = "Zero and None select the same initial read-ahead size before any numeric operation."
 "e0613484392cccd32153833b77ba2b10dc1046ae323bffc85fec834ee8412770" = "Zero and None select the same initial read-ahead size before any numeric operation."
 # _cached_ranges
-"9d0c997d6847c44e52ffa5e5c128f35bc72a76cc8fadf413c7b015177152ab04" = "Valid range part names have exactly one separator. Additional separators can only parse a negative end, which cannot satisfy a nonnegative read."
-"7cd24298332b8961967f2f4274266428e72a77c8cf3bc9e068b570fa902b3c8f" = "Valid range part names have exactly one separator. Additional separators can only parse a negative end, which cannot satisfy a nonnegative read."
+"d15084c768b8764ce3e85715bced6a30df14063d2bf15cae0bc4e3a161514770" = "Valid range part names have one separator. A second separator can only parse as a negative end, which the range index rejects."
+"5ab811915f69c2fed0d2bcf930f8104fc312f68bce9a2a78c0506f42b09b0abe" = "Valid range part names have one separator. A second separator can only parse as a negative end, which the range index rejects."
 # _content_range_total
 "cca1e9750379169bbc53f251fc29f8f18826fe16260551d528a09a0b99242a31" = "Neither wildcard string consists of digits, so the numerical check rejects both."
 # _update_size_from_response
