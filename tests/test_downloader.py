@@ -412,6 +412,26 @@ class TestDownloader(unittest.TestCase):
         return DownloadRequest(**values)
 
     @patch("ytmusicfs.downloader.http_get")
+    @patch("ytmusicfs.downloader.http_head")
+    def test_download_uses_default_timeouts_and_chunk_size(self, head, get):
+        request = DownloadRequest(
+            "abc123", "https://example.com/song", "/liked_songs/song.m4a", "141"
+        )
+        head.return_value = self._head(200, len(self.VALID_M4A))
+        get.return_value = self._get(200, [self.VALID_M4A])
+
+        self.assertTrue(self.downloader.download_file_now(request))
+
+        self.assertEqual(self.audio_path.read_bytes(), self.VALID_M4A)
+        head.assert_called_once()
+        self.assertEqual(head.call_args.kwargs["timeout"], 10)
+        get.assert_called_once()
+        self.assertEqual(get.call_args.kwargs["timeout"], 30)
+        self.assertIs(get.call_args.kwargs["stream"], True)
+        response = get.return_value.__enter__.return_value
+        response.iter_content.assert_called_once_with(chunk_size=65_536)
+
+    @patch("ytmusicfs.downloader.http_get")
     def test_write_stream_reports_http_failure_without_writing(self, get):
         request = self._request()
         get.return_value = self._get(503, [])
@@ -859,16 +879,22 @@ class TestDownloader(unittest.TestCase):
             )
 
     def test_format_quality_ranks_known_formats(self):
-        self.assertGreater(
-            Downloader._format_quality("141"), Downloader._format_quality("140")
-        )
-        self.assertGreater(
-            Downloader._format_quality("140"), Downloader._format_quality("139")
-        )
-        self.assertEqual(Downloader._format_quality("251"), 0)
-        self.assertGreater(
-            Downloader._format_quality("139"), Downloader._format_quality("251")
-        )
+        for format_id, rank in (("251", 0), ("139", 1), ("140", 2), ("141", 3)):
+            with self.subTest(format_id=format_id):
+                self.assertEqual(Downloader._format_quality(format_id), rank)
+
+    def test_unmarked_audio_is_not_reused_as_a_completed_download(self):
+        self.audio_path.write_bytes(self.VALID_M4A)
+        with self.assertLogs(self.logger, "DEBUG") as messages:
+            self.assertFalse(self.downloader._is_download_complete("abc123", "141"))
+
+        self.assertIn("Ignoring unmarked cached audio", messages.output[0])
+        self.assertIsNone(self.downloader.get_progress("abc123"))
+
+        for data in (b"", b"x", b"x" * len(self.VALID_M4A)):
+            self.audio_path.write_bytes(data)
+            with self.assertNoLogs(self.logger, "DEBUG"):
+                self.assertFalse(self.downloader._is_download_complete("abc123", "141"))
 
     def test_is_download_complete_rejects_other_format_or_invalid_file(self):
         self.audio_path.write_bytes(self.VALID_M4A)
@@ -906,6 +932,24 @@ class TestDownloader(unittest.TestCase):
 
         self.audio_path.write_bytes(b"a" * 4093 + b"ftyp")
         self.assertFalse(self.downloader._validate_file_format(self.audio_path))
+
+    def test_validate_file_format_checks_case_and_the_full_scan_window(self):
+        self.audio_path.write_bytes(b"\x00" * 4 + b"FTYP" + b"\x00" * 100)
+        self.assertFalse(self.downloader._validate_file_format(self.audio_path))
+
+        self.audio_path.write_bytes(b"ftyp" + b"\x00" * 100)
+        self.assertTrue(self.downloader._validate_file_format(self.audio_path))
+
+    def test_validate_file_format_uses_only_the_header_for_standard_m4a(self):
+        self.audio_path.write_bytes(self.VALID_M4A)
+        with self.audio_path.open("rb") as audio:
+            source = Mock(wraps=audio)
+            context = MagicMock()
+            context.__enter__.return_value = source
+            with patch("ytmusicfs.downloader.open", return_value=context):
+                self.assertTrue(self.downloader._validate_file_format(self.audio_path))
+
+        source.read.assert_called_once_with(12)
 
     def test_validate_file_format_returns_false_on_read_error(self):
         self.audio_path.write_bytes(self.VALID_M4A)

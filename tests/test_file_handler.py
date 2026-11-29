@@ -105,6 +105,16 @@ class TestFileHandler(unittest.TestCase):
         self.assertIsNone(self.file_handler.open_files[file_handle]["headers"])
         self.assertIsNone(self.file_handler.open_files[file_handle]["cookies"])
         self.assertEqual(self.file_handler.path_to_fh[path], file_handle)
+        self.assertEqual(self.file_handler.open_files[file_handle]["path"], path)
+        self.assertIs(self.file_handler.thread_manager, self.thread_manager)
+        self.assertIs(
+            self.file_handler.open_files[file_handle]["stream_extracted"], False
+        )
+        self.assertEqual(self.file_handler.open_files[file_handle]["read_calls"], 0)
+        self.assertEqual(
+            self.file_handler.open_files[file_handle]["requested_bytes"], 0
+        )
+        self.assertEqual(self.file_handler.open_files[file_handle]["read_ranges"], [])
 
         # Verify other required fields are present
         self.assertEqual(self.file_handler.open_files[file_handle]["status"], "ready")
@@ -1238,6 +1248,29 @@ class TestFileHandler(unittest.TestCase):
         mock_http_get.assert_called_once()
         mock_sleep.assert_not_called()
 
+    @patch("ytmusicfs.file_handler.http_get")
+    @patch("ytmusicfs.file_handler.time.sleep")
+    def test_read_wraps_file_size_callback_permission_error_as_eio(self, sleep, get):
+        get.return_value = self._stream_response(206, [b"audio"])
+        response = get.return_value.__enter__.return_value
+        response.headers = {"Content-Range": "bytes 0-4/20"}
+        denied = PermissionError(errno.EACCES, "Cannot update size")
+        self.update_file_size_callback.side_effect = denied
+        path = "/liked_songs/song.m4a"
+        fh = self.file_handler.open(path, "video")
+        self.file_handler.open_files[fh]["stream_url"] = "https://example.com/song"
+
+        with self.assertRaises(OSError) as failed:
+            self.file_handler.read(path, 5, 0, fh)
+
+        self.assertEqual(failed.exception.errno, errno.EIO)
+        self.assertIn("Cannot update size", failed.exception.strerror)
+        self.assertIs(failed.exception.__cause__, denied)
+        self.update_file_size_callback.assert_called_once_with(path, 20)
+        response.iter_content.assert_not_called()
+        get.assert_called_once()
+        sleep.assert_not_called()
+
     def test_read_response_bytes_stops_iterating_once_size_is_reached(self):
         consumed = []
 
@@ -1280,6 +1313,20 @@ class TestFileHandler(unittest.TestCase):
         response.iter_content.return_value = [b"ab"]
 
         self.assertEqual(FileHandler._read_response_bytes(response, 10, 2), b"ab")
+
+    @patch("ytmusicfs.file_handler.http_get")
+    def test_read_uses_default_range_timeout_and_buffer_size(self, get):
+        path = "/liked_songs/song.m4a"
+        fh = self.file_handler.open(path, "video")
+        self.file_handler.open_files[fh]["stream_url"] = "https://example.com/song"
+        get.return_value = self._stream_response(206, [b"audio"])
+
+        self.assertEqual(self.file_handler.read(path, 5, 0, fh), b"audio")
+
+        get.assert_called_once()
+        self.assertEqual(get.call_args.kwargs["timeout"], 30)
+        response = get.return_value.__enter__.return_value
+        response.iter_content.assert_called_once_with(chunk_size=65_536)
 
     @patch("ytmusicfs.file_handler.http_get")
     def test_stream_content_merges_cookie_header(self, mock_requests_get):
@@ -1600,6 +1647,20 @@ class TestFileHandlerStreamInfo(_RealFileHandlerMixin, unittest.TestCase):
             FileHandler._summarize_auth({}, {"CONSENT": "accepted"}),
             ("none", False, ["CONSENT"]),
         )
+
+    def test_summarize_auth_preserves_the_first_literal_space_rule(self):
+        for header, scheme in (
+            ("Basic", "Basic"),
+            ("", "none"),
+            ("  Basic token", ""),
+            ("Basic  token suffix", "Basic"),
+            ("Token\tmode token", "Token\tmode"),
+        ):
+            with self.subTest(header=header):
+                self.assertEqual(
+                    FileHandler._summarize_auth({"Authorization": header}, None),
+                    (scheme, False, []),
+                )
 
     def test_normalize_cookies_accepts_cookie_objects_and_dicts(self):
         jar_cookie = Mock()

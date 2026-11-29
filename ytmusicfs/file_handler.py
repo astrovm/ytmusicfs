@@ -27,6 +27,10 @@ from ytmusicfs.retry import RetryPolicy
 from ytmusicfs.yt_dlp_utils import PREFERRED_YOUTUBE_MUSIC_AUDIO_FORMAT
 
 
+class _StreamStatusError(OSError):
+    """An HTTP status failure that is already expressed as a FUSE error."""
+
+
 class FileHandler:
     """Handles file operations for the YouTube Music filesystem."""
 
@@ -54,6 +58,7 @@ class FileHandler:
         self.update_file_size_callback = dependencies.update_file_size
         self.record_stat_callback = dependencies.record_stat
         self.get_file_size_callback = dependencies.get_file_size
+        self.thread_manager = dependencies.thread_manager
         self.yt_dlp_utils = dependencies.yt_dlp
         self.on_stream_unavailable = dependencies.on_stream_unavailable
 
@@ -138,8 +143,13 @@ class FileHandler:
                 "cookies": None,
                 "status": "ready",
                 "error": None,
+                "path": path,
                 "bytes_read": 0,
                 "cache_started": False,
+                "stream_extracted": False,
+                "read_calls": 0,
+                "requested_bytes": 0,
+                "read_ranges": [],
                 "opened_at": time.time(),
                 "initialized_event": threading.Event(),
             }
@@ -168,7 +178,7 @@ class FileHandler:
                         f"Failed to stream after {request.retries} attempts: {error}",
                     ) from error
                 time.sleep(attempt.delay)
-            except OSError:
+            except _StreamStatusError:
                 raise
             except Exception as error:
                 self.logger.error("Unexpected streaming error: %s", error)
@@ -200,7 +210,9 @@ class FileHandler:
                 )
                 return b""
             if response.status_code not in (200, 206):
-                raise OSError(errno.EIO, f"Stream failed: HTTP {response.status_code}")
+                raise _StreamStatusError(
+                    errno.EIO, f"Stream failed: HTTP {response.status_code}"
+                )
             if request.path:
                 self._update_size_from_response(request.path, response, request.offset)
             return self._read_response_bytes(
@@ -282,13 +294,13 @@ class FileHandler:
         return data[offset - start : offset - start + size]
 
     def _read_complete_local_audio(
-        self, file_info: FileHandleState, offset: int, size: int
+        self, file_info: FileHandleState, cache_path: Path, offset: int, size: int
     ) -> bytes:
         """Serve fully cached audio from one descriptor kept for the handle."""
         with self.file_handle_lock:
             fd = file_info.get("local_fd")
             if fd is None:
-                fd = os.open(file_info["cache_path"], os.O_RDONLY)
+                fd = os.open(cache_path, os.O_RDONLY)
                 file_info["local_fd"] = fd
                 file_info["stream_url"] = "cached"
         return os.pread(fd, size, offset)
@@ -296,16 +308,16 @@ class FileHandler:
     def _read_local_audio(
         self, file_info: FileHandleState, offset: int, size: int
     ) -> bytes | None:
-        if file_info.get("local_fd") is not None:
-            return self._read_complete_local_audio(file_info, offset, size)
-
         cache_path = Path(file_info["cache_path"])
+        if file_info.get("local_fd") is not None:
+            return self._read_complete_local_audio(file_info, cache_path, offset, size)
+
         video_id = file_info["video_id"]
         if not cache_path.exists():
             return None
 
         if self._check_cached_audio(video_id):
-            return self._read_complete_local_audio(file_info, offset, size)
+            return self._read_complete_local_audio(file_info, cache_path, offset, size)
 
         cached_data = self._read_available_audio_cache(
             cache_path, video_id, file_info.get("format_id"), offset, size

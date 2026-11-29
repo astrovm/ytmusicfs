@@ -82,6 +82,19 @@ class TestContentFetcher(unittest.TestCase):
     def tearDown(self):
         self.patcher_initialize.stop()
 
+    def test_empty_registry_can_answer_lookups_before_the_first_refresh(self):
+        self.assertEqual(self.fetcher.PLAYLIST_REGISTRY, [])
+        with patch.object(self.fetcher, "_set_playlist_registry") as rebuild:
+            self.assertIsNone(self.fetcher.get_playlist_id_from_name("missing"))
+            self.assertIsNone(
+                self.fetcher.get_playlist_id_from_name("missing", "album")
+            )
+            self.assertIsNone(
+                self.fetcher.get_playlist_entry_from_path("/albums/missing")
+            )
+
+        rebuild.assert_not_called()
+
     def test_initialize_playlist_registry_builds_liked_playlist_and_album_entries(
         self,
     ):

@@ -1011,7 +1011,10 @@ class TestServiceCommandHandler:
         ConfigManager().config_file.write_text("{not JSON}")
         args = argparse.Namespace(service_action="install", debug=False)
 
-        assert ServiceCommandHandler(args, logger).execute() == 1
+        handler = ServiceCommandHandler(args, logger)
+
+        assert handler.logger is logger
+        assert handler.execute() == 1
 
         assert caplog.records[-1].name == logger.name
 
@@ -1161,6 +1164,18 @@ class TestMain:
 
         assert main() == 0
         assert capsys.readouterr().out.splitlines() == ["trend é", "partial�"]
+
+    def test_logs_without_options_prints_the_last_fifty_lines(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        log_file = tmp_path / "existing.log"
+        entries = [f"entry {index}" for index in range(60)]
+        log_file.write_text("\n".join(entries) + "\n")
+        monkeypatch.setattr(cli, "LOG_FILE", log_file)
+        monkeypatch.setattr(sys, "argv", ["ytmusicfs", "logs"])
+
+        assert main() == 0
+        assert capsys.readouterr().out.splitlines() == entries[-50:]
 
     def test_logs_path_and_debug_flags_work_together(
         self, tmp_path, monkeypatch, capsys

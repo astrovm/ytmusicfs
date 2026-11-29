@@ -40,7 +40,11 @@ class ContentFetcher:
         self.logger = add_secret_redaction(dependencies.logger)
         self.browser = dependencies.browser
         self.yt_dlp_utils = dependencies.yt_dlp
-        self._set_playlist_registry([])
+        self.PLAYLIST_REGISTRY: list[RegistryEntry] = []
+        self._registry_by_path: dict[str, RegistryEntry] = {}
+        self._registry_by_name: dict[str, RegistryEntry] = {}
+        self._registry_by_name_type: dict[tuple[str, str], RegistryEntry] = {}
+        self._indexed_registry = self.PLAYLIST_REGISTRY
         self.cache_directory_callback: (
             Callable[[str, list[dict[str, Any]]], None] | None
         ) = None
@@ -81,8 +85,8 @@ class ContentFetcher:
             for entry in registry
             if isinstance(entry.get("path"), str)
         }
-        self._registry_by_name: dict[str, RegistryEntry] = {}
-        self._registry_by_name_type: dict[tuple[str, str], RegistryEntry] = {}
+        self._registry_by_name = {}
+        self._registry_by_name_type = {}
         for entry in registry:
             name = entry["name"]
             entry_type = entry["type"]
@@ -328,18 +332,17 @@ class ContentFetcher:
         expected_total: int | None = (
             None  # pragma: no mutate; set before the album count is read
         )
-        is_album = path.startswith("/albums/")
 
         def fetch_tracks(lim: int) -> list[dict[str, Any]]:
             nonlocal expected_total
-            if is_album:
+            if path.startswith("/albums/"):
                 result = self.client.get_album(playlist_id)
                 expected_total = self._api_track_count(result)
                 return self._api_track_entries(result, lim)
             return self._fetch_playlist_tracks(playlist_id, lim)
 
         def get_expected_total() -> int | None:
-            if is_album:
+            if path.startswith("/albums/"):
                 return expected_total
             return self._get_expected_total_count(playlist_id)
 

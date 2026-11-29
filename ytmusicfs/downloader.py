@@ -13,9 +13,6 @@ from ytmusicfs.retry import RetryPolicy
 # Retry backoff is slept in slices so a stop or unmount is noticed promptly.
 RETRY_WAIT_SLICE_SECONDS = 0.1
 _FORMAT_QUALITY = {"141": 3, "140": 2, "139": 1}
-_M4A_FILE_TYPE = b"ftyp"
-_M4A_HEADER_SIZE = 8
-_M4A_SCAN_SIZE = 4096
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -403,6 +400,17 @@ class Downloader:
             except Exception as e:
                 self.logger.warning(f"Error checking status for {video_id}: {e}")
 
+        if (
+            audio_path.exists()
+            and audio_path.stat().st_size > 0
+            and self._validate_file_format(audio_path)
+        ):
+            self.logger.debug(
+                "Ignoring unmarked cached audio for %s while checking format %s",
+                video_id,
+                format_id,
+            )
+
         return False
 
     def _validate_file_format(self, file_path: Path) -> bool:
@@ -419,13 +427,17 @@ class Downloader:
                 return False
 
             with open(file_path, "rb") as f:
-                header = f.read(_M4A_HEADER_SIZE)
-                if header.endswith(_M4A_FILE_TYPE):
+                header = f.read(12)
+                if len(header) >= 8 and header[4:8] == b"ftyp":
                     return True
 
                 # Some M4A files place metadata before the ftyp box.
-                remaining = f.read(_M4A_SCAN_SIZE - len(header))
-                return _M4A_FILE_TYPE in header + remaining
+                f.seek(0)
+                larger_chunk = f.read(4096)
+                if b"ftyp" in larger_chunk:
+                    return True
+
+            return False
         except Exception as e:
             self.logger.warning(f"File validation error: {e}")
             return False

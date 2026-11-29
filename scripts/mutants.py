@@ -13,6 +13,7 @@ of the source a change is on. So this script:
 3. works out each mutant's source line by diffing its function against the unchanged
    copy mutmut writes next to it in mutants/;
 4. keeps only the mutants on the picked lines, and lists what lived by file and line.
+   CLI help copy does not count, but changes to parser behavior do.
 
 Only what the coverage gate counts (``[tool.coverage.run]`` in pyproject.toml) is
 changed, and mutmut only changes code inside functions and methods. --out also writes
@@ -22,6 +23,7 @@ got to its tally, whatever lived; only a broken run fails.
 
 import argparse
 import ast
+import copy
 import difflib
 import fnmatch
 import json
@@ -85,6 +87,7 @@ class Located:
     last: int
     old: str
     new: str
+    cli_help_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -255,7 +258,64 @@ def _where(
     )
 
 
-def locate(source: str, mutated: str) -> dict[str, Located]:
+class WithoutCliHelp(ast.NodeTransformer):
+    """Discard only help text. Keep command names, parser arguments and actions."""
+
+    @staticmethod
+    def _is_copy(node: ast.expr) -> bool:
+        return isinstance(node, ast.Constant) and (
+            node.value is None or isinstance(node.value, str)
+        )
+
+    def visit_Call(self, node: ast.Call) -> ast.Call:
+        self.generic_visit(node)
+        func = node.func
+        if isinstance(func, ast.Attribute):
+            if func.attr in ("add_argument", "add_parser"):
+                node.keywords = [
+                    kw
+                    for kw in node.keywords
+                    if kw.arg != "help"
+                    or not (
+                        self._is_copy(kw.value)
+                        or (
+                            isinstance(kw.value, ast.Name)
+                            and kw.value.id == "help_text"
+                        )
+                    )
+                ]
+            if isinstance(func.value, ast.Name) and (func.value.id, func.attr) == (
+                "argparse",
+                "ArgumentParser",
+            ):
+                node.keywords = [
+                    kw
+                    for kw in node.keywords
+                    if kw.arg != "description" or not self._is_copy(kw.value)
+                ]
+        return node
+
+    def visit_Assign(self, node: ast.Assign) -> ast.Assign:
+        self.generic_visit(node)
+        if (
+            len(node.targets) == 1
+            and isinstance(target := node.targets[0], ast.Name)
+            and target.id == "service_help"
+            and isinstance(node.value, ast.Dict)
+            and all(self._is_copy(value) for value in node.value.values)
+        ):
+            # The keys select commands. Only the values are display copy.
+            node.value.values = [ast.Constant(None) for _ in node.value.values]
+        return node
+
+
+def _cli_help_free_shape(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    normalized = copy.deepcopy(node)
+    normalized.name = ""
+    return ast.dump(WithoutCliHelp().visit(normalized))
+
+
+def locate(source: str, mutated: str, *, is_cli: bool = False) -> dict[str, Located]:
     """For each mutant function in `mutated` (the file mutmut wrote), the lines of
     `source` it changed. The unchanged copy mutmut keeps next to each mutant is the
     original function verbatim, so diffing the two shows the change."""
@@ -263,6 +323,7 @@ def locate(source: str, mutated: str) -> dict[str, Located]:
     lines = mutated.split("\n")
     nodes = {node.name: node for _, node in _defs(ast.parse(mutated))}
     found: dict[str, Located] = {}
+    original_shapes: dict[str, str] = {}
     for name, node in nodes.items():
         base, separator, suffix = name.partition(GENERATED)
         original = nodes.get(f"{base}{GENERATED}orig")
@@ -270,9 +331,16 @@ def locate(source: str, mutated: str) -> dict[str, Located]:
         if not separator or suffix == "orig" or original is None or origin is None:
             continue
         size = (origin.end_lineno or origin.lineno) - origin.lineno + 1
-        found[name] = _where(
-            origin.lineno, _lines_of(lines, original), _lines_of(lines, node), size
-        )
+        before_lines, after_lines = _lines_of(lines, original), _lines_of(lines, node)
+        change = _where(origin.lineno, before_lines, after_lines, size)
+        if is_cli and before_lines != after_lines:
+            if base not in original_shapes:
+                original_shapes[base] = _cli_help_free_shape(original)
+            if _cli_help_free_shape(node) == original_shapes[base]:
+                change = Located(
+                    change.first, change.last, change.old, change.new, True
+                )
+        found[name] = change
     return found
 
 
@@ -280,7 +348,9 @@ def collect(root: Path, file: str) -> list[Mutant]:
     """Every mutant of `file` with its result, from the files mutmut left in mutants/."""
     meta = json.loads((root / MUTANTS_DIR / f"{file}.meta").read_text("utf-8"))
     mutated = (root / MUTANTS_DIR / file).read_text("utf-8")
-    where = locate((root / file).read_text("utf-8"), mutated)
+    where = locate(
+        (root / file).read_text("utf-8"), mutated, is_cli=file == "ytmusicfs/cli.py"
+    )
     return [
         Mutant(file, key, code, where[key.rpartition(".")[2]])
         for key, code in meta["exit_code_by_key"].items()
@@ -309,7 +379,9 @@ def select(
 def lived(mutants: Sequence[Mutant]) -> tuple[list[str], int]:
     """What no test caught, "ytmusicfs/a.py:12  survived: x < 3 -> x <= 3", by file
     and line, and how many mutants there were (skipped ones don't count)."""
-    counted = [m for m in mutants if m.code not in SKIPPED_CODES]
+    counted = [
+        m for m in mutants if m.code not in SKIPPED_CODES and not m.where.cli_help_only
+    ]
     left = sorted(
         (m for m in counted if m.code not in CAUGHT_CODES),
         key=lambda m: (m.file, m.where.first, m.name),

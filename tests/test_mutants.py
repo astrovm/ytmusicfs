@@ -314,6 +314,93 @@ class TestLocate:
         assert where.old.endswith("...")
 
 
+class TestCliHelpFilter:
+    @pytest.mark.parametrize(
+        ("before", "after", "help_only"),
+        [
+            (
+                'parser.add_parser("logs", help="Recent logs")',
+                'parser.add_parser("logs", help="RECENT LOGS")',
+                True,
+            ),
+            (
+                'parser.add_parser("logs", help="Recent logs")',
+                'parser.add_parser("logs")',
+                True,
+            ),
+            (
+                'parser.add_parser("logs", help="Recent logs")',
+                'parser.add_parser("other", help="Recent logs")',
+                False,
+            ),
+            (
+                "parser.add_parser(action, help=help_text)",
+                "parser.add_parser(action, help=None)",
+                True,
+            ),
+            (
+                'parser.add_argument("--mount-point", "-m", help="Mount point")',
+                'parser.add_argument("--mount-point", help="Mount point")',
+                False,
+            ),
+            (
+                'parser.add_argument("--tail", default=50, help="Tail")',
+                'parser.add_argument("--tail", help="Tail")',
+                False,
+            ),
+            (
+                'parser.add_argument("--path", action="store_true", help="Log path")',
+                'parser.add_argument("--path", help="Log path")',
+                False,
+            ),
+            (
+                'parser.add_argument("--debug", "-d", action="store_true", help="Debug")',
+                'parser.add_argument("--debug", "-d", help="Debug")',
+                False,
+            ),
+            (
+                'argparse.ArgumentParser(description="Music")',
+                "argparse.ArgumentParser(description=None)",
+                True,
+            ),
+            (
+                'argparse.ArgumentParser(description="Music", allow_abbrev=False)',
+                'argparse.ArgumentParser(description="MUSIC")',
+                False,
+            ),
+            (
+                'service_help = {"install": "Install service"}',
+                'service_help = {"install": "INSTALL SERVICE"}',
+                True,
+            ),
+            (
+                'service_help = {"install": "Install service"}',
+                'service_help = {"INSTALL": "Install service"}',
+                False,
+            ),
+            (
+                'parser.add_parser("logs", help=write_cache())',
+                'parser.add_parser("logs", help=None)',
+                False,
+            ),
+        ],
+    )
+    def test_only_display_copy_is_removed_from_the_report(
+        self, before, after, help_only
+    ):
+        source = f"def f():\n    {before}\n"
+        generated = (
+            f"def x_f__mutmut_orig():\n    {before}\n"
+            f"def x_f__mutmut_1():\n    {after}\n"
+        )
+        where = mutants.locate(source, generated, is_cli=True)["x_f__mutmut_1"]
+
+        rows, total = mutants.lived([Mutant("ytmusicfs/cli.py", "m", 0, where)])
+
+        assert total == (0 if help_only else 1)
+        assert bool(rows) is not help_only
+
+
 class TestSelect:
     def test_select_keeps_mutants_that_changed_a_line_in_the_ranges(self):
         spanning = mutant(0, 10, 14)
