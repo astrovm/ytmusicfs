@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import unittest
+from http.cookiejar import Cookie, MozillaCookieJar
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
@@ -361,6 +362,40 @@ class TestYTDLPUtils(unittest.TestCase):
         self.assertEqual(cookies, {"SAPISID": "abc", "SID": "sid"})
         opts = mock_youtube_dl.call_args.args[0]
         self.assertEqual(opts["cookiesfrombrowser"], ("brave",))
+
+    @patch("ytmusicfs.yt_dlp_utils.YoutubeDL")
+    def test_browser_cookie_file_round_trip_keeps_session_and_expired_entries(
+        self, ydl_class
+    ):
+        jar = MozillaCookieJar()
+        for name, expires, discard in (("SAPISID", 1, False), ("PREF", None, True)):
+            jar.set_cookie(
+                Cookie(
+                    version=0,
+                    name=name,
+                    value="fixture",
+                    port=None,
+                    port_specified=False,
+                    domain=".youtube.com",
+                    domain_specified=True,
+                    domain_initial_dot=True,
+                    path="/",
+                    path_specified=True,
+                    secure=False,
+                    expires=expires,
+                    discard=discard,
+                    comment=None,
+                    comment_url=None,
+                    rest={},
+                )
+            )
+        ydl_class.return_value.__enter__.return_value = SimpleNamespace(cookiejar=jar)
+        utils = self._utils()
+
+        self.assertEqual(
+            utils.extract_browser_cookies("brave"),
+            {"SAPISID": "fixture", "PREF": "fixture"},
+        )
 
     @patch("ytmusicfs.yt_dlp_utils.YoutubeDL")
     def test_extract_browser_cookies_requires_browser_auth(self, mock_youtube_dl):

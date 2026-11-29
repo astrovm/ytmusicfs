@@ -918,7 +918,10 @@ class TestContentFetcher(unittest.TestCase):
 
     def test_repair_unavailable_liked_songs_skips_without_liked_failures(self):
         self.cache.get_unavailable_tracks.return_value = [
-            {"videoId": "x", "path": "/playlists/Mix/a.m4a"}
+            {"videoId": "x", "path": "/playlists/Mix/a.m4a"},
+            {"videoId": "missing"},
+            {"videoId": "empty", "path": ""},
+            {"videoId": "null", "path": None},
         ]
 
         with patch("ytmusicfs.repair.LikedSongsRepairer") as repairer_class:
@@ -943,10 +946,13 @@ class TestContentFetcher(unittest.TestCase):
         )
 
     def test_readdir_playlist_by_type_rejects_unknown_type(self):
-        with self.assertLogs("test", level="ERROR"):
-            result = self.fetcher.readdir_playlist_by_type("podcast")
-
-        self.assertEqual(result, [".", ".."])
+        for entry_type in (None, "", "podcast"):
+            with (
+                self.subTest(entry_type=entry_type),
+                self.assertLogs("test", level="ERROR"),
+            ):
+                result = self.fetcher.readdir_playlist_by_type(entry_type)
+                self.assertEqual(result, [".", ".."])
         self.cache.get_directory_listing_with_attrs.assert_not_called()
 
     def test_readdir_liked_songs_without_cached_tracks_returns_empty(self):
@@ -1032,6 +1038,12 @@ class TestContentFetcherApiTracks(unittest.TestCase):
     def test_api_track_entries_rejects_malformed_results(self):
         self.assertEqual(ContentFetcher._api_track_entries(None, 10), [])
         self.assertEqual(ContentFetcher._api_track_entries({"tracks": "x"}, 10), [])
+        for result in ({}, {"tracks": None}, {"tracks": []}):
+            for limit in (-1, 0, 10):
+                with self.subTest(result=result, limit=limit):
+                    self.assertEqual(
+                        ContentFetcher._api_track_entries(result, limit), []
+                    )
 
     def test_api_track_entries_fills_album_and_year_without_overwriting(self):
         result = {
@@ -1160,7 +1172,10 @@ class TestContentFetcherRefresh(unittest.TestCase):
         fetched = [{"videoId": str(index), "duration": index} for index in range(19)]
         fetch = Mock(return_value=fetched)
 
-        with patch("ytmusicfs.content_fetcher.time.time", return_value=5000):
+        with (
+            patch("ytmusicfs.content_fetcher.time.time", return_value=5000),
+            self.assertLogs("test", level="INFO") as logs,
+        ):
             result = self.fetcher.refresh_content(
                 self._request(fetch, expected_total=lambda: 20)
             )
@@ -1180,6 +1195,9 @@ class TestContentFetcherRefresh(unittest.TestCase):
         )
         self.cache.set_durations_batch.assert_called_once_with(
             {str(index): index for index in range(19)}
+        )
+        self.assertFalse(
+            any(record.getMessage().startswith("Merged ") for record in logs.records)
         )
 
     def test_refresh_content_serves_cache_with_unknown_refresh_age(self):
@@ -1495,9 +1513,15 @@ class TestContentFetcherRegistryStartup(unittest.TestCase):
         self.assertFalse(fetcher._is_suspiciously_partial_registry(albums[:4], albums))
         other = {**albums[-1], "path": "/albums/New"}
         malformed = {**albums[0], "path": ""}
+        mislabeled = {**albums[0], "type": "podcast"}
         self.assertTrue(
             fetcher._is_suspiciously_partial_registry(
                 [*albums[1:4], other, malformed], albums
+            )
+        )
+        self.assertTrue(
+            fetcher._is_suspiciously_partial_registry(
+                [*albums[1:4], other, mislabeled], albums
             )
         )
         self.assertFalse(

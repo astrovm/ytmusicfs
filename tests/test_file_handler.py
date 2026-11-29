@@ -1660,6 +1660,35 @@ class _RealFileHandlerMixin:
 class TestFileHandlerStreamInfo(_RealFileHandlerMixin, unittest.TestCase):
     """Stream extraction, auth preparation and precaching."""
 
+    def test_timed_out_read_keeps_pending_extraction_for_a_new_handle(self):
+        path = "/liked_songs/Track.m4a"
+        first = self.handler.open(path, "vid")
+        extraction = Mock()
+        extraction.result.side_effect = [
+            TimeoutError("extraction still running"),
+            self._stream_result().result(),
+        ]
+        self.yt_dlp.extract_stream_url_async.return_value = extraction
+
+        with self.assertRaises(OSError) as failed:
+            self.handler.read(path, 5, 0, first)
+        self.assertEqual(
+            (failed.exception.errno, failed.exception.strerror),
+            (errno.EIO, "extraction still running"),
+        )
+        self.assertIs(self.handler.futures["vid"], extraction)
+
+        second = self.handler.open(path, "vid")
+        with patch.object(self.handler, "_stream_content", return_value=b"audio"):
+            self.assertEqual(self.handler.read(path, 5, 0, second), b"audio")
+
+        self.yt_dlp.extract_stream_url_async.assert_called_once_with("vid", "brave")
+        self.assertEqual(
+            extraction.result.call_args_list, [call(timeout=30), call(timeout=30)]
+        )
+        self.assertNotIn("vid", self.handler.futures)
+        self.cache.mark_unavailable_track.assert_not_called()
+
     def test_summarize_auth_labels_authorization_scheme(self):
         self.assertEqual(
             FileHandler._summarize_auth(
@@ -2004,6 +2033,22 @@ class TestFileHandlerCaches(_RealFileHandlerMixin, unittest.TestCase):
         )
         self.assertNotIn(range_dir, self.handler.range_index)
 
+    def test_range_cache_skips_an_earlier_part_and_reads_at_the_requested_offset(self):
+        path = "/liked_songs/a.m4a"
+        fh = self._open(stream_url=None)
+        info = self.handler.open_files[fh]
+        range_dir = self.handler._range_cache_dir("vid", "141")
+        self.assertEqual(self.handler._cached_ranges(range_dir), [])
+        self.handler._cache_range(info, 0, b"12")
+        self.handler._cache_range(info, 4, b"abcdefgh")
+
+        with patch.object(self.handler, "_stream_content") as stream:
+            self.assertEqual(self.handler.read(path, 3, 4, fh), b"abc")
+            self.assertEqual(self.handler.read(path, 3, 5, fh), b"bcd")
+
+        stream.assert_not_called()
+        self.assertEqual(info["format_id"], "141")
+
     def test_cached_range_serves_short_read_at_known_eof(self):
         fh = self._open(stream_url=None)
         self.file_sizes["/liked_songs/a.m4a"] = 8
@@ -2060,6 +2105,22 @@ class TestFileHandlerCaches(_RealFileHandlerMixin, unittest.TestCase):
         self.handler._write_progressive_audio_cache(self.handler.open_files[fh], 0, b"")
         self.assertFalse((self.audio_dir / "vid.m4a").exists())
 
+    def test_progressive_cache_recreates_storage_and_writes_only_new_suffix(self):
+        fh = self._open()
+        info = self.handler.open_files[fh]
+        shutil.rmtree(self.cache_dir)
+
+        self.handler._write_progressive_audio_cache(info, 0, b"abcdef")
+        self.handler._write_progressive_audio_cache(info, 4, b"efGHI")
+        self.handler._write_progressive_audio_cache(info, 0, b"abcdefGHI")
+
+        self.assertEqual((self.audio_dir / "vid.m4a").read_bytes(), b"abcdefGHI")
+        self.assertEqual((self.audio_dir / "vid.status").read_text(), "partial:141")
+        self.assertEqual(
+            self.record_stat.call_args_list,
+            [call("progressive_cache_writes"), call("progressive_cache_writes")],
+        )
+
     def test_progressive_cache_write_errors_are_swallowed(self):
         fh = self._open()
 
@@ -2111,6 +2172,19 @@ class TestFileHandlerCaches(_RealFileHandlerMixin, unittest.TestCase):
         response = Mock(status_code=206, headers={"Content-Range": "bytes 0-1/*"})
         self.handler._update_size_from_response("/a.m4a", response, 0)
         self.update_size.assert_not_called()
+
+    def test_size_uses_full_response_length_only_from_the_start(self):
+        path = "/liked_songs/a.m4a"
+        response = Mock(status_code=200, headers={"Content-Length": "19"})
+
+        self.handler._update_size_from_response(path, response, offset=4)
+        self.update_size.assert_not_called()
+        response.status_code = 206
+        self.handler._update_size_from_response(path, response, offset=0)
+        self.update_size.assert_not_called()
+        response.status_code = 200
+        self.handler._update_size_from_response(path, response, offset=0)
+        self.update_size.assert_called_once_with(path, 19)
 
     def test_content_range_total_parses_only_numeric_totals(self):
         self.assertIsNone(FileHandler._content_range_total(None))

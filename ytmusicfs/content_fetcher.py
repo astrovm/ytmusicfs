@@ -383,11 +383,12 @@ class ContentFetcher:
     ) -> list[str]:
         """List playlists/albums/liked_songs instantly using cached data."""
         if not directory_path:
-            directory_path = {
-                "playlist": "/playlists",
-                "album": "/albums",
-                "liked_songs": "/liked_songs",
-            }.get(playlist_type or "", "")
+            if playlist_type:
+                directory_path = {
+                    "playlist": "/playlists",
+                    "album": "/albums",
+                    "liked_songs": "/liked_songs",
+                }.get(playlist_type)
             if not directory_path:
                 self.logger.error(f"Invalid playlist type: {playlist_type}")
                 return [".", ".."]
@@ -450,7 +451,7 @@ class ContentFetcher:
 
     def _repair_unavailable_liked_songs_locally(self) -> bool:
         if not any(
-            str(track.get("path", "")).startswith("/liked_songs/")
+            str(track.get("path")).startswith("/liked_songs/")
             for track in self.cache.get_unavailable_tracks()
         ):
             return False
@@ -488,7 +489,7 @@ class ContentFetcher:
 
         album = result.get("title") if isinstance(result.get("title"), str) else None
         year = result.get("year")
-        tracks = result.get("tracks", [])
+        tracks = result.get("tracks")
         if not isinstance(tracks, list):
             return []
 
@@ -612,9 +613,12 @@ class ContentFetcher:
 
         if durations:
             self.cache.set_durations_batch(durations)
-        result_tracks = new_tracks
+        result_tracks = (
+            self._merge_tracks(new_tracks, existing_tracks)
+            if existing_tracks and is_partial
+            else new_tracks
+        )
         if existing_tracks and is_partial:
-            result_tracks = self._merge_tracks(new_tracks, existing_tracks)
             self.logger.info(
                 "Merged %d fetched tracks with %d cached tracks for %s",
                 len(new_tracks),

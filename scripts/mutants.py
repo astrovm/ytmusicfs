@@ -13,7 +13,7 @@ of the source a change is on. So this script:
 3. works out each mutant's source line by diffing its function against the unchanged
    copy mutmut writes next to it in mutants/;
 4. keeps only the mutants on the picked lines, and lists what lived by file and line.
-   CLI help copy and case changes to unquoted SQLite statements do not count.
+   CLI help copy and case changes to unquoted SQL or UTF-8 spelling do not count.
 
 Only what the coverage gate counts (``[tool.coverage.run]`` in pyproject.toml) is
 changed, and mutmut only changes code inside functions and methods. --out also writes
@@ -89,6 +89,7 @@ class Located:
     new: str
     cli_help_only: bool = False
     sqlite_case_only: bool = False
+    utf8_case_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -351,8 +352,40 @@ def _sqlite_case_free_shape(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str
     return ast.dump(NormalizeSQLiteCase().visit(normalized))
 
 
+class NormalizeUTF8Case(ast.NodeTransformer):
+    """Path text I/O accepts the same UTF-8 codec regardless of spelling case."""
+
+    def visit_Call(self, node: ast.Call) -> ast.Call:
+        self.generic_visit(node)
+        if isinstance(node.func, ast.Attribute) and node.func.attr in {
+            "read_text",
+            "write_text",
+        }:
+            for keyword in node.keywords:
+                value = keyword.value
+                if (
+                    keyword.arg == "encoding"
+                    and isinstance(value, ast.Constant)
+                    and isinstance(value.value, str)
+                    and value.value.lower() == "utf-8"
+                ):
+                    value.value = "utf-8"
+        return node
+
+
+def _utf8_case_free_shape(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    normalized = copy.deepcopy(node)
+    normalized.name = ""
+    return ast.dump(NormalizeUTF8Case().visit(normalized))
+
+
 def locate(
-    source: str, mutated: str, *, is_cli: bool = False, is_sqlite_cache: bool = False
+    source: str,
+    mutated: str,
+    *,
+    is_cli: bool = False,
+    is_sqlite_cache: bool = False,
+    is_path_text_io: bool = False,
 ) -> dict[str, Located]:
     """For each mutant function in `mutated` (the file mutmut wrote), the lines of
     `source` it changed. The unchanged copy mutmut keeps next to each mutant is the
@@ -362,6 +395,7 @@ def locate(
     nodes = {node.name: node for _, node in _defs(ast.parse(mutated))}
     found: dict[str, Located] = {}
     original_shapes: dict[str, str] = {}
+    original_encoding_shapes: dict[str, str] = {}
     for name, node in nodes.items():
         base, separator, suffix = name.partition(GENERATED)
         original = nodes.get(f"{base}{GENERATED}orig")
@@ -384,6 +418,17 @@ def locate(
                     cli_help_only=is_cli,
                     sqlite_case_only=is_sqlite_cache,
                 )
+        if is_path_text_io and "UTF-8" in "".join(after_lines):
+            if base not in original_encoding_shapes:
+                original_encoding_shapes[base] = _utf8_case_free_shape(original)
+            if _utf8_case_free_shape(node) == original_encoding_shapes[base]:
+                change = Located(
+                    change.first,
+                    change.last,
+                    change.old,
+                    change.new,
+                    utf8_case_only=True,
+                )
         found[name] = change
     return found
 
@@ -397,6 +442,8 @@ def collect(root: Path, file: str) -> list[Mutant]:
         mutated,
         is_cli=file == "ytmusicfs/cli.py",
         is_sqlite_cache=file == "ytmusicfs/cache.py",
+        is_path_text_io=file
+        in {"ytmusicfs/cache.py", "ytmusicfs/cli.py", "ytmusicfs/config.py"},
     )
     return [
         Mutant(file, key, code, where[key.rpartition(".")[2]])
@@ -432,6 +479,7 @@ def lived(mutants: Sequence[Mutant]) -> tuple[list[str], int]:
         if m.code not in SKIPPED_CODES
         and not m.where.cli_help_only
         and not m.where.sqlite_case_only
+        and not m.where.utf8_case_only
     ]
     left = sorted(
         (m for m in counted if m.code not in CAUGHT_CODES),

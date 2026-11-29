@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 
+import codecs
 import json
-from unittest.mock import Mock
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -45,9 +47,13 @@ class TestConfigManager:
         assert config.load_user_config() == {}
 
     def test_save_user_config_round_trips_as_sorted_json(self, config):
-        config.save_user_config({"last_browser": "brave", "a": 1})
+        with patch.object(
+            Path, "write_text", autospec=True, side_effect=Path.write_text
+        ) as write:
+            config.save_user_config({"last_browser": "brave", "a": 1})
 
         assert config.load_user_config() == {"last_browser": "brave", "a": 1}
+        assert codecs.lookup(write.call_args.kwargs["encoding"]).name == "utf-8"
         text = config.config_file.read_text(encoding="utf-8")
         assert text.endswith("\n")
         assert text.index('"a"') < text.index('"last_browser"')

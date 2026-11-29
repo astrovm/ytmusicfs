@@ -448,6 +448,31 @@ class TestSQLiteReporting:
         assert bool(rows) is not excluded
 
 
+class TestTextEncodingReporting:
+    @pytest.mark.parametrize(
+        ("mutated_args", "excluded"),
+        [
+            ('encoding="UTF-8", errors="replace"', True),
+            ('encoding="UTF-8", errors="strict"', False),
+            ('encoding=None, errors="replace"', False),
+            ('errors="replace"', False),
+            ('encoding="ASCII", errors="replace"', False),
+        ],
+    )
+    def test_only_spelling_case_of_utf8_is_excluded(self, mutated_args, excluded):
+        before = 'path.read_text(encoding="utf-8", errors="replace")'
+        after = f"path.read_text({mutated_args})"
+        source = f"def f():\n    {before}\n"
+        generated = (
+            f"def x_f__mutmut_orig():\n    {before}\n"
+            f"def x_f__mutmut_1():\n    {after}\n"
+        )
+        where = mutants.locate(source, generated, is_path_text_io=True)["x_f__mutmut_1"]
+        rows, total = mutants.lived([Mutant("ytmusicfs/config.py", "m", 0, where)])
+        assert total == (0 if excluded else 1)
+        assert bool(rows) is not excluded
+
+
 class TestSelect:
     def test_select_keeps_mutants_that_changed_a_line_in_the_ranges(self):
         spanning = mutant(0, 10, 14)
