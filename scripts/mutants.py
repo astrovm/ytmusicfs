@@ -26,13 +26,14 @@ import ast
 import copy
 import difflib
 import fnmatch
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -90,6 +91,7 @@ class Located:
     cli_help_only: bool = False
     sqlite_case_only: bool = False
     utf8_case_only: bool = False
+    exact_exclusion: str | None = None
 
 
 @dataclass(frozen=True)
@@ -379,23 +381,66 @@ def _utf8_case_free_shape(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     return ast.dump(NormalizeUTF8Case().visit(normalized))
 
 
+def function_shape(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    """Keep the executable structure but ignore the generated function name."""
+    normalized = copy.copy(node)
+    normalized.name = ""
+    return ast.dump(normalized)
+
+
+def mutation_fingerprint(name: str, before: str, after: str) -> str:
+    return hashlib.sha256("\0".join((name, before, after)).encode()).hexdigest()
+
+
+def exact_exclusions(root: Path, file: str) -> dict[str, str]:
+    project = root / "pyproject.toml"
+    if not project.exists():
+        return {}
+    tool = tomllib.loads(project.read_text("utf-8")).get("tool", {})
+    settings = tool.get("ytmusicfs-mutations", {}).get("exact-exclusions", {})
+    return dict(settings.get(file, {}))
+
+
+def _exact_exclusion_reason(
+    base: str,
+    original: ast.FunctionDef | ast.AsyncFunctionDef,
+    mutant: ast.FunctionDef | ast.AsyncFunctionDef,
+    shapes: dict[str, str],
+    exclusions: dict[str, str] | None,
+) -> str | None:
+    if not exclusions:
+        return None
+    if base not in shapes:
+        shapes[base] = function_shape(original)
+    return exclusions.get(
+        mutation_fingerprint(base, shapes[base], function_shape(mutant))
+    )
+
+
 def locate(
     source: str,
     mutated: str,
     *,
-    is_cli: bool = False,
-    is_sqlite_cache: bool = False,
-    is_path_text_io: bool = False,
+    file: str | None = None,
+    exclusions: dict[str, str] | None = None,
 ) -> dict[str, Located]:
     """For each mutant function in `mutated` (the file mutmut wrote), the lines of
     `source` it changed. The unchanged copy mutmut keeps next to each mutant is the
     original function verbatim, so diffing the two shows the change."""
+    is_cli = file == "ytmusicfs/cli.py"
+    is_sqlite_cache = file == "ytmusicfs/cache.py"
+    is_path_text_io = file in {
+        "ytmusicfs/cache.py",
+        "ytmusicfs/cli.py",
+        "ytmusicfs/config.py",
+    }
     starts = {mangle(c, node.name): node for c, node in _defs(ast.parse(source))}
     lines = mutated.split("\n")
     nodes = {node.name: node for _, node in _defs(ast.parse(mutated))}
     found: dict[str, Located] = {}
     original_shapes: dict[str, str] = {}
     original_encoding_shapes: dict[str, str] = {}
+    original_exact_shapes: dict[str, str] = {}
     for name, node in nodes.items():
         base, separator, suffix = name.partition(GENERATED)
         original = nodes.get(f"{base}{GENERATED}orig")
@@ -429,7 +474,10 @@ def locate(
                     change.new,
                     utf8_case_only=True,
                 )
-        found[name] = change
+        reason = _exact_exclusion_reason(
+            base, original, node, original_exact_shapes, exclusions
+        )
+        found[name] = replace(change, exact_exclusion=reason) if reason else change
     return found
 
 
@@ -440,10 +488,8 @@ def collect(root: Path, file: str) -> list[Mutant]:
     where = locate(
         (root / file).read_text("utf-8"),
         mutated,
-        is_cli=file == "ytmusicfs/cli.py",
-        is_sqlite_cache=file == "ytmusicfs/cache.py",
-        is_path_text_io=file
-        in {"ytmusicfs/cache.py", "ytmusicfs/cli.py", "ytmusicfs/config.py"},
+        file=file,
+        exclusions=exact_exclusions(root, file),
     )
     return [
         Mutant(file, key, code, where[key.rpartition(".")[2]])
@@ -480,6 +526,7 @@ def lived(mutants: Sequence[Mutant]) -> tuple[list[str], int]:
         and not m.where.cli_help_only
         and not m.where.sqlite_case_only
         and not m.where.utf8_case_only
+        and not m.where.exact_exclusion
     ]
     left = sorted(
         (m for m in counted if m.code not in CAUGHT_CODES),

@@ -323,8 +323,11 @@ class TestLikedSongsRepairer(unittest.TestCase):
         self.cache.mark_no_replacement.assert_called_once_with("old", path)
 
     def test_plan_one_returns_none_for_missing_video_id_or_path(self):
-        self.assertIsNone(self.repairer._plan_one({"path": "/liked_songs/a.m4a"}))
+        self.assertIsNone(
+            self.repairer._plan_one({"path": "/liked_songs/Artist - Song.m4a"})
+        )
         self.assertIsNone(self.repairer._plan_one({"videoId": "old"}))
+        self.cache.get.assert_not_called()
         self.client.search.assert_not_called()
 
     def test_plan_one_skips_when_artist_and_title_cannot_be_derived(self):
@@ -336,6 +339,16 @@ class TestLikedSongsRepairer(unittest.TestCase):
             )
 
         self.assertIsNone(result)
+        self.client.search.assert_not_called()
+
+    def test_plan_one_does_not_search_with_only_an_artist(self):
+        self.cache.get.return_value = [
+            {"videoId": "old", "artist": "Artist", "title": ""}
+        ]
+        plan = self.repairer._plan_one(
+            {"videoId": "old", "path": "/liked_songs/Artist - Song.m4a"}
+        )
+        self.assertIsNone(plan)
         self.client.search.assert_not_called()
 
     def test_plan_one_derives_artist_and_title_from_filename(self):
@@ -559,6 +572,51 @@ class TestLikedSongsRepairer(unittest.TestCase):
             ]
         )
 
+    def test_applying_multiple_repairs_updates_old_ids_and_preserves_saved_metadata(
+        self,
+    ):
+        key = "/liked_songs_processed"
+        rows = [{"videoId": f"old{i}", "filename": f"previous {i}.m4a"} for i in (1, 2)]
+        storage = {key: rows}
+        self.cache.get.side_effect = storage.get
+        self.cache.set.side_effect = storage.__setitem__
+        self.processor.extract_track_info.side_effect = lambda track: {
+            "videoId": track["videoId"]
+        }
+        repairs = [
+            LikedSongRepair(
+                path=f"/liked_songs/final {i}.m4a",
+                old_video_id=f"old{i}",
+                new_video_id=f"new{i}",
+                old_track={"album": f"Original {i}"},
+                replacement={"videoId": f"new{i}"},
+            )
+            for i in (1, 2)
+        ]
+
+        self.assertEqual(self.repairer.apply_repairs(repairs), 2)
+        self.assertEqual(
+            storage[key],
+            [
+                {
+                    "videoId": f"new{i}",
+                    "filename": f"final {i}.m4a",
+                    "album": f"Original {i}",
+                    "is_directory": False,
+                }
+                for i in (1, 2)
+            ],
+        )
+        self.assertEqual(
+            self.client.rate_song.call_args_list,
+            [
+                call("new1", "LIKE"),
+                call("old1", "INDIFFERENT"),
+                call("new2", "LIKE"),
+                call("old2", "INDIFFERENT"),
+            ],
+        )
+
     def test_apply_removals_without_sync_only_updates_cache(self):
         self.repairer.sync_account = False
         self.cache.get.return_value = [
@@ -615,6 +673,31 @@ class TestLikedSongsRepairerMatchScore(unittest.TestCase):
 
     def test_logger_defaults_to_ytmusicfs_logger(self):
         self.assertEqual(self.repairer.logger.name, "YTMusicFS")
+
+    def test_match_score_combines_multiple_artist_names_and_four_letter_title_tokens(
+        self,
+    ):
+        self.assertEqual(
+            self.repairer._match_score(
+                {
+                    "title": "Blue Morning",
+                    "artists": [
+                        {"name": "Arctic"},
+                        {"name": "Monkeys"},
+                        {"name": "Guest"},
+                        {},
+                    ],
+                },
+                "Arctic Monkeys",
+                "Blue Midnight",
+            ),
+            4,
+        )
+
+    def test_match_score_does_not_fabricate_a_missing_name(self):
+        self.assertEqual(
+            self.repairer._match_score({"artists": [{}]}, "XXXX", "XXXX"), 0
+        )
 
     def test_match_score_exact_title_and_artist(self):
         candidate = {"title": "Song", "artists": [{"name": "Artist"}, "bad"]}

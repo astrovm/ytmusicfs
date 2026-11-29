@@ -106,6 +106,34 @@ def _init_cache_db(cache_dir: Path) -> None:
         conn.commit()
 
 
+@pytest.mark.parametrize(
+    "handler_class",
+    [
+        MountCommandHandler,
+        UnmountCommandHandler,
+        StatusCommandHandler,
+        ConfigCommandHandler,
+        DoctorCommandHandler,
+        CacheCommandHandler,
+        RepairCommandHandler,
+        LogsCommandHandler,
+        ServiceCommandHandler,
+    ],
+)
+def test_command_uses_its_own_arguments_and_logger(handler_class, tmp_path):
+    args = make_command_args(tmp_path)
+    logger = logging.getLogger(f"test.cli.{handler_class.__name__}")
+
+    command = handler_class(args, logger)
+
+    assert command.args is args
+    assert command.logger is logger
+    if hasattr(command, "config"):
+        assert command.config.logger is logger
+        if handler_class is not ServiceCommandHandler:
+            assert command.config.cache_dir == Path(args.cache_dir)
+
+
 class TestPositiveInt:
     @pytest.mark.parametrize("value", ["0", "-5"])
     def test_positive_int_rejects_nonpositive_values(self, value):
@@ -677,15 +705,33 @@ class TestDoctorCommandHandler:
         assert "python fuse module: missing" in out
         assert "cache dir writable: ok" in out
 
+    def test_doctor_accepts_a_supported_runtime_without_node(self, tmp_path, capsys):
+        binaries = {"fusermount": "/usr/bin/fusermount", "quickjs": "/opt/bin/quickjs"}
+        with (
+            patch("ytmusicfs.cli.importlib.util.find_spec", return_value=object()),
+            patch("ytmusicfs.cli.shutil.which", side_effect=binaries.get) as which,
+        ):
+            args = make_command_args(tmp_path)
+            assert DoctorCommandHandler(args, logging.getLogger("test")).execute() == 0
+
+        assert "js runtime: ok" in capsys.readouterr().out
+        which.assert_any_call("quickjs")
+
 
 class TestCacheCommandHandler:
     @patch("ytmusicfs.cli.MountInspector.find_active_mount_point", return_value=None)
-    def test_cache_clear_removes_sqlite_files(self, mock_active_mount, tmp_path):
+    def test_cache_clear_removes_sqlite_files(
+        self, mock_active_mount, tmp_path, capsys
+    ):
         cache_dir = tmp_path / "cache"
         cache_dir.mkdir()
         _init_cache_db(cache_dir)
+        (cache_dir / "cache.db-wal").write_bytes(b"empty fixture")
+        (cache_dir / "cache.db-shm").write_bytes(b"empty fixture")
         audio_dir = cache_dir / "audio"
         audio_dir.mkdir()
+        ranges_dir = cache_dir / "ranges"
+        ranges_dir.mkdir()
         (audio_dir / "song.m4a").write_bytes(b"cache")
         args = make_command_args(tmp_path, cache_action="clear")
 
@@ -696,8 +742,42 @@ class TestCacheCommandHandler:
             (cache_dir / name).exists() for name in CacheCommandHandler.CACHE_FILES
         )
         assert not audio_dir.exists()
+        assert not ranges_dir.exists()
         assert not (cache_dir / ".clear_trigger").exists()
         assert not (cache_dir / ".refresh_trigger").exists()
+        assert "removed 5 files" in capsys.readouterr().out
+
+    def test_active_mount_trigger_preserves_error_and_releases_its_resources(
+        self, tmp_path
+    ):
+        args = make_command_args(tmp_path, cache_action="refresh")
+        logger = logging.getLogger("test.cache")
+        with (
+            patch(
+                "ytmusicfs.cli.MountInspector.find_active_mount_point",
+                return_value=tmp_path / "active",
+            ),
+            patch("ytmusicfs.thread_manager.ThreadManager") as make_thread_manager,
+            patch("ytmusicfs.cache.CacheManager") as make_cache,
+        ):
+            manager = make_thread_manager.return_value
+            cache = make_cache.return_value
+            cache.record_cache_trigger.side_effect = OSError(
+                "trigger directory unavailable"
+            )
+
+            with pytest.raises(OSError, match="trigger directory unavailable"):
+                CacheCommandHandler(args, logger).execute()
+
+        make_thread_manager.assert_called_once_with(logger=logger)
+        make_cache.assert_called_once_with(
+            thread_manager=manager,
+            cache_dir=args.cache_dir,
+            logger=logger,
+        )
+        cache.record_cache_trigger.assert_called_once_with("refresh")
+        cache.close.assert_called_once_with()
+        manager.shutdown.assert_called_once_with(wait=True, timeout=5.0)
 
     @patch("ytmusicfs.cli.MountInspector.find_active_mount_point", return_value=None)
     def test_cache_refresh_removes_sqlite_files_but_keeps_audio(

@@ -123,11 +123,17 @@ class TestThreadManager:
             release.set()
             assert completed.wait(5)
 
-        with patch("ytmusicfs.thread_manager.time.sleep", side_effect=fake_sleep):
+        with (
+            patch("ytmusicfs.thread_manager.time.monotonic", side_effect=[100, 100]),
+            patch(
+                "ytmusicfs.thread_manager.time.sleep", side_effect=fake_sleep
+            ) as sleep,
+        ):
             clean = manager.shutdown(wait=True, timeout=1.0)
 
         assert clean is True
         assert manager.get_active_tasks() == 0
+        sleep.assert_called_once_with(0.1)
 
     def test_shutdown_deadline_never_blocks_on_a_pool_with_active_work(self, manager):
         release = threading.Event()

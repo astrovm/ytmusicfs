@@ -1126,6 +1126,7 @@ class TestContentFetcherRefresh(unittest.TestCase):
         )
         self.cache.set.assert_not_called()
         self.assertEqual([record.levelno for record in logs.records], [logging.WARNING])
+        self.assertIn("no content", logs.records[0].getMessage().lower())
 
     def test_refresh_content_merges_equal_sized_partial_fetch(self):
         cached = [{"filename": "a.m4a", "videoId": "a"}]
@@ -1158,6 +1159,10 @@ class TestContentFetcherRefresh(unittest.TestCase):
         self.assertTrue(
             all(record.levelno == logging.WARNING for record in logs.records)
         )
+        reason, _, details = logs.records[-1].getMessage().partition(" for ")
+        self.assertTrue(reason.endswith("1"))
+        self.assertIn("/playlists/Mix", details)
+        self.assertIn("keeping 2 cached tracks", details)
         self.cache.set_refresh_metadata.assert_has_calls(
             [
                 call("/playlists/Mix_processed", 5000, "pending"),

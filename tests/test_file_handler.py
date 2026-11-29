@@ -2321,6 +2321,7 @@ class TestFileHandlerStreaming(unittest.TestCase):
         ) as status_check:
             self.assertEqual(self.handler.read(path, 4, 0, fh), b"0123")
             first_fd = self.handler.open_files[fh]["local_fd"]
+            (audio_dir / "vid.m4a").unlink()
             self.assertEqual(self.handler.read(path, 4, 4, fh), b"4567")
             self.assertEqual(self.handler.open_files[fh]["local_fd"], first_fd)
         self.assertEqual(status_check.call_count, 1)

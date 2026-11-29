@@ -135,3 +135,27 @@ pytest_add_cli_args = [
   "--ignore=tests/test_end_to_end.py",
   "--ignore-glob=tests/test_mutants*.py",
 ]
+
+# A fingerprint contains both full function ASTs and the original function name.
+# Changing either function invalidates the entry. Keep the behavior reason here.
+[tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/auth_adapter.py"]
+# _validate_client: first sentence of the terminal diagnostic is lowercase.
+"3a4d73806fbccb332b4a04a0770a61804e5a80ff01b909b077c780fabdaef784" = "Changes the diagnostic's case without changing the exception or retry count."
+
+[tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/content_fetcher.py"]
+# _refresh_tracks: uppercase, padded, and lowercase versions of "No content".
+"8c047279ff831f52209165c4a63cd6f68e95e28eda92af6679d6164368c1d76e" = "Only the warning's capitalization changes. The stale status and cached tracks are unchanged."
+"8d6ebd46f3a1b2cba7158e6b898ec1c38f02330e248cf6195692aa61761e3667" = "Only the warning text gains padding. The stale status and cached tracks are unchanged."
+"08ff82f75efabf6f1afc278dafd62c0db320a995f679f49a002a158400c580e1" = "Only the warning's capitalization changes. The stale status and cached tracks are unchanged."
+
+[tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/file_handler.py"]
+# _read_local_audio: pass None for cache_path only in the existing-FD branch.
+"924a2b92e266dc567c34a452194e4dfb178af133cc7c115da85865b885da52bb" = "This branch uses an open descriptor and does not use the path to open a file."
+
+[tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/repair.py"]
+# _find_replacement: change continue to break after a score misses the cutoff.
+"08438f55256c9cc2a98560684d0363ee31e3ea0973f9f819d4b52ed703b43641" = "Scores are sorted high to low. After one misses the cutoff, no later score can pass it."
+# _replace_cached_liked_track: replace the initial False flag with None.
+"ec57d3454a513633517e7ecb48bc6cecff07ae3390f8e49c9c64a5c93ecd168b" = "False and None are both false here. A replacement sets the flag to True before it is read."
+# _match_score: assign three instead of adding three to the initial zero.
+"d56ec6436c2acfabf06a952a5d34586fa2072b733e7e1680ce031f79720eb680" = "The score is zero at this point. Assigning three and adding three give the same score."

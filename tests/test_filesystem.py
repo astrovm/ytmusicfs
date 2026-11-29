@@ -1687,6 +1687,39 @@ class TestYouTubeMusicFSBackgroundWork(YouTubeMusicFSTestCase):
         self.assertIs(state["running"], False)
         self.mock_fetcher.fetch_playlist_content.assert_not_called()
 
+    def test_automatic_refresh_succeeds_without_albums_or_playlists(self):
+        self.fs.last_fs_activity = 0
+        self.mock_fetcher.PLAYLIST_REGISTRY = [{"type": "liked_songs"}]
+        with patch.object(self.fs, "_sleep_refresh_delay", side_effect=[True]):
+            self.fs._automatic_refresh_after_mount()
+
+        self.assertEqual(self.refresh_state()["last_result"], "ok")
+        self.mock_fetcher.fetch_playlist_content.assert_not_called()
+
+    def test_automatic_refresh_propagates_cancellation_while_waiting_for_idle(self):
+        self.fs.last_fs_activity = 0
+        self.mock_fetcher.PLAYLIST_REGISTRY = [
+            {"type": "album", "id": "MPREb_one", "path": "/albums/One", "name": "One"}
+        ]
+
+        def late_activity():
+            self.fs.last_fs_activity = 100
+
+        self.mock_fetcher.refresh_liked_songs_automatic.side_effect = late_activity
+        with (
+            patch("ytmusicfs.filesystem.time.time", return_value=100),
+            patch.object(
+                self.fs, "_sleep_refresh_delay", side_effect=[True, False]
+            ) as delay,
+        ):
+            self.fs._automatic_refresh_after_mount()
+
+        self.assertEqual(delay.call_args_list, [call(15), call(5)])
+        self.assertEqual(
+            self.refresh_state()["last_result"], "cancelled during shutdown"
+        )
+        self.mock_fetcher.fetch_playlist_content.assert_not_called()
+
     def test_automatic_refresh_backs_off_while_active_then_can_be_cancelled(self):
         self.fs.last_fs_activity = time.time() + 60
 
@@ -1761,7 +1794,7 @@ class TestYouTubeMusicFSBackgroundWork(YouTubeMusicFSTestCase):
             [{"filename": "song.m4a"}] if key == "/playlists/cached_processed" else []
         )
 
-        self.fs._prefetch_playlist_album_contents()
+        self.assertIs(self.fs._prefetch_playlist_album_contents(), True)
 
         self.mock_fetcher.fetch_playlist_content.assert_any_call(
             "PL_UNCACHED", "/playlists/uncached", force_refresh=False

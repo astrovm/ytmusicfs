@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import ast
 import json
 import os
 import subprocess
@@ -393,7 +394,9 @@ class TestCliHelpFilter:
             f"def x_f__mutmut_orig():\n    {before}\n"
             f"def x_f__mutmut_1():\n    {after}\n"
         )
-        where = mutants.locate(source, generated, is_cli=True)["x_f__mutmut_1"]
+        where = mutants.locate(source, generated, file="ytmusicfs/cli.py")[
+            "x_f__mutmut_1"
+        ]
 
         rows, total = mutants.lived([Mutant("ytmusicfs/cli.py", "m", 0, where)])
 
@@ -441,11 +444,48 @@ class TestSQLiteReporting:
             f"def x_f__mutmut_orig():\n    cursor.execute({before})\n"
             f"def x_f__mutmut_1():\n    cursor.execute({after})\n"
         )
-        where = mutants.locate(source, generated, is_sqlite_cache=True)["x_f__mutmut_1"]
+        where = mutants.locate(source, generated, file="ytmusicfs/cache.py")[
+            "x_f__mutmut_1"
+        ]
         rows, total = mutants.lived([Mutant("ytmusicfs/cache.py", "m", 0, where)])
 
         assert total == (0 if excluded else 1)
         assert bool(rows) is not excluded
+
+
+class TestExactReportingExclusions:
+    def test_exact_exclusion_preserves_neighboring_behavior_mutants(self, tmp_path):
+        file = "ytmusicfs/sample.py"
+        source = 'def f():\n    print("A diagnostic")\n    return 0\n'
+        display = source.replace("A diagnostic", "A DIAGNOSTIC")
+        behavior = display.replace("return 0", "return 1")
+        original = mutants.function_shape(ast.parse(source).body[0])
+        changed_copy = mutants.function_shape(ast.parse(display).body[0])
+        fingerprint = mutants.mutation_fingerprint("x_f", original, changed_copy)
+        (tmp_path / "pyproject.toml").write_text(
+            f'[tool.ytmusicfs-mutations.exact-exclusions."{file}"]\n'
+            f'"{fingerprint}" = "Only diagnostic capitalization changes."\n',
+            encoding="utf-8",
+        )
+        generated = (
+            source.replace("def f", "def x_f__mutmut_orig")
+            + display.replace("def f", "def x_f__mutmut_1")
+            + behavior.replace("def f", "def x_f__mutmut_2")
+        )
+
+        located = mutants.locate(
+            source, generated, exclusions=mutants.exact_exclusions(tmp_path, file)
+        )
+        assert (
+            located["x_f__mutmut_1"].exact_exclusion
+            == "Only diagnostic capitalization changes."
+        )
+        assert located["x_f__mutmut_2"].exact_exclusion is None
+        rows, total = mutants.lived(
+            [Mutant(file, name, 0, where) for name, where in located.items()]
+        )
+        assert total == 1
+        assert len(rows) == 1 and "return 1" in rows[0]
 
 
 class TestTextEncodingReporting:
@@ -467,7 +507,9 @@ class TestTextEncodingReporting:
             f"def x_f__mutmut_orig():\n    {before}\n"
             f"def x_f__mutmut_1():\n    {after}\n"
         )
-        where = mutants.locate(source, generated, is_path_text_io=True)["x_f__mutmut_1"]
+        where = mutants.locate(source, generated, file="ytmusicfs/config.py")[
+            "x_f__mutmut_1"
+        ]
         rows, total = mutants.lived([Mutant("ytmusicfs/config.py", "m", 0, where)])
         assert total == (0 if excluded else 1)
         assert bool(rows) is not excluded
