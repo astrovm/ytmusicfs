@@ -10,6 +10,7 @@ import time
 import unittest
 from concurrent.futures import Future
 from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, Mock, call, patch
 
 import requests
@@ -17,6 +18,9 @@ import requests
 from ytmusicfs.dependencies import FileHandlerDependencies
 from ytmusicfs.file_handler import FileHandler
 from ytmusicfs.models import StreamRequest
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 class TestFileHandler(unittest.TestCase):
@@ -52,7 +56,6 @@ class TestFileHandler(unittest.TestCase):
         )
 
         # Initialize class attributes
-        self.file_handler.next_fh = 1
         self.file_handler.downloader = Mock()
         self.file_handler.downloader.run_unless_downloading.side_effect = (
             lambda _video_id, write: write()
@@ -115,6 +118,15 @@ class TestFileHandler(unittest.TestCase):
         self.assertTrue(
             self.file_handler.open_files[file_handle]["initialized_event"].is_set()
         )
+
+    def test_open_creates_nested_audio_cache(self):
+        self.file_handler.cache_dir = self.cache_dir / "nested" / "cache"
+
+        fh = self.file_handler.open("/song.m4a", "video")
+
+        cache_path = Path(self.file_handler.open_files[fh]["cache_path"])
+        self.assertEqual(cache_path, self.cache_dir / "nested/cache/audio/video.m4a")
+        self.assertTrue(cache_path.parent.is_dir())
 
     def test_open_allocates_new_handle_when_path_already_open(self):
         """Test opening a file for a path that already has a handle, but expecting a new handle.
@@ -179,6 +191,17 @@ class TestFileHandler(unittest.TestCase):
             self.file_handler.open(path, video_id)
 
         self.assertEqual(context.exception.errno, errno.ENOENT)
+        self.assertEqual(context.exception.strerror, "Video unavailable")
+        self.cache.get_unavailable_track.assert_called_once_with(video_id)
+
+    def test_open_uses_default_unavailable_reason(self):
+        self.cache.get_unavailable_track.return_value = {"videoId": "missing"}
+
+        with self.assertRaises(OSError) as context:
+            self.file_handler.open("/liked_songs/missing.m4a", "missing")
+
+        self.assertEqual(context.exception.errno, errno.ENOENT)
+        self.assertEqual(context.exception.strerror, "Track unavailable")
 
     def test_open_allows_unavailable_video_when_audio_is_cached(self):
         path = "/playlists/my_playlist/song.m4a"
@@ -195,6 +218,7 @@ class TestFileHandler(unittest.TestCase):
 
         self.assertEqual(self.file_handler.open_files[fh]["stream_url"], "cached")
         self.assertEqual(self.file_handler.open_files[fh]["format_id"], "140")
+        self.file_handler._cached_audio_format.assert_called_once_with(video_id)
 
     @patch("ytmusicfs.file_handler.http_get")
     def test_read_streams_initial_readahead_window(self, mock_requests_get):
@@ -419,11 +443,15 @@ class TestFileHandler(unittest.TestCase):
         cache_path.write_bytes(b"abcdef")
         cache_path.with_name(f"{video_id}.status").write_text("partial:141")
         self.file_handler.open_files[fh]["format_id"] = "141"
+        self.file_handler.record_stat_callback = Mock()
 
         data = self.file_handler.read(path, 3, 2, fh)
 
         self.assertEqual(data, b"cde")
         self.yt_dlp_utils.extract_stream_url_async.assert_not_called()
+        self.file_handler.record_stat_callback.assert_called_once_with(
+            "progressive_cache_hits"
+        )
 
     def test_read_ignores_progressive_audio_cache_from_other_format(self):
         path = "/playlists/my_playlist/song.m4a"
@@ -599,7 +627,7 @@ class TestFileHandler(unittest.TestCase):
         video_id = "abc123"
         fh = self.file_handler.open(path, video_id)
         self.file_handler.record_stat_callback = Mock()
-        self.file_handler.get_file_size_callback = Mock(return_value=2 * 1024 * 1024)
+        self.file_handler.get_file_size_callback = {path: 2 * 1024 * 1024}.get
 
         result = self.file_handler.read(
             path,
@@ -872,6 +900,8 @@ class TestFileHandler(unittest.TestCase):
         path = "/playlists/my_playlist/song.m4a"
         video_id = "OFuzv2fm2PY"
         fh = self.file_handler.open(path, video_id)
+        self.file_handler.record_stat_callback = Mock()
+        self.cache.get_unavailable_track.reset_mock()
         self.cache.get_unavailable_track.return_value = {
             "videoId": video_id,
             "path": path,
@@ -883,6 +913,11 @@ class TestFileHandler(unittest.TestCase):
             self.file_handler.read(path, size=1024, offset=0, fh=fh)
 
         self.assertEqual(context.exception.errno, errno.ENOENT)
+        self.assertEqual(context.exception.strerror, "Video unavailable")
+        self.cache.get_unavailable_track.assert_called_once_with(video_id)
+        self.file_handler.record_stat_callback.assert_called_once_with(
+            "unavailable_cache_hits"
+        )
         self.yt_dlp_utils.extract_stream_url_async.assert_not_called()
         self.file_handler.downloader.download_file.assert_not_called()
 
@@ -1179,6 +1214,9 @@ class TestFileHandler(unittest.TestCase):
             )
 
         self.assertEqual(context.exception.errno, errno.EIO)
+        self.assertEqual(
+            context.exception.strerror, "Failed to stream content after all retries"
+        )
         mock_http_get.assert_not_called()
 
     @patch("ytmusicfs.file_handler.http_get")
@@ -1187,21 +1225,24 @@ class TestFileHandler(unittest.TestCase):
         self, mock_sleep, mock_http_get
     ):
         mock_http_get.return_value = self._stream_response(503)
+        path = "/liked_songs/song.m4a"
+        fh = self.file_handler.open(path, "video")
+        file_state = self.file_handler.open_files[fh]
+        file_state["stream_url"] = "https://example.com/stream.m4a"
 
         with self.assertRaises(OSError) as context:
-            self.file_handler._stream_content(
-                StreamRequest("https://example.com/stream.m4a", 0, 1024, retries=3)
-            )
+            self.file_handler.read(path, 1024, 0, fh)
 
         self.assertEqual(context.exception.errno, errno.EIO)
-        self.assertIn("HTTP 503", str(context.exception))
+        self.assertEqual(context.exception.strerror, "Stream failed: HTTP 503")
         mock_http_get.assert_called_once()
         mock_sleep.assert_not_called()
 
     def test_read_response_bytes_stops_iterating_once_size_is_reached(self):
         consumed = []
 
-        def chunks(chunk_size):
+        def chunks(chunk_size) -> Iterator[bytes]:
+            self.assertEqual(chunk_size, 2)
             for chunk in (b"ab", b"cd", b"ef"):
                 consumed.append(chunk)
                 yield chunk
@@ -1211,6 +1252,28 @@ class TestFileHandler(unittest.TestCase):
 
         self.assertEqual(FileHandler._read_response_bytes(response, 3, 2), b"abc")
         self.assertEqual(consumed, [b"ab", b"cd"])
+        consumed.clear()
+        self.assertEqual(FileHandler._read_response_bytes(response, 4, 2), b"abcd")
+        self.assertEqual(consumed, [b"ab", b"cd"])
+
+    @patch("ytmusicfs.file_handler.http_get")
+    def test_stream_content_requests_inclusive_range_and_streaming_options(self, get):
+        request = StreamRequest("https://example.com/song", 0, 5, path="/song.m4a")
+        get.return_value = self._stream_response(200, [b"sound"])
+        response = get.return_value.__enter__.return_value
+        response.headers = {"Content-Length": "5"}
+        self.file_handler.STREAM_TIMEOUT_SECONDS = 19
+        self.file_handler.STREAM_BUFFER_SIZE = 7
+
+        self.assertEqual(self.file_handler._stream_content(request), b"sound")
+
+        get.assert_called_once()
+        self.assertEqual(get.call_args.args, (request.url,))
+        self.assertEqual(get.call_args.kwargs["headers"]["Range"], "bytes=0-4")
+        self.assertTrue(get.call_args.kwargs["stream"])
+        self.assertEqual(get.call_args.kwargs["timeout"], 19)
+        response.iter_content.assert_called_once_with(chunk_size=7)
+        self.update_file_size_callback.assert_called_once_with(request.path, 5)
 
     def test_read_response_bytes_returns_short_data_when_stream_ends(self):
         response = Mock()
@@ -1356,7 +1419,20 @@ class TestFileHandler(unittest.TestCase):
         path = "/liked_songs/Artist - Song.m4a"
         video_id = "dead123"
         new_video_id = "new456"
-        fh = self.file_handler.open(path, video_id)
+        callback = Mock(return_value=new_video_id)
+        handler = FileHandler(
+            FileHandlerDependencies(
+                thread_manager=self.thread_manager,
+                cache_dir=self.cache_dir,
+                cache=self.cache,
+                logger=self.logger,
+                update_file_size=self.update_file_size_callback,
+                yt_dlp=self.yt_dlp_utils,
+                browser="brave",
+                on_stream_unavailable=callback,
+            )
+        )
+        fh = handler.open(path, video_id)
 
         # First call fails, second succeeds
         error_future = Future()
@@ -1380,17 +1456,12 @@ class TestFileHandler(unittest.TestCase):
             success_future,
         ]
 
-        callback = Mock(return_value=new_video_id)
-        self.file_handler.on_stream_unavailable = callback
-
-        with patch.object(
-            self.file_handler, "_stream_content", return_value=b"repaired_audio"
-        ):
-            data = self.file_handler.read(path, size=1024, offset=0, fh=fh)
+        with patch.object(handler, "_stream_content", return_value=b"repaired_audio"):
+            data = handler.read(path, size=1024, offset=0, fh=fh)
 
         self.assertEqual(data, b"repaired_audio")
         callback.assert_called_once_with(video_id, path)
-        self.assertEqual(self.file_handler.open_files[fh]["video_id"], new_video_id)
+        self.assertEqual(handler.open_files[fh]["video_id"], new_video_id)
 
     def test_read_auto_repair_raises_when_callback_returns_none(self):
         """Auto-repair should raise ENOENT when callback returns no replacement."""
@@ -1513,6 +1584,20 @@ class TestFileHandlerStreamInfo(_RealFileHandlerMixin, unittest.TestCase):
             ("SAPISIDHASH", True, ["A", "SAPISID"]),
         )
         self.assertEqual(FileHandler._summarize_auth(None, {}), ("none", False, []))
+
+    def test_summarize_auth_does_not_expose_secret_and_recognizes_secure_cookies(self):
+        for cookie in ("__Secure-3PAPISID", "__Secure-3PSID"):
+            with self.subTest(cookie=cookie):
+                self.assertEqual(
+                    FileHandler._summarize_auth(
+                        {"Authorization": "SAPISIDHASH1P fake"}, {cookie: "hidden"}
+                    ),
+                    ("SAPISIDHASH", True, [cookie]),
+                )
+        self.assertEqual(
+            FileHandler._summarize_auth({}, {"CONSENT": "accepted"}),
+            ("none", False, ["CONSENT"]),
+        )
 
     def test_normalize_cookies_accepts_cookie_objects_and_dicts(self):
         jar_cookie = Mock()
@@ -1659,6 +1744,7 @@ class TestFileHandlerCaches(_RealFileHandlerMixin, unittest.TestCase):
         with self.assertRaises(OSError) as context:
             self.handler.read("/a.m4a", 10, 0, 999)
         self.assertEqual(context.exception.errno, errno.EBADF)
+        self.assertEqual(context.exception.strerror, "Bad file descriptor")
 
     def test_read_reraises_stored_stream_error(self):
         fh = self._open()
@@ -1668,6 +1754,17 @@ class TestFileHandlerCaches(_RealFileHandlerMixin, unittest.TestCase):
         with self.assertRaises(OSError) as context:
             self.handler.read("/liked_songs/a.m4a", 10, 0, fh)
         self.assertEqual(context.exception.errno, errno.ENOENT)
+        self.assertEqual(context.exception.strerror, "Video unavailable")
+
+    def test_read_uses_default_message_for_an_unnamed_stream_error(self):
+        fh = self._open()
+        self.handler.open_files[fh]["status"] = "error"
+
+        with self.assertRaises(OSError) as context:
+            self.handler.read("/liked_songs/a.m4a", 10, 0, fh)
+
+        self.assertEqual(context.exception.errno, errno.EIO)
+        self.assertEqual(context.exception.strerror, "Unknown error")
 
     def test_read_zero_bytes_returns_empty_without_streaming(self):
         fh = self._open()
@@ -1681,7 +1778,7 @@ class TestFileHandlerCaches(_RealFileHandlerMixin, unittest.TestCase):
         (self.audio_dir / "vid.status").write_text("partial:140")
         self.handler.downloader.get_progress.return_value = {
             "status": "downloading",
-            "progress": 8,
+            "progress": 6,
         }
 
         with patch.object(self.handler, "_stream_content") as stream:
@@ -1689,6 +1786,7 @@ class TestFileHandlerCaches(_RealFileHandlerMixin, unittest.TestCase):
 
         self.assertEqual(data, b"2345")
         stream.assert_not_called()
+        self.handler.downloader.get_progress.assert_called_once_with("vid")
 
     def test_download_has_range_requires_enough_progress(self):
         self.assertFalse(FileHandler._download_has_range(None, 0, 1))
@@ -1698,6 +1796,9 @@ class TestFileHandlerCaches(_RealFileHandlerMixin, unittest.TestCase):
             )
         )
         self.assertTrue(FileHandler._download_has_range({"status": "complete"}, 0, 9))
+        self.assertFalse(
+            FileHandler._download_has_range({"status": "downloading"}, 0, 1)
+        )
 
     def test_read_remote_requires_stream_url(self):
         fh = self._open(stream_url="cached")
@@ -1706,6 +1807,45 @@ class TestFileHandlerCaches(_RealFileHandlerMixin, unittest.TestCase):
                 "/liked_songs/a.m4a", self.handler.open_files[fh], 0, 10
             )
         self.assertEqual(context.exception.errno, errno.EIO)
+
+    def test_read_reopens_a_stream_when_completed_audio_disappears(self):
+        audio = self.audio_dir / "vid.m4a"
+        audio.write_bytes(b"cached")
+        (self.audio_dir / "vid.status").write_text("complete:141")
+        path = "/liked_songs/a.m4a"
+        fh = self.handler.open(path, "vid")
+        self.yt_dlp.extract_stream_url_async.return_value = self._stream_result()
+        audio.unlink()
+
+        with patch.object(self.handler, "_stream_content", return_value=b"new stream"):
+            self.assertEqual(self.handler.read(path, 3, 0, fh), b"new")
+
+    def test_recent_handles_keep_only_the_last_hundred(self):
+        for index in range(102):
+            path = f"/liked_songs/{index}.m4a"
+            fh = self.handler.open(path, str(index))
+            self.handler.release(path, fh)
+
+        self.assertEqual(
+            [record["video_id"] for record in self.handler.get_recent_handles()],
+            [str(index) for index in range(2, 102)],
+        )
+
+    def test_release_reports_open_duration_and_read_totals(self):
+        path = "/liked_songs/a.m4a"
+        with patch("ytmusicfs.file_handler.time.time", return_value=100):
+            fh = self._open()
+        with patch.object(self.handler, "_stream_content", return_value=b"abc"):
+            self.assertEqual(self.handler.read(path, 2, 0, fh), b"ab")
+        with patch("ytmusicfs.file_handler.time.time", return_value=101):
+            self.handler.release(path, fh)
+
+        record = self.handler.get_recent_handles()[-1]
+        self.assertEqual(record["open_ms"], 1000)
+        self.assertEqual(record["read_calls"], 1)
+        self.assertEqual(record["requested_bytes"], 2)
+        self.assertEqual(record["read_ranges"], [[0, 2]])
+        self.assertFalse(record["stream_extracted"])
 
     def test_cached_range_drops_index_when_part_file_vanishes(self):
         fh = self._open(stream_url=None)
@@ -1733,9 +1873,7 @@ class TestFileHandlerCaches(_RealFileHandlerMixin, unittest.TestCase):
         range_dir.mkdir(parents=True)
         (range_dir / "0-8.part").write_bytes(b"abcdefgh")
 
-        data = self.handler._read_cached_range(
-            "/liked_songs/a.m4a", self.handler.open_files[fh], 6, 10
-        )
+        data = self.handler.read("/liked_songs/a.m4a", 10, 6, fh)
 
         self.assertEqual(data, b"gh")
 
@@ -1943,6 +2081,19 @@ class TestFileHandlerStreaming(unittest.TestCase):
             self.assertEqual(self.handler.read(path, 4096, 4, fh), b"")
         stream.assert_called_once()
 
+    def test_readahead_reuses_exact_buffer_boundaries(self):
+        path = "/liked_songs/a.m4a"
+        fh = self._open_streaming(path)
+        data = b"a" * self.handler.READAHEAD_INITIAL_BYTES
+        with (
+            patch.object(self.handler, "_stream_content", return_value=data) as stream,
+            patch.object(self.handler, "_cache_range"),
+        ):
+            self.assertEqual(self.handler.read(path, 1, 10, fh), b"a")
+            self.assertEqual(self.handler.read(path, len(data), 10, fh), data)
+
+        stream.assert_called_once()
+
     def test_complete_cached_audio_reuses_one_descriptor(self):
         audio_dir = Path(self.temp_dir) / "audio"
         audio_dir.mkdir(parents=True, exist_ok=True)
@@ -1957,7 +2108,9 @@ class TestFileHandlerStreaming(unittest.TestCase):
             wraps=self.handler._cached_audio_format,
         ) as status_check:
             self.assertEqual(self.handler.read(path, 4, 0, fh), b"0123")
+            first_fd = self.handler.open_files[fh]["local_fd"]
             self.assertEqual(self.handler.read(path, 4, 4, fh), b"4567")
+            self.assertEqual(self.handler.open_files[fh]["local_fd"], first_fd)
         self.assertEqual(status_check.call_count, 1)
 
         fd = self.handler.open_files[fh]["local_fd"]

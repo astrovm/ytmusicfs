@@ -3,7 +3,7 @@
 import logging
 import time
 import unittest
-from unittest.mock import ANY, Mock, patch
+from unittest.mock import ANY, Mock, call, patch
 
 from ytmusicfs.content_fetcher import ContentFetcher, RefreshRequest
 from ytmusicfs.dependencies import ContentFetcherDependencies
@@ -352,7 +352,9 @@ class TestContentFetcher(unittest.TestCase):
         )
 
         # Verify expected calls
-        self.yt_dlp_utils.extract_playlist_content.assert_called_once()
+        self.yt_dlp_utils.extract_playlist_content.assert_called_once_with(
+            "PL123", 2, "brave"
+        )
         self.assertEqual(self.processor.extract_track_info.call_count, 2)
 
         # Verify results
@@ -367,14 +369,15 @@ class TestContentFetcher(unittest.TestCase):
         self.cache.get_refresh_metadata.return_value = (time.time() - 7200, "stale")
         self.client.get_album.return_value = {
             "title": "Album Name",
-            "trackCount": 1,
+            "trackCount": 2,
             "tracks": [
                 {
                     "videoId": "vid1",
                     "title": "Song 1",
                     "artists": [{"name": "Artist 1"}],
                     "duration": "3:00",
-                }
+                },
+                {"videoId": "vid2", "title": "Song 2"},
             ],
         }
         self.processor.extract_track_info.return_value = {
@@ -386,7 +389,7 @@ class TestContentFetcher(unittest.TestCase):
         }
 
         result = self.fetcher.fetch_playlist_content(
-            "MPREb_123", "/albums/test", limit=10000
+            "MPREb_123", "/albums/test", limit=1
         )
 
         self.assertEqual(result, ["artist_1_-_song_1.m4a"])
@@ -395,6 +398,10 @@ class TestContentFetcher(unittest.TestCase):
         self.processor.extract_track_info.assert_called_once()
         track_info = self.processor.extract_track_info.call_args.args[0]
         self.assertEqual(track_info["album"], "Album Name")
+        self.assertNotIn("artist", track_info)
+        self.cache.set_refresh_metadata.assert_called_with(
+            "/albums/test_processed", ANY, "stale"
+        )
 
     def test_fetch_regular_playlist_content_keeps_yt_dlp_path(self):
         self.cache.get_refresh_metadata.return_value = (time.time() - 7200, "stale")
@@ -409,9 +416,7 @@ class TestContentFetcher(unittest.TestCase):
             "duration_seconds": 180,
         }
 
-        result = self.fetcher.fetch_playlist_content(
-            "PL123", "/playlists/test", limit=10000
-        )
+        result = self.fetcher.fetch_playlist_content("PL123", "/playlists/test")
 
         self.assertEqual(result, ["artist_1_-_song_1.m4a"])
         self.yt_dlp_utils.extract_playlist_content.assert_called_once_with(
@@ -422,16 +427,22 @@ class TestContentFetcher(unittest.TestCase):
     def test_fetch_playlist_content_missing_id_uses_cache(self):
         """Missing route IDs should degrade to cached entries instead of crashing."""
         cached_tracks = [{"filename": "cached_song.m4a", "videoId": "vid1"}]
-        self.cache.get.return_value = cached_tracks
+        self.cache.get.side_effect = {"/albums/broken_processed": cached_tracks}.get
+        self.fetcher.cache_directory_callback = Mock()
 
         result = self.fetcher.fetch_playlist_content(None, "/albums/broken", limit=2)
 
         self.assertEqual(result, ["cached_song.m4a"])
         self.yt_dlp_utils.extract_playlist_content.assert_not_called()
+        self.fetcher.cache_directory_callback.assert_called_once_with(
+            "/albums/broken", cached_tracks
+        )
 
     def test_fetch_playlist_content_missing_id_refreshes_registry_once(self):
         self.fetcher.PLAYLIST_REGISTRY = []
-        self.cache.get.return_value = []
+        self.cache.get.side_effect = {
+            "/playlists/miau_processed": [{"filename": "old.m4a"}]
+        }.get
 
         def refresh_registry(force_refresh=False):
             self.assertTrue(force_refresh)
@@ -445,14 +456,35 @@ class TestContentFetcher(unittest.TestCase):
             ]
 
         self.fetcher._initialize_playlist_registry = Mock(side_effect=refresh_registry)
-        self.fetcher.refresh_content = Mock(
-            return_value=[{"filename": "song.m4a", "videoId": "vid1"}]
+        self.yt_dlp_utils.extract_playlist_content.return_value = [{"id": "vid1"}]
+        self.yt_dlp_utils.get_last_playlist_total_count.return_value = 1
+        self.processor.extract_track_info.return_value = {
+            "artist": "New",
+            "title": "Song",
+            "videoId": "vid1",
+        }
+        self.fetcher.cache_directory_callback = Mock()
+
+        result = self.fetcher.fetch_playlist_content(
+            None, "/playlists/miau", limit=2, force_refresh=True
         )
 
-        result = self.fetcher.fetch_playlist_content(None, "/playlists/miau", limit=2)
-
-        self.assertEqual(result, ["song.m4a"])
-        self.fetcher.refresh_content.assert_called_once()
+        self.assertEqual(result, ["new_-_song.m4a"])
+        self.yt_dlp_utils.extract_playlist_content.assert_called_once_with(
+            "PL_MIAU", 2, "brave"
+        )
+        self.fetcher.cache_directory_callback.assert_called_once_with(
+            "/playlists/miau",
+            [
+                {
+                    "artist": "New",
+                    "title": "Song",
+                    "videoId": "vid1",
+                    "filename": "new_-_song.m4a",
+                    "is_directory": False,
+                }
+            ],
+        )
 
     def test_stale_content_read_uses_existing_tracks(self):
         cached_tracks = [{"filename": "cached_song.m4a", "videoId": "vid1"}]
@@ -722,14 +754,22 @@ class TestContentFetcher(unittest.TestCase):
         self.cache.is_track_unavailable.assert_not_called()
 
     def test_readdir_liked_songs_uses_cache_without_network(self):
-        self.cache.get.return_value = [{"filename": "song.m4a", "videoId": "new"}]
+        cached = [{"filename": "song.m4a", "videoId": "new"}]
+        self.cache.get.side_effect = {"/liked_songs_processed": cached}.get
+        self.fetcher.cache_directory_callback = Mock()
         self.cache.get_unavailable_tracks.return_value = [
             {"videoId": "old", "path": "/liked_songs/song.m4a"}
         ]
 
-        result = self.fetcher.readdir_playlist_by_type("liked_songs", "/liked_songs")
+        result = self.fetcher.readdir_playlist_by_type("liked_songs")
 
         self.assertEqual(result, [".", "..", "song.m4a"])
+        self.cache.get_directory_listing_with_attrs.assert_called_once_with(
+            "/liked_songs"
+        )
+        self.fetcher.cache_directory_callback.assert_called_once_with(
+            "/liked_songs", cached
+        )
         self.yt_dlp_utils.extract_playlist_content.assert_not_called()
         self.client.search.assert_not_called()
 
@@ -743,12 +783,20 @@ class TestContentFetcher(unittest.TestCase):
                 "path": "/liked_songs",
             }
         ]
-        self.cache.get.return_value = []
+        self.cache.get.side_effect = {
+            "/liked_songs_processed": [{"filename": "old.m4a", "videoId": "old"}]
+        }.get
         self.cache.get_unavailable_tracks.return_value = [
             {"videoId": "old", "path": "/liked_songs/song.m4a"}
         ]
-        self.yt_dlp_utils.extract_playlist_content.return_value = []
-        self.yt_dlp_utils.get_last_playlist_total_count.return_value = 0
+        self.yt_dlp_utils.extract_playlist_content.return_value = [{"id": "new"}]
+        self.yt_dlp_utils.get_last_playlist_total_count.side_effect = {"LM": 10}.get
+        self.processor.extract_track_info.return_value = {
+            "videoId": "new",
+            "artist": "A",
+            "title": "T",
+        }
+        self.fetcher.cache_directory_callback = Mock()
         mock_repairer = mock_repairer_class.return_value
         mock_repairer.repair.return_value = {
             "checked": 1,
@@ -765,6 +813,28 @@ class TestContentFetcher(unittest.TestCase):
         mock_repairer_class.assert_called_once()
         dependencies = mock_repairer_class.call_args.args[0]
         self.assertFalse(dependencies.sync_account)
+        self.assertIs(dependencies.client, self.client)
+        self.assertIs(dependencies.cache, self.cache)
+        self.assertIs(dependencies.processor, self.processor)
+        self.assertIs(dependencies.yt_dlp, self.yt_dlp_utils)
+        self.assertEqual(dependencies.browser, "brave")
+        self.assertIs(dependencies.logger, self.logger)
+        self.cache.set_refresh_metadata.assert_called_with(
+            "/liked_songs_processed", ANY, "stale"
+        )
+        path, tracks = self.fetcher.cache_directory_callback.call_args.args
+        self.assertEqual(path, "/liked_songs")
+        self.assertEqual([track["videoId"] for track in tracks], ["new", "old"])
+
+    @patch("ytmusicfs.repair.LikedSongsRepairer")
+    def test_local_repair_succeeds_only_when_a_track_is_repaired(self, repairer):
+        self.cache.get_unavailable_tracks.return_value = [
+            {"path": "/liked_songs/old.m4a"}
+        ]
+        repairer.return_value.repair.side_effect = [{"repaired": 0}, {"repaired": 1}]
+
+        self.assertFalse(self.fetcher._repair_unavailable_liked_songs_locally())
+        self.assertTrue(self.fetcher._repair_unavailable_liked_songs_locally())
 
     def test_get_playlist_id_from_name_honors_type_filter(self):
         # Configure mock state
@@ -851,6 +921,14 @@ class TestContentFetcher(unittest.TestCase):
         )
         self.cache.get_directory_listing_with_attrs.assert_called_once_with("/albums")
 
+        self.cache.get_directory_listing_with_attrs.reset_mock()
+        self.assertEqual(
+            self.fetcher.readdir_playlist_by_type("playlist"), [".", "..", "a"]
+        )
+        self.cache.get_directory_listing_with_attrs.assert_called_once_with(
+            "/playlists"
+        )
+
     def test_readdir_playlist_by_type_rejects_unknown_type(self):
         with self.assertLogs("test", level="ERROR"):
             result = self.fetcher.readdir_playlist_by_type("podcast")
@@ -927,6 +1005,9 @@ class TestContentFetcher(unittest.TestCase):
         self.assertIsNone(self.fetcher._get_expected_total_count("PL1"))
         self.yt_dlp_utils.get_last_playlist_total_count.return_value = 10
         self.assertEqual(self.fetcher._get_expected_total_count("PL1"), 10)
+        self.yt_dlp_utils.get_last_playlist_total_count.assert_has_calls(
+            [call("PL1"), call("PL1")]
+        )
 
 
 class TestContentFetcherApiTracks(unittest.TestCase):
@@ -1011,7 +1092,7 @@ class TestContentFetcherRefresh(unittest.TestCase):
         cached = [{"filename": "a.m4a", "videoId": "a"}]
         self.cache.get.return_value = cached
 
-        with self.assertLogs("test", level="WARNING"):
+        with self.assertLogs("test", level="WARNING") as logs:
             result = self.fetcher.refresh_content(self._request(Mock(return_value=[])))
 
         self.assertIs(result, cached)
@@ -1019,6 +1100,74 @@ class TestContentFetcherRefresh(unittest.TestCase):
             "/playlists/Mix_processed", ANY, "stale"
         )
         self.cache.set.assert_not_called()
+        self.assertEqual([record.levelno for record in logs.records], [logging.WARNING])
+
+    def test_refresh_content_merges_equal_sized_partial_fetch(self):
+        cached = [{"filename": "a.m4a", "videoId": "a"}]
+        self.cache.get.return_value = cached
+        fetch = Mock(return_value=[{"videoId": "b"}])
+
+        result = self.fetcher.refresh_content(
+            self._request(fetch, expected_total=lambda: 10)
+        )
+
+        self.assertEqual([track["videoId"] for track in result], ["b", "a"])
+
+    def test_refresh_content_keeps_larger_cache_on_partial_fetch(self):
+        cached = [
+            {"filename": f"{video}.m4a", "videoId": video} for video in ("a", "b")
+        ]
+        self.cache.get.return_value = cached
+        fetch = Mock(return_value=[{"videoId": "c"}])
+
+        with (
+            patch("ytmusicfs.content_fetcher.time.time", return_value=5000),
+            self.assertLogs("test", level="WARNING") as logs,
+        ):
+            result = self.fetcher.refresh_content(
+                self._request(fetch, expected_total=lambda: 10)
+            )
+
+        self.assertIs(result, cached)
+        self.cache.set.assert_not_called()
+        self.assertTrue(
+            all(record.levelno == logging.WARNING for record in logs.records)
+        )
+        self.cache.set_refresh_metadata.assert_has_calls(
+            [
+                call("/playlists/Mix_processed", 5000, "pending"),
+                call("/playlists/Mix_processed", 5000, "stale"),
+            ]
+        )
+
+    def test_refresh_content_replaces_cache_at_completion_boundary(self):
+        self.cache.get.side_effect = {
+            "/playlists/Mix_processed": [{"filename": "old.m4a", "videoId": "old"}]
+        }.get
+        fetched = [{"videoId": str(index), "duration": index} for index in range(19)]
+        fetch = Mock(return_value=fetched)
+
+        with patch("ytmusicfs.content_fetcher.time.time", return_value=5000):
+            result = self.fetcher.refresh_content(
+                self._request(fetch, expected_total=lambda: 20)
+            )
+
+        self.assertEqual(
+            [track["videoId"] for track in result], [str(index) for index in range(19)]
+        )
+        self.cache.set.assert_called_once_with("/playlists/Mix_processed", result)
+        self.fetcher.cache_directory_callback.assert_called_once_with(
+            "/playlists/Mix", result
+        )
+        self.cache.set_refresh_metadata.assert_has_calls(
+            [
+                call("/playlists/Mix_processed", 5000, "pending"),
+                call("/playlists/Mix_processed", 5000, "fresh"),
+            ]
+        )
+        self.cache.set_durations_batch.assert_called_once_with(
+            {str(index): index for index in range(19)}
+        )
 
     def test_refresh_content_serves_cache_with_unknown_refresh_age(self):
         cached = [{"filename": "a.m4a", "videoId": "a"}]
@@ -1026,19 +1175,38 @@ class TestContentFetcherRefresh(unittest.TestCase):
         self.cache.get_refresh_metadata.return_value = (None, None)
         fetch = Mock()
 
-        result = self.fetcher.refresh_content(self._request(fetch, force=False))
+        with self.assertLogs("test", level="DEBUG") as log:
+            result = self.fetcher.refresh_content(self._request(fetch, force=False))
 
         self.assertEqual(
             result, [{"filename": "a.m4a", "videoId": "a", "is_directory": False}]
         )
         fetch.assert_not_called()
+        self.assertIn("last refresh: unknown", log.output[0])
+        self.fetcher.cache_directory_callback.assert_called_once_with(
+            "/playlists/Mix", result
+        )
+
+    def test_refresh_content_uses_age_from_requested_cache_key(self):
+        self.cache.get.return_value = [{"filename": "a.m4a", "videoId": "a"}]
+        self.cache.get_refresh_metadata.side_effect = lambda key: (
+            (4000, "fresh") if key == "/playlists/Mix_processed" else (None, None)
+        )
+
+        with (
+            patch("ytmusicfs.content_fetcher.time.time", return_value=4060),
+            self.assertLogs("test", level="DEBUG") as log,
+        ):
+            self.fetcher.refresh_content(self._request(Mock(), force=False))
+
+        self.assertTrue(log.output[0].endswith("last refresh: 60s ago)"))
 
     def test_refresh_content_skips_entries_without_video_id(self):
         self.cache.get.return_value = None
         fetched = [
             None,
             {},
-            {"title": "no id"},
+            {"title": "no id", "duration": 120},
             {"id": "v1", "title": "Song", "duration": 200, "uploader": "Up"},
         ]
 
@@ -1049,6 +1217,33 @@ class TestContentFetcherRefresh(unittest.TestCase):
         info = self.fetcher.processor.extract_track_info.call_args.args[0]
         self.assertEqual(info["artist"], "Up")
         self.assertEqual(info["duration_seconds"], 200)
+
+    def test_refresh_content_preserves_existing_metadata_and_fills_the_unknown_artist(
+        self,
+    ):
+        self.cache.get.return_value = None
+        fetched = [
+            {
+                "videoId": "a",
+                "duration_seconds": 30,
+                "duration": 60,
+                "artist": "Original",
+                "uploader": "Elsewhere",
+            },
+            {"videoId": "b", "duration": "1:00"},
+        ]
+
+        result = self.fetcher.refresh_content(self._request(Mock(return_value=fetched)))
+
+        processed = [
+            item.args[0]
+            for item in self.fetcher.processor.extract_track_info.call_args_list
+        ]
+        self.assertEqual(processed[0]["duration_seconds"], 30)
+        self.assertEqual(processed[0]["artist"], "Original")
+        self.assertNotIn("duration_seconds", processed[1])
+        self.assertEqual(processed[1]["artist"], "Unknown Artist")
+        self.assertEqual([track["is_directory"] for track in result], [False, False])
 
     def test_refresh_content_merge_deduplicates_by_video_id(self):
         cached = [
@@ -1100,6 +1295,7 @@ class TestContentFetcherRegistryStartup(unittest.TestCase):
         fetcher = build_fetcher(self.cache, self.client)
 
         self.assertTrue(fetcher.registry_loaded_from_cache)
+        self.assertIsNone(fetcher.cache_directory_callback)
         self.assertEqual(fetcher.get_playlist_id_from_name("Mix", "playlist"), "PL1")
         self.client.get_library_playlists.assert_not_called()
 
@@ -1114,17 +1310,36 @@ class TestContentFetcherRegistryStartup(unittest.TestCase):
 
     def test_refresh_library_roots_republishes_root_listings(self):
         self.cache.get.return_value = SAVED_REGISTRY
+        self.client.get_library_albums.return_value = [
+            {"title": "Live", "browseId": "MPREb_1"}
+        ]
+        self.cache.get_refresh_metadata.side_effect = {
+            "playlist_registry": (4999, "fresh")
+        }.get
         fetcher = build_fetcher(self.cache, self.client)
         published: dict[str, list[str]] = {}
         fetcher.cache_directory_callback = lambda path, tracks: published.update(
             {path: [track["filename"] for track in tracks]}
         )
 
-        fetcher.refresh_library_roots()
+        with patch("ytmusicfs.content_fetcher.time.time", return_value=5000):
+            fetcher.refresh_library_roots()
 
-        self.client.get_library_playlists.assert_called_once()
+        self.client.get_library_playlists.assert_called_once_with(limit=1000)
+        self.client.get_library_albums.assert_called_once_with(limit=1000)
         self.assertEqual(published["/playlists"], ["Mix", "New"])
+        self.assertEqual(published["/albums"], ["Live"])
+        self.assertEqual(
+            fetcher.get_playlist_entry_from_path("/albums/Live")["id"], "MPREb_1"
+        )
         self.assertEqual(fetcher.get_playlist_id_from_name("New", "playlist"), "PL2")
+        self.cache.set_refresh_metadata.assert_has_calls(
+            [
+                call("playlist_registry", 5000, "fresh"),
+                call("/playlists_listing", 5000, "fresh"),
+                call("/albums_listing", 5000, "fresh"),
+            ]
+        )
 
     def test_unreadable_saved_registry_falls_back_to_network(self):
         self.cache.get.side_effect = [RuntimeError("corrupt"), None]
@@ -1139,12 +1354,13 @@ class TestContentFetcherRegistryStartup(unittest.TestCase):
         self.cache.get.return_value = None
         listings = {
             "/playlists": {
-                ".": {},
+                ".": {"playlistId": "dot"},
+                "..": {"playlistId": "parent"},
                 "Mix": {"playlistId": "PL1"},
                 "NoId": {},
                 "Broken": "not a dict",
             },
-            "/albums": {"Alb": {"id": "MPREb_1"}},
+            "/albums": {"Alb": {"browseId": "MPREb_1"}, "Legacy": {"id": "MPREb_2"}},
         }
         self.cache.get_directory_listing_with_attrs.side_effect = listings.get
 
@@ -1155,7 +1371,61 @@ class TestContentFetcherRegistryStartup(unittest.TestCase):
         self.assertEqual(fetcher.get_playlist_id_from_name("Alb", "album"), "MPREb_1")
         self.assertIsNone(fetcher.get_playlist_id_from_name("NoId"))
         self.assertIsNone(fetcher.get_playlist_id_from_name("Broken"))
+        self.assertIsNone(fetcher.get_playlist_id_from_name("."))
+        self.assertIsNone(fetcher.get_playlist_id_from_name(".."))
+        self.assertEqual(
+            fetcher.get_playlist_entry_from_path("/liked_songs"), SAVED_REGISTRY[0]
+        )
+        self.assertEqual(
+            fetcher.get_playlist_entry_from_path("/albums/Legacy")["id"], "MPREb_2"
+        )
         self.client.get_library_playlists.assert_not_called()
+
+    def test_registry_rebuild_does_not_return_a_non_text_route_id(self):
+        self.cache.get.return_value = None
+        self.cache.get_directory_listing_with_attrs.side_effect = {
+            "/playlists": {"Broken": {"playlistId": 12}, "Mix": {"playlistId": "PL1"}},
+        }.get
+
+        fetcher = build_fetcher(self.cache, self.client)
+
+        self.assertIsNone(fetcher.get_playlist_id_from_name("Broken", "playlist"))
+        self.assertEqual(fetcher.get_playlist_id_from_name("Mix", "playlist"), "PL1")
+
+    def test_registry_rebuild_checks_albums_after_missing_playlists_listing(self):
+        self.cache.get.return_value = None
+        self.cache.get_directory_listing_with_attrs.side_effect = {
+            "/albums": {"Album": {"browseId": "MPREb_1"}}
+        }.get
+
+        fetcher = build_fetcher(self.cache, self.client)
+
+        self.assertTrue(fetcher.registry_loaded_from_cache)
+        self.assertEqual(fetcher.get_playlist_id_from_name("Album", "album"), "MPREb_1")
+        self.client.get_library_playlists.assert_not_called()
+
+    def test_cached_registry_skips_invalid_entries_and_reuses_lookup_index(self):
+        self.cache.get.side_effect = {
+            "playlist_registry_entries": [
+                *SAVED_REGISTRY,
+                "bad",
+                {
+                    "name": "Broken",
+                    "id": 12,
+                    "type": "playlist",
+                    "path": "/playlists/Broken",
+                },
+            ]
+        }.get
+        fetcher = build_fetcher(self.cache, self.client)
+
+        with patch.object(
+            fetcher, "_set_playlist_registry", wraps=fetcher._set_playlist_registry
+        ) as rebuild:
+            self.assertEqual(fetcher.get_playlist_id_from_name("Mix"), "PL1")
+            self.assertIsNone(fetcher.get_playlist_entry_from_path("/playlists/Broken"))
+
+        rebuild.assert_not_called()
 
     def test_initialize_registry_skips_network_when_recently_refreshed(self):
         self.cache.get.return_value = SAVED_REGISTRY
@@ -1165,6 +1435,73 @@ class TestContentFetcherRegistryStartup(unittest.TestCase):
         fetcher._initialize_playlist_registry()
 
         self.client.get_library_playlists.assert_not_called()
+
+    def test_registry_refreshes_at_one_hour(self):
+        self.cache.get.return_value = SAVED_REGISTRY
+        fetcher = build_fetcher(self.cache, self.client)
+        self.cache.get_refresh_metadata.return_value = (1000, "fresh")
+
+        with patch("ytmusicfs.content_fetcher.time.time", return_value=4600):
+            fetcher._initialize_playlist_registry()
+
+        self.client.get_library_playlists.assert_called_once_with(limit=1000)
+
+    def test_registry_keeps_lost_album_when_cache_count_looks_complete(self):
+        cached_album = {
+            "name": "Old",
+            "id": "MPREb_Old",
+            "type": "album",
+            "path": "/albums/Old",
+        }
+        self.cache.get.return_value = [*SAVED_REGISTRY, cached_album]
+        fetcher = build_fetcher(self.cache, self.client)
+
+        fetcher.refresh_library_roots()
+
+        self.assertEqual(
+            fetcher.get_playlist_entry_from_path("/albums/Old"), cached_album
+        )
+        self.assertIsNone(fetcher.get_playlist_entry_from_path("/playlists/New"))
+
+    def test_registry_accepts_four_of_five_cached_entries(self):
+        playlists = [
+            {
+                "name": f"P{i}",
+                "id": f"PL{i}",
+                "type": "playlist",
+                "path": f"/playlists/P{i}",
+            }
+            for i in range(3)
+        ]
+        same_name = {**playlists[0], "id": "PLduplicate"}
+        self.cache.get.return_value = [SAVED_REGISTRY[0], same_name, *playlists]
+        fetcher = build_fetcher(self.cache, self.client)
+        self.client.get_library_playlists.return_value = [
+            {"title": p["name"], "playlistId": p["id"]} for p in playlists
+        ]
+
+        fetcher.refresh_library_roots()
+
+        self.cache.set.assert_called_once()
+        self.assertEqual(fetcher.get_playlist_id_from_name("P0"), "PL0")
+
+    def test_registry_names_reserved_playlists_and_albums_without_title(self):
+        self.cache.get.return_value = None
+        self.client.get_library_playlists.return_value = [
+            {"title": ".", "playlistId": "PL1"}
+        ]
+        self.client.get_library_albums.return_value = [
+            {"title": "..", "browseId": "MPREb_1"}
+        ]
+        fetcher = build_fetcher(self.cache, self.client)
+        fetcher.processor.sanitize_filename.side_effect = lambda title: (
+            "" if title in {".", ".."} else title
+        )
+
+        fetcher.refresh_library_roots()
+
+        self.assertEqual(fetcher.get_playlist_id_from_name("playlist_PL1"), "PL1")
+        self.assertEqual(fetcher.get_playlist_id_from_name("album_MPREb_1"), "MPREb_1")
 
     def test_initialize_registry_skips_podcast_playlist(self):
         self.cache.get.return_value = []

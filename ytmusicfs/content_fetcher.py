@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 import time
 import traceback
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from ytmusicfs.dependencies import ContentFetcherDependencies, RepairDependencies
 from ytmusicfs.logging_utils import add_secret_redaction
@@ -12,6 +14,7 @@ from ytmusicfs.yt_dlp_utils import PARTIAL_PLAYLIST_COMPLETE_RATIO
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from typing import TypeIs
 
 
 @dataclass(frozen=True)
@@ -37,11 +40,7 @@ class ContentFetcher:
         self.logger = add_secret_redaction(dependencies.logger)
         self.browser = dependencies.browser
         self.yt_dlp_utils = dependencies.yt_dlp
-        self.PLAYLIST_REGISTRY: list[RegistryEntry] = []
-        self._registry_by_path: dict[str, RegistryEntry] = {}
-        self._registry_by_name: dict[str, RegistryEntry] = {}
-        self._registry_by_name_type: dict[tuple[str, str], RegistryEntry] = {}
-        self._indexed_registry = self.PLAYLIST_REGISTRY
+        self._set_playlist_registry([])
         self.cache_directory_callback: (
             Callable[[str, list[dict[str, Any]]], None] | None
         ) = None
@@ -82,8 +81,8 @@ class ContentFetcher:
             for entry in registry
             if isinstance(entry.get("path"), str)
         }
-        self._registry_by_name = {}
-        self._registry_by_name_type = {}
+        self._registry_by_name: dict[str, RegistryEntry] = {}
+        self._registry_by_name_type: dict[tuple[str, str], RegistryEntry] = {}
         for entry in registry:
             name = entry["name"]
             entry_type = entry["type"]
@@ -184,15 +183,13 @@ class ContentFetcher:
         cached_data = self.cache.get(self.PLAYLIST_REGISTRY_CACHE_KEY)
         if not isinstance(cached_data, list):
             return self._registry_from_cached_root_listings()
-        return [
-            cast("RegistryEntry", entry)
-            for entry in cached_data
-            if isinstance(entry, dict)
-            and all(
-                isinstance(entry.get(key), str)
-                for key in ("name", "id", "type", "path")
-            )
-        ]
+        return [entry for entry in cached_data if self._is_registry_entry(entry)]
+
+    @staticmethod
+    def _is_registry_entry(entry: object) -> TypeIs[RegistryEntry]:
+        return isinstance(entry, dict) and all(
+            isinstance(entry.get(key), str) for key in ("name", "id", "type", "path")
+        )
 
     def _load_cached_playlist_registry(self) -> bool:
         """Use the saved registry when it has more than the built-in liked songs."""
@@ -228,20 +225,20 @@ class ContentFetcher:
         if len(registry) < len(cached_entries) * self.MIN_REGISTRY_RETAIN_RATIO:
             return True
 
-        cached_paths = {
-            str(entry.get("path"))
-            for entry in cached_entries
-            if entry.get("type") in {"playlist", "album"} and entry.get("path")
-        }
-        current_paths = {
-            str(entry.get("path"))
-            for entry in registry
-            if entry.get("type") in {"playlist", "album"} and entry.get("path")
-        }
+        cached_paths = self._library_paths(cached_entries)
+        current_paths = self._library_paths(registry)
         if not cached_paths:
             return False
         retained_ratio = len(cached_paths & current_paths) / len(cached_paths)
         return retained_ratio < self.MIN_REGISTRY_RETAIN_RATIO
+
+    @staticmethod
+    def _library_paths(entries: list[Any]) -> set[str]:
+        return {
+            str(entry.get("path"))
+            for entry in entries
+            if entry.get("type") in {"playlist", "album"} and entry.get("path")
+        }
 
     def _registry_from_cached_root_listings(self) -> list[RegistryEntry]:
         registry: list[RegistryEntry] = [
@@ -320,9 +317,7 @@ class ContentFetcher:
                 return self.fetch_playlist_content(
                     playlist_entry["id"], path, limit, force_refresh
                 )
-            existing_tracks = self.cache.get(cache_key)
-            if not isinstance(existing_tracks, list):
-                existing_tracks = []
+            existing_tracks = self._cached_tracks(cache_key)
             if existing_tracks:
                 self.logger.warning("Missing playlist ID for %s, using cache", path)
                 self._cache_directory_listing_with_attrs(path, existing_tracks)
@@ -330,18 +325,21 @@ class ContentFetcher:
             self.logger.error("Missing playlist ID for %s", path)
             return []
 
-        expected_total: int | None = None
+        expected_total: int | None = (
+            None  # pragma: no mutate; set before the album count is read
+        )
+        is_album = path.startswith("/albums/")
 
         def fetch_tracks(lim: int) -> list[dict[str, Any]]:
             nonlocal expected_total
-            if path.startswith("/albums/"):
+            if is_album:
                 result = self.client.get_album(playlist_id)
                 expected_total = self._api_track_count(result)
                 return self._api_track_entries(result, lim)
             return self._fetch_playlist_tracks(playlist_id, lim)
 
         def get_expected_total() -> int | None:
-            if path.startswith("/albums/"):
+            if is_album:
                 return expected_total
             return self._get_expected_total_count(playlist_id)
 
@@ -386,11 +384,12 @@ class ContentFetcher:
     ) -> list[str]:
         """List playlists/albums/liked_songs instantly using cached data."""
         if not directory_path:
-            directory_path = {
+            root_paths = {
                 "playlist": "/playlists",
                 "album": "/albums",
                 "liked_songs": "/liked_songs",
-            }.get(playlist_type or "", "")
+            }
+            directory_path = root_paths.get(playlist_type) if playlist_type else None
             if not directory_path:
                 self.logger.error(f"Invalid playlist type: {playlist_type}")
                 return [".", ".."]
@@ -453,7 +452,7 @@ class ContentFetcher:
 
     def _repair_unavailable_liked_songs_locally(self) -> bool:
         if not any(
-            str(track.get("path", "")).startswith("/liked_songs/")
+            str(track.get("path")).startswith("/liked_songs/")
             for track in self.cache.get_unavailable_tracks()
         ):
             return False
@@ -491,7 +490,7 @@ class ContentFetcher:
 
         album = result.get("title") if isinstance(result.get("title"), str) else None
         year = result.get("year")
-        tracks = result.get("tracks", [])
+        tracks = result.get("tracks")
         if not isinstance(tracks, list):
             return []
 
@@ -605,22 +604,28 @@ class ContentFetcher:
                 request.path,
             )
         if not fetched_tracks and existing_tracks:
-            return self._keep_cached_tracks(request, existing_tracks, "No content")
+            self.logger.warning(
+                "No content for %s; keeping %d cached tracks",
+                request.path,
+                len(existing_tracks),
+            )
+            return self._keep_cached_tracks(request, existing_tracks)
 
         new_tracks, durations = self._process_track_entries(fetched_tracks)
         if self._should_keep_cached(existing_tracks, new_tracks, is_partial):
-            return self._keep_cached_tracks(
-                request, existing_tracks, f"Partial fetch returned {len(new_tracks)}"
+            self.logger.warning(
+                "Partial fetch returned %d for %s; keeping %d cached tracks",
+                len(new_tracks),
+                request.path,
+                len(existing_tracks),
             )
+            return self._keep_cached_tracks(request, existing_tracks)
 
         if durations:
             self.cache.set_durations_batch(durations)
-        result_tracks = (
-            self._merge_tracks(new_tracks, existing_tracks)
-            if existing_tracks and is_partial
-            else new_tracks
-        )
+        result_tracks = new_tracks
         if existing_tracks and is_partial:
+            result_tracks = self._merge_tracks(new_tracks, existing_tracks)
             self.logger.info(
                 "Merged %d fetched tracks with %d cached tracks for %s",
                 len(new_tracks),
@@ -670,14 +675,7 @@ class ContentFetcher:
         self,
         request: RefreshRequest,
         existing_tracks: list[dict[str, Any]],
-        reason: str,
     ) -> list[dict[str, Any]]:
-        self.logger.warning(
-            "%s for %s; keeping %d cached tracks",
-            reason,
-            request.path,
-            len(existing_tracks),
-        )
         self._set_refresh_status(request.cache_key, RefreshStatus.STALE)
         return existing_tracks
 

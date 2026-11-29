@@ -21,6 +21,14 @@ LOG_DIR = Path.home() / ".cache" / "ytmusicfs" / "logs"
 LOG_FILE = LOG_DIR / "ytmusicfs.log"
 SYSTEMD_USER_DIR = Path.home() / ".config" / "systemd" / "user"
 SYSTEMD_SERVICE_FILE = SYSTEMD_USER_DIR / "ytmusicfs.service"
+SYSTEMD_UNIT_DESCRIPTION = "Description=YTMusicFS mount"
+SERVICE_ACTION_HELP = {
+    "install": "Install and enable the user service without starting it",
+    "start": "Start the user service",
+    "stop": "Stop the user service",
+    "restart": "Restart the user service",
+    "status": "Show user service status",
+}
 JS_RUNTIMES = ("node", "bun", "deno", "quickjs")
 
 
@@ -631,7 +639,7 @@ class LogsCommandHandler:
             print(str(LOG_FILE))
             return 0
 
-        lines = LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = LOG_FILE.read_bytes().decode(errors="replace").splitlines()
         for line in lines[-self.args.tail :]:
             print(line)
         return 0
@@ -642,7 +650,6 @@ class ServiceCommandHandler:
 
     def __init__(self, args: argparse.Namespace, logger: logging.Logger) -> None:
         self.args = args
-        self.logger = add_secret_redaction(logger)
         self.config = ConfigManager(logger=logger)
 
     def execute(self) -> int:
@@ -657,18 +664,18 @@ class ServiceCommandHandler:
             "last_browser"
         ):
             print_error(
-                "Missing saved mount settings. Run: ytmusicfs mount "
+                "Missing saved mount settings. Run: ytmusicfs mount "  # pragma: no mutate; diagnostic copy
                 "--mount-point ~/Music/ytmusic --browser brave"
             )
             return 1
 
         executable = shutil.which("ytmusicfs") or sys.argv[0]
         SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
-        SYSTEMD_SERVICE_FILE.write_text(
+        SYSTEMD_SERVICE_FILE.write_bytes(
             "\n".join(
                 [
                     "[Unit]",
-                    "Description=YTMusicFS mount",
+                    SYSTEMD_UNIT_DESCRIPTION,
                     "",
                     "[Service]",
                     "Type=simple",
@@ -680,8 +687,7 @@ class ServiceCommandHandler:
                     "WantedBy=default.target",
                     "",
                 ]
-            ),
-            encoding="utf-8",
+            ).encode()
         )
         print(f"Installed {SYSTEMD_SERVICE_FILE}")
         if self.run_systemctl("daemon-reload") != 0:
@@ -696,7 +702,8 @@ class ServiceCommandHandler:
         try:
             subprocess.run(command, check=True, capture_output=True, text=True)
         except FileNotFoundError:
-            print_error("Missing systemctl in PATH.")
+            # This message explains why systemctl cannot run.
+            print_error("Missing systemctl in PATH.")  # pragma: no mutate
             return 1
         except subprocess.CalledProcessError as error:
             stderr = error.stderr.strip()
@@ -709,11 +716,25 @@ class ServiceCommandHandler:
 
 
 def _add_mount_commands(subparsers: Any) -> None:
-    mount_parser = subparsers.add_parser("mount", help="Mount YouTube Music filesystem")
-    mount_parser.add_argument("--mount-point", "-m", help="Mount point directory")
-    mount_parser.add_argument("--cache-dir", "-c", help="Cache directory")
+    mount_parser = subparsers.add_parser(
+        "mount",
+        help="Mount YouTube Music filesystem",
+    )
     mount_parser.add_argument(
-        "--foreground", "-f", action="store_true", help="Run in foreground"
+        "--mount-point",
+        "-m",
+        help="Mount point directory",
+    )
+    mount_parser.add_argument(
+        "--cache-dir",
+        "-c",
+        help="Cache directory",
+    )
+    mount_parser.add_argument(
+        "--foreground",
+        "-f",
+        action="store_true",
+        help="Run in foreground",
     )
     add_debug_option(mount_parser)
     mount_parser.add_argument(
@@ -726,7 +747,8 @@ def _add_mount_commands(subparsers: Any) -> None:
     )
 
     unmount_parser = subparsers.add_parser(
-        "unmount", help="Unmount YouTube Music filesystem"
+        "unmount",
+        help="Unmount YouTube Music filesystem",
     )
     unmount_parser.add_argument(
         "--mount-point",
@@ -740,23 +762,35 @@ def _add_mount_commands(subparsers: Any) -> None:
 
 
 def _add_library_commands(subparsers: Any) -> None:
-    status_parser = subparsers.add_parser("status", help="Show YTMusicFS status")
+    status_parser = subparsers.add_parser(
+        "status",
+        help="Show YTMusicFS status",
+    )
     add_common_options(status_parser)
     status_parser.set_defaults(
         func=lambda args: StatusCommandHandler(args, setup_logging(args)).execute()
     )
 
-    config_parser = subparsers.add_parser("config", help="Show or update saved config")
+    config_parser = subparsers.add_parser(
+        "config",
+        help="Show or update saved config",
+    )
     add_common_options(config_parser)
     config_subparsers = config_parser.add_subparsers(
         dest="config_action", required=True
     )
-    config_show_parser = config_subparsers.add_parser("show", help="Show saved config")
+    config_show_parser = config_subparsers.add_parser(
+        "show",
+        help="Show saved config",
+    )
     add_deferred_common_options(config_show_parser)
     config_show_parser.set_defaults(
         func=lambda args: ConfigCommandHandler(args, setup_logging(args)).execute()
     )
-    config_set_parser = config_subparsers.add_parser("set", help="Set saved config")
+    config_set_parser = config_subparsers.add_parser(
+        "set",
+        help="Set saved config",
+    )
     add_deferred_common_options(config_set_parser)
     config_set_parser.add_argument(
         "key", choices=sorted(ConfigCommandHandler.VALID_KEYS)
@@ -766,7 +800,10 @@ def _add_library_commands(subparsers: Any) -> None:
         func=lambda args: ConfigCommandHandler(args, setup_logging(args)).execute()
     )
 
-    doctor_parser = subparsers.add_parser("doctor", help="Check local setup")
+    doctor_parser = subparsers.add_parser(
+        "doctor",
+        help="Check local setup",
+    )
     add_common_options(doctor_parser)
     doctor_parser.set_defaults(
         func=lambda args: DoctorCommandHandler(args, setup_logging(args)).execute()
@@ -783,28 +820,41 @@ def _add_library_commands(subparsers: Any) -> None:
 
 
 def _add_cache_commands(subparsers: Any) -> None:
-    cache_parser = subparsers.add_parser("cache", help="Inspect or clear cache")
+    cache_parser = subparsers.add_parser(
+        "cache",
+        help="Inspect or clear cache",
+    )
     add_common_options(cache_parser)
     cache_subparsers = cache_parser.add_subparsers(dest="cache_action", required=True)
-    cache_stats_parser = cache_subparsers.add_parser("stats", help="Show cache stats")
+    cache_stats_parser = cache_subparsers.add_parser(
+        "stats",
+        help="Show cache stats",
+    )
     add_deferred_common_options(cache_stats_parser)
     cache_stats_parser.set_defaults(
         func=lambda args: CacheCommandHandler(args, setup_logging(args)).execute()
     )
-    cache_clear_parser = cache_subparsers.add_parser("clear", help="Clear cache files")
+    cache_clear_parser = cache_subparsers.add_parser(
+        "clear",
+        help="Clear cache files",
+    )
     add_deferred_common_options(cache_clear_parser)
     cache_clear_parser.set_defaults(
         func=lambda args: CacheCommandHandler(args, setup_logging(args)).execute()
     )
     cache_refresh_parser = cache_subparsers.add_parser(
-        "refresh", help="Clear metadata cache but keep cached audio"
+        "refresh",
+        help="Clear metadata cache but keep cached audio",
     )
     add_deferred_common_options(cache_refresh_parser)
     cache_refresh_parser.set_defaults(
         func=lambda args: CacheCommandHandler(args, setup_logging(args)).execute()
     )
 
-    logs_parser = subparsers.add_parser("logs", help="Show recent logs")
+    logs_parser = subparsers.add_parser(
+        "logs",
+        help="Show recent logs",
+    )
     logs_parser.add_argument(
         "--tail",
         type=positive_int,
@@ -812,10 +862,15 @@ def _add_cache_commands(subparsers: Any) -> None:
         help="Print the last N log lines (default: 50)",
     )
     logs_parser.add_argument(
-        "--path", action="store_true", help="Print the log file path"
+        "--path",
+        action="store_true",
+        help="Print the log file path",
     )
     logs_parser.add_argument(
-        "--debug", "-d", action="store_true", help="Enable debug logging"
+        "--debug",
+        "-d",
+        action="store_true",
+        help="Enable debug logging",
     )
     logs_parser.set_defaults(
         skip_log_file=True,
@@ -825,20 +880,14 @@ def _add_cache_commands(subparsers: Any) -> None:
 
 def _add_service_command(subparsers: Any) -> None:
     service_parser = subparsers.add_parser(
-        "service", help="Manage the systemd user service"
+        "service",
+        help="Manage the systemd user service",
     )
     add_debug_option(service_parser)
     service_subparsers = service_parser.add_subparsers(
         dest="service_action", required=True
     )
-    service_help = {
-        "install": "Install and enable the user service without starting it",
-        "start": "Start the user service",
-        "stop": "Stop the user service",
-        "restart": "Restart the user service",
-        "status": "Show user service status",
-    }
-    for action, help_text in service_help.items():
+    for action, help_text in SERVICE_ACTION_HELP.items():
         service_action_parser = service_subparsers.add_parser(
             action,
             help=help_text,
@@ -871,7 +920,8 @@ def main() -> int:
     args = parser.parse_args()
     handler = getattr(args, "func", None)
     if not callable(handler):
-        parser.error("No command handler configured")
+        # Argparse's exit status is tested separately from this developer diagnostic.
+        parser.error("No command handler configured")  # pragma: no mutate
     result = handler(args)
     return result if isinstance(result, int) else 1
 

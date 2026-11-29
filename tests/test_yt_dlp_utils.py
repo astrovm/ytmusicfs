@@ -90,6 +90,9 @@ class TestYTDLPUtils(unittest.TestCase):
         # The reported total survives even though no attempt returned tracks.
         self.assertEqual(utils.get_last_playlist_total_count("LM"), 10)
 
+    @patch(
+        "ytmusicfs.yt_dlp_utils.YT_DLP_JS_RUNTIMES", {"node": {"path": "/fixture/node"}}
+    )
     @patch("ytmusicfs.yt_dlp_utils.YoutubeDL")
     def test_stream_extraction_enables_ejs_runtime(self, mock_youtube_dl):
         info = {
@@ -113,9 +116,7 @@ class TestYTDLPUtils(unittest.TestCase):
         self.assertEqual(
             opts["extractor_args"], {"youtube": {"formats": ["missing_pot"]}}
         )
-        self.assertIn("node", opts["js_runtimes"])
-        # Only assert deno if it's available in this environment
-        # (js_runtimes now dynamically detects available runtimes)
+        self.assertEqual(opts["js_runtimes"], {"node": {"path": "/fixture/node"}})
 
     @patch("ytmusicfs.yt_dlp_utils.YoutubeDL")
     def test_reuses_cached_browser_cookie_file(self, mock_youtube_dl):

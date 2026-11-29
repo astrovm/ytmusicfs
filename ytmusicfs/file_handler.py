@@ -34,6 +34,8 @@ class FileHandler:
     PROBE_EOF_OFFSET = 1024 * 1024
     PROBE_TAIL_BYTES = 512 * 1024
     STREAM_INFO_TTL = 60 * 60
+    STREAM_TIMEOUT_SECONDS = 30
+    STREAM_BUFFER_SIZE = 64 * 1024
     # Remote reads fetch ahead of the player and grow while playback stays
     # sequential, so most FUSE reads are served from memory instead of HTTP.
     READAHEAD_INITIAL_BYTES = 256 * 1024
@@ -52,7 +54,6 @@ class FileHandler:
         self.update_file_size_callback = dependencies.update_file_size
         self.record_stat_callback = dependencies.record_stat
         self.get_file_size_callback = dependencies.get_file_size
-        self.thread_manager = dependencies.thread_manager
         self.yt_dlp_utils = dependencies.yt_dlp
         self.on_stream_unavailable = dependencies.on_stream_unavailable
 
@@ -95,7 +96,7 @@ class FileHandler:
             if preview.startswith("SAPISIDHASH"):
                 label = "SAPISIDHASH"
             else:
-                label = preview.split(" ", 1)[0]
+                label = preview.partition(" ")[0]
         else:
             label = "none"
 
@@ -137,13 +138,8 @@ class FileHandler:
                 "cookies": None,
                 "status": "ready",
                 "error": None,
-                "path": path,
                 "bytes_read": 0,
                 "cache_started": False,
-                "stream_extracted": False,
-                "read_calls": 0,
-                "requested_bytes": 0,
-                "read_ranges": [],
                 "opened_at": time.time(),
                 "initialized_event": threading.Event(),
             }
@@ -172,6 +168,8 @@ class FileHandler:
                         f"Failed to stream after {request.retries} attempts: {error}",
                     ) from error
                 time.sleep(attempt.delay)
+            except OSError:
+                raise
             except Exception as error:
                 self.logger.error("Unexpected streaming error: %s", error)
                 raise OSError(errno.EIO, f"Streaming error: {error!s}") from error
@@ -183,7 +181,6 @@ class FileHandler:
         base_headers: dict[str, str],
         cookies: dict[str, str] | None,
     ) -> bytes:
-        buffer_size = 64 * 1024
         end_byte = request.offset + request.size - 1
         headers = {**base_headers, "Range": f"bytes={request.offset}-{end_byte}"}
         self.logger.debug("Streaming with range: %d-%d", request.offset, end_byte)
@@ -192,7 +189,7 @@ class FileHandler:
             headers=headers,
             cookies=cookies,
             stream=True,
-            timeout=30,
+            timeout=self.STREAM_TIMEOUT_SECONDS,
         ) as response:
             if response.status_code == 416:
                 self._record_stat("range_416_eof")
@@ -206,7 +203,9 @@ class FileHandler:
                 raise OSError(errno.EIO, f"Stream failed: HTTP {response.status_code}")
             if request.path:
                 self._update_size_from_response(request.path, response, request.offset)
-            return self._read_response_bytes(response, request.size, buffer_size)
+            return self._read_response_bytes(
+                response, request.size, self.STREAM_BUFFER_SIZE
+            )
 
     @staticmethod
     def _read_response_bytes(
@@ -283,13 +282,13 @@ class FileHandler:
         return data[offset - start : offset - start + size]
 
     def _read_complete_local_audio(
-        self, file_info: FileHandleState, cache_path: Path, offset: int, size: int
+        self, file_info: FileHandleState, offset: int, size: int
     ) -> bytes:
         """Serve fully cached audio from one descriptor kept for the handle."""
         with self.file_handle_lock:
             fd = file_info.get("local_fd")
             if fd is None:
-                fd = os.open(cache_path, os.O_RDONLY)
+                fd = os.open(file_info["cache_path"], os.O_RDONLY)
                 file_info["local_fd"] = fd
                 file_info["stream_url"] = "cached"
         return os.pread(fd, size, offset)
@@ -297,16 +296,16 @@ class FileHandler:
     def _read_local_audio(
         self, file_info: FileHandleState, offset: int, size: int
     ) -> bytes | None:
-        cache_path = Path(file_info["cache_path"])
         if file_info.get("local_fd") is not None:
-            return self._read_complete_local_audio(file_info, cache_path, offset, size)
+            return self._read_complete_local_audio(file_info, offset, size)
 
+        cache_path = Path(file_info["cache_path"])
         video_id = file_info["video_id"]
         if not cache_path.exists():
             return None
 
         if self._check_cached_audio(video_id):
-            return self._read_complete_local_audio(file_info, cache_path, offset, size)
+            return self._read_complete_local_audio(file_info, offset, size)
 
         cached_data = self._read_available_audio_cache(
             cache_path, video_id, file_info.get("format_id"), offset, size

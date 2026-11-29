@@ -1,4 +1,5 @@
 import argparse
+import configparser
 import logging
 import runpy
 import sqlite3
@@ -11,7 +12,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from ytmusicfs import cli
+from ytmusicfs import __version__, cli
 from ytmusicfs.cli import (
     CacheCommandHandler,
     ConfigCommandHandler,
@@ -40,7 +41,7 @@ def config_dirs(tmp_path, monkeypatch):
     monkeypatch.setattr("ytmusicfs.cli.LOG_FILE", tmp_path / "logs" / "ytmusicfs.log")
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def restore_root_logging():
     root = logging.getLogger()
     saved_handlers = list(root.handlers)
@@ -925,7 +926,7 @@ class TestLogsCommandHandler:
 class TestServiceCommandHandler:
     @pytest.fixture
     def service_file(self, tmp_path, monkeypatch):
-        service_file = tmp_path / "systemd" / "ytmusicfs.service"
+        service_file = tmp_path / "systemd" / "user" / "ytmusicfs.service"
         monkeypatch.setattr("ytmusicfs.cli.SYSTEMD_USER_DIR", service_file.parent)
         monkeypatch.setattr("ytmusicfs.cli.SYSTEMD_SERVICE_FILE", service_file)
         return service_file
@@ -939,21 +940,40 @@ class TestServiceCommandHandler:
             }
         )
 
-    @patch("ytmusicfs.cli.subprocess.run")
-    @patch("ytmusicfs.cli.shutil.which", return_value="/usr/bin/ytmusicfs")
+    @pytest.mark.parametrize("on_path", [True, False])
     def test_service_install_writes_user_unit(
-        self, mock_which, mock_run, tmp_path, service_file
+        self, tmp_path, service_file, monkeypatch, capsys, on_path
     ):
         self._save_mount_settings(tmp_path)
         args = argparse.Namespace(service_action="install", debug=False)
+        executable = "/usr/bin/ytmusicfs" if on_path else "/custom/bin/ytmusicfs"
+        monkeypatch.setattr(sys, "argv", [executable, "service", "install"])
+        if not on_path:
+            service_file.parent.mkdir(parents=True)
 
-        result = ServiceCommandHandler(args, logging.getLogger("test")).execute()
+        with (
+            patch("ytmusicfs.cli.subprocess.run") as mock_run,
+            patch(
+                "ytmusicfs.cli.shutil.which",
+                return_value=executable if on_path else None,
+            ) as mock_which,
+        ):
+            result = ServiceCommandHandler(args, logging.getLogger("test")).execute()
 
         assert result == 0
-        assert (
-            "ExecStart=/usr/bin/ytmusicfs mount --foreground"
-            in service_file.read_text(encoding="utf-8")
-        )
+        mock_which.assert_called_once_with("ytmusicfs")
+        unit = configparser.ConfigParser(interpolation=None)
+        unit.optionxform = str
+        unit.read_string(service_file.read_text(encoding="utf-8"))
+        assert unit["Unit"]["Description"]
+        assert dict(unit["Service"]) == {
+            "Type": "simple",
+            "ExecStart": f"{executable} mount --foreground",
+            "ExecStop": f"{executable} unmount",
+            "Restart": "on-failure",
+        }
+        assert unit["Install"]["WantedBy"] == "default.target"
+        assert str(service_file) in capsys.readouterr().out
         assert mock_run.call_count == 2
         mock_run.assert_any_call(
             ["systemctl", "--user", "daemon-reload"],
@@ -968,13 +988,32 @@ class TestServiceCommandHandler:
             text=True,
         )
 
-    def test_service_install_requires_saved_settings(self, service_file):
+    @pytest.mark.parametrize(
+        "settings", [{}, {"last_browser": "brave"}, {"last_mount_point": "/music"}]
+    )
+    def test_service_install_requires_saved_settings(
+        self, service_file, settings, capsys
+    ):
         args = argparse.Namespace(service_action="install", debug=False)
+        ConfigManager().save_user_config(settings)
 
         result = ServiceCommandHandler(args, logging.getLogger("test")).execute()
 
         assert result == 1
         assert not service_file.exists()
+        assert (
+            "ytmusicfs mount --mount-point ~/Music/ytmusic --browser brave"
+            in capsys.readouterr().err
+        )
+
+    def test_service_reports_corrupt_configuration_to_its_logger(self, caplog):
+        logger = logging.getLogger("service-fixture")
+        ConfigManager().config_file.write_text("{not JSON}")
+        args = argparse.Namespace(service_action="install", debug=False)
+
+        assert ServiceCommandHandler(args, logger).execute() == 1
+
+        assert caplog.records[-1].name == logger.name
 
     @patch(
         "ytmusicfs.cli.subprocess.run",
@@ -1031,6 +1070,111 @@ class TestServiceCommandHandler:
 
 
 class TestMain:
+    @pytest.mark.parametrize(
+        ("command", "handler_name", "expected"),
+        [
+            (
+                ["unmount", "--mount-point", "/music"],
+                "UnmountCommandHandler",
+                {"mount_point": "/music"},
+            ),
+            (
+                ["unmount", "-m", "/music"],
+                "UnmountCommandHandler",
+                {"mount_point": "/music"},
+            ),
+            (["status"], "StatusCommandHandler", {}),
+            (["config", "show"], "ConfigCommandHandler", {"config_action": "show"}),
+            (
+                ["config", "set", "browser", "brave"],
+                "ConfigCommandHandler",
+                {"config_action": "set", "key": "browser", "value": "brave"},
+            ),
+            (["doctor"], "DoctorCommandHandler", {}),
+            (["repair"], "RepairCommandHandler", {}),
+            (["cache", "stats"], "CacheCommandHandler", {"cache_action": "stats"}),
+            (["cache", "clear"], "CacheCommandHandler", {"cache_action": "clear"}),
+            (["logs"], "LogsCommandHandler", {"tail": 50, "skip_log_file": True}),
+            *[
+                (
+                    ["service", action],
+                    "ServiceCommandHandler",
+                    {"service_action": action},
+                )
+                for action in ("install", "start", "stop", "restart", "status")
+            ],
+        ],
+    )
+    def test_command_dispatch_passes_parsed_args_and_logger(
+        self, monkeypatch, command, handler_name, expected
+    ):
+        handler = Mock()
+        handler.return_value.execute.return_value = 7
+        if handler_name == "ConfigCommandHandler":
+            handler.VALID_KEYS = ConfigCommandHandler.VALID_KEYS
+        setup = Mock()
+        monkeypatch.setattr(cli, handler_name, handler)
+        monkeypatch.setattr(cli, "setup_logging", setup)
+        monkeypatch.setattr(sys, "argv", ["ytmusicfs", *command])
+
+        assert main() == 7
+
+        args, logger = handler.call_args.args
+        assert args.command == command[0]
+        assert {key: getattr(args, key) for key in expected} == expected
+        assert logger is setup.return_value
+        setup.assert_called_once_with(args)
+        handler.return_value.execute.assert_called_once_with()
+
+    @pytest.mark.parametrize("command", [[], ["config"], ["cache"], ["service"]])
+    def test_parser_requires_command_at_each_level(self, command, capsys):
+        with pytest.raises(SystemExit) as error:
+            cli.build_parser().parse_args(command)
+
+        assert error.value.code == 2
+        assert "required" in capsys.readouterr().err
+
+    def test_config_set_rejects_an_unknown_setting_before_dispatch(self, capsys):
+        with pytest.raises(SystemExit) as error:
+            cli.build_parser().parse_args(["config", "set", "unknown", "value"])
+
+        assert error.value.code == 2
+        assert "invalid choice" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("option", ["--version", "-v"])
+    def test_version_option_reports_package_version(self, monkeypatch, capsys, option):
+        monkeypatch.setattr(sys, "argv", ["ytmusicfs", option])
+
+        with pytest.raises(SystemExit) as error:
+            main()
+
+        assert error.value.code == 0
+        assert capsys.readouterr().out.strip() == f"YTMusicFS {__version__}"
+
+    def test_logs_replaces_damaged_utf8_without_losing_recent_lines(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        log_file = tmp_path / "damaged.log"
+        log_file.write_bytes(b"old\ntrend \xc3\xa9\npartial\xff\n")
+        monkeypatch.setattr(cli, "LOG_FILE", log_file)
+        monkeypatch.setattr(sys, "argv", ["ytmusicfs", "logs", "--tail", "2"])
+
+        assert main() == 0
+        assert capsys.readouterr().out.splitlines() == ["trend é", "partial�"]
+
+    def test_logs_path_and_debug_flags_work_together(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        log_file = tmp_path / "existing.log"
+        log_file.write_text("contents\n")
+        monkeypatch.setattr(cli, "LOG_FILE", log_file)
+        monkeypatch.setattr(sys, "argv", ["ytmusicfs", "logs", "--path", "-d"])
+
+        assert main() == 0
+
+        assert capsys.readouterr().out.strip() == str(log_file)
+        assert logging.getLogger().level == logging.DEBUG
+
     def test_cache_options_work_after_subcommand(self, monkeypatch, tmp_path):
         captured = {}
 

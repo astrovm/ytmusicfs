@@ -125,7 +125,11 @@ class Downloader:
         audio_path.parent.mkdir(parents=True, exist_ok=True)
         status_path = self._status_path(request.video_id)
         cached_format = self._cached_status_format(status_path)
-        status_text = status_path.read_text().strip() if status_path.exists() else ""
+        status_text = (
+            status_path.read_text().strip()
+            if status_path.exists()
+            else ""  # pragma: no mutate; any non-marker means no saved state
+        )
         if self._keep_existing_download(
             request, audio_path, cached_format, status_text
         ):
@@ -416,7 +420,7 @@ class Downloader:
 
             with open(file_path, "rb") as f:
                 header = f.read(_M4A_HEADER_SIZE)
-                if header[4:] == _M4A_FILE_TYPE:
+                if header.endswith(_M4A_FILE_TYPE):
                     return True
 
                 # Some M4A files place metadata before the ftyp box.

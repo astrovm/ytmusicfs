@@ -140,6 +140,18 @@ class TestDownloader(unittest.TestCase):
         mock_context.__exit__.return_value = None
         mock_get.return_value = mock_context
 
+        def resumed_get(*args, **kwargs):
+            self.assertEqual(
+                self.downloader.get_progress(video_id),
+                {
+                    "status": DownloadStatus.DOWNLOADING,
+                    "progress": len(prefix),
+                    "total": len(prefix) + len(suffix),
+                },
+            )
+            return mock_context
+
+        mock_get.side_effect = resumed_get
         result = self.downloader._download_task(
             DownloadRequest(
                 video_id=video_id,
@@ -510,7 +522,20 @@ class TestDownloader(unittest.TestCase):
         self.thread_manager.submit_task.assert_not_called()
         progress = self.downloader.get_progress("abc123")
         self.assertEqual(progress["status"], DownloadStatus.COMPLETE)
+        self.assertEqual(progress["progress"], len(self.VALID_M4A))
         self.assertEqual(progress["total"], len(self.VALID_M4A))
+
+    @patch("ytmusicfs.downloader.http_get")
+    @patch("ytmusicfs.downloader.http_head")
+    def test_stale_status_without_audio_does_not_prevent_new_download(self, head, get):
+        self.status_path.write_text("complete:140")
+        head.return_value = self._head(200, len(self.VALID_M4A))
+        get.return_value = self._get(200, [self.VALID_M4A])
+
+        self.assertTrue(self.downloader.download_file_now(self._request()))
+
+        self.assertEqual(self.audio_path.read_bytes(), self.VALID_M4A)
+        self.assertEqual(self.status_path.read_text(), "complete:141")
 
     def test_download_file_skips_active_download(self):
         self.downloader.active_downloads["abc123"] = {
@@ -753,7 +778,7 @@ class TestDownloader(unittest.TestCase):
 
         def save_checkpoint(path, text):
             if path == self.status_path and text == "downloading:141":
-                checkpoints.append(self.audio_path.exists())
+                checkpoints.append(self.downloader.get_progress("abc123")["progress"])
             return write_text(path, text)
 
         def chunks():
@@ -777,7 +802,7 @@ class TestDownloader(unittest.TestCase):
             )
 
         self.update_callback.assert_called_once_with(self._request().path, 0)
-        self.assertEqual(checkpoints, [False, True])
+        self.assertEqual(checkpoints, [0, checkpoint])
         self.assertEqual([p["progress"] for p in progress], list(range(3, 154, 3)))
         self.assertTrue(
             all(p["status"] == DownloadStatus.DOWNLOADING for p in progress)
@@ -841,6 +866,9 @@ class TestDownloader(unittest.TestCase):
             Downloader._format_quality("140"), Downloader._format_quality("139")
         )
         self.assertEqual(Downloader._format_quality("251"), 0)
+        self.assertGreater(
+            Downloader._format_quality("139"), Downloader._format_quality("251")
+        )
 
     def test_is_download_complete_rejects_other_format_or_invalid_file(self):
         self.audio_path.write_bytes(self.VALID_M4A)
@@ -870,6 +898,13 @@ class TestDownloader(unittest.TestCase):
         self.assertTrue(self.downloader._validate_file_format(self.audio_path))
 
         self.audio_path.write_bytes(b"\x00" * 5000 + b"ftyp")
+        self.assertFalse(self.downloader._validate_file_format(self.audio_path))
+
+    def test_validate_file_format_only_scans_first_four_kibibytes(self):
+        self.audio_path.write_bytes(b"a" * 4092 + b"ftyp")
+        self.assertTrue(self.downloader._validate_file_format(self.audio_path))
+
+        self.audio_path.write_bytes(b"a" * 4093 + b"ftyp")
         self.assertFalse(self.downloader._validate_file_format(self.audio_path))
 
     def test_validate_file_format_returns_false_on_read_error(self):

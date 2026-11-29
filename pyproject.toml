@@ -127,8 +127,11 @@ show_missing = true
 source_paths = ["ytmusicfs"]
 # What the coverage gate leaves out is left out here too.
 do_not_mutate = ["ytmusicfs/protocols.py"]
-# Log messages are not behavior.
-do_not_mutate_patterns = ['logger\.\w+']
+do_not_mutate_patterns = [
+  'logger\.\w+',
+  # These argparse keywords affect help output only. Keep them on their own lines.
+  '^\s+(help|description)=',
+]
 pytest_add_cli_args_test_selection = ["tests/"]
 # Only fast unit tests: no FUSE mount, and the tests of the scripts themselves.
 pytest_add_cli_args = [

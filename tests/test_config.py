@@ -96,3 +96,9 @@ class TestConfigManager:
         config.mount_state_file.write_bytes('{"mount_point": "/música"}'.encode())
 
         assert config.load_mount_state() == {"mount_point": "/música"}
+
+    def test_load_ignores_config_with_invalid_utf8(self, config):
+        config.config_file.write_bytes(b'{"last_mount_point": "/\xff"}')
+
+        assert config.load_user_config() == {}
+        config.logger.warning.assert_called_once()
