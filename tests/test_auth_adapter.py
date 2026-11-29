@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 
+from hashlib import sha1
 from json import JSONDecodeError
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -10,7 +11,9 @@ from ytmusicfs.auth_adapter import YTMusicAuthAdapter
 
 class TestYTMusicAuthAdapter:
     @patch("ytmusicfs.auth_adapter.YTMusic")
-    def test_browser_cookie_auth_builds_ytmusic_headers(self, mock_ytmusic):
+    def test_browser_cookie_auth_builds_ytmusic_headers(
+        self, mock_ytmusic, monkeypatch
+    ):
         client = mock_ytmusic.return_value
         client.get_library_playlists.return_value = [{"title": "Playlist"}]
         ytdlp = Mock()
@@ -18,6 +21,7 @@ class TestYTMusicAuthAdapter:
             "SAPISID": "sapisid",
             "SID": "sid",
         }
+        monkeypatch.setattr("ytmusicfs.http_utils.time.time", lambda: 123)
 
         adapter = YTMusicAuthAdapter(
             browser="brave",
@@ -25,11 +29,20 @@ class TestYTMusicAuthAdapter:
         )
 
         assert adapter.ytmusic is client
-        auth = mock_ytmusic.call_args.kwargs["auth"]
-        assert auth["Authorization"].startswith("SAPISIDHASH ")
-        assert "SAPISID=sapisid" in auth["Cookie"]
-        assert "SID=sid" in auth["Cookie"]
-        assert auth["X-Origin"] == "https://music.youtube.com"
+        digest = sha1(b"123 sapisid https://music.youtube.com").hexdigest()
+        assert mock_ytmusic.call_args.kwargs["auth"] == {
+            "Accept": "*/*",
+            "Accept-Language": "en-US,en;q=0.5",
+            "Authorization": f"SAPISIDHASH 123_{digest}",
+            "Content-Type": "application/json",
+            "Cookie": "SAPISID=sapisid; SID=sid",
+            "Origin": "https://music.youtube.com",
+            "Referer": "https://music.youtube.com/",
+            "User-Agent": "Mozilla/5.0",
+            "X-Goog-AuthUser": "0",
+            "X-Origin": "https://music.youtube.com",
+        }
+        assert adapter.logger.name == "ytmusicfs.auth_adapter"
         ytdlp.extract_browser_cookies.assert_called_once_with("brave")
 
     @patch("ytmusicfs.auth_adapter.YTMusic")
@@ -134,7 +147,7 @@ class TestYTMusicAuthAdapter:
             )
 
         assert client.get_library_playlists.call_count == 3
-        assert mock_sleep.call_count == 2
+        assert mock_sleep.call_args_list == [call(1.0), call(1.0)]
 
     @patch("ytmusicfs.auth_adapter._VALIDATION_ATTEMPTS", 0)
     @patch("ytmusicfs.auth_adapter.YTMusic")
@@ -145,7 +158,9 @@ class TestYTMusicAuthAdapter:
         ytdlp.extract_browser_cookies.return_value = {"SAPISID": "sapisid"}
 
         # Skipping validation must not silently count as valid auth.
-        with pytest.raises(RuntimeError, match="made no attempts"):
+        with pytest.raises(
+            RuntimeError, match=r"^YouTube Music auth validation made no attempts$"
+        ):
             YTMusicAuthAdapter(browser="brave", yt_dlp_utils=ytdlp)
 
         mock_ytmusic.return_value.get_library_playlists.assert_not_called()

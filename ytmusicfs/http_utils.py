@@ -71,14 +71,13 @@ def _ensure_origin_headers(headers: dict[str, str]) -> dict[str, str]:
         ("Accept-Encoding", "identity"),
     ]
 
-    existing_keys = {key.lower(): key for key in headers}
+    existing_keys = {key.lower() for key in headers}
 
     for name, value in defaults:
         key_lower = name.lower()
         if key_lower in existing_keys:
             continue
         headers[name] = value
-        existing_keys[key_lower] = name
 
     return headers
 

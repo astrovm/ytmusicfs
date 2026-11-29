@@ -341,6 +341,9 @@ Every Saturday it also runs a quarter of all the code and lists what lived in th
 It never blocks a merge: a lived change is a lead, not a failure.
 It uses [mutmut](https://github.com/boxed/mutmut), set up in `pyproject.toml` and driven by
 `scripts/mutants.py`, with only the fast unit tests (no FUSE mount).
+The report omits help copy and a small set of reviewed equivalent changes. Exact
+exclusions in `pyproject.toml` match both function bodies, so they do not hide
+other changes on the same line. Each entry records why the variant can be omitted.
 It is slow, so leave it to CI.
 
 </details>

@@ -23,6 +23,9 @@ if TYPE_CHECKING:
 class Downloader:
     """Manages downloading of audio files with resumability and progress tracking."""
 
+    PROBE_TIMEOUT_SECONDS = 10
+    STREAM_TIMEOUT_SECONDS = 30
+
     def __init__(self, dependencies: DownloaderDependencies) -> None:
         self.cache_dir = dependencies.cache_dir
         self.logger = add_secret_redaction(dependencies.logger)
@@ -252,7 +255,7 @@ class Downloader:
             request.stream_url,
             headers=request_headers,
             cookies=cookies,
-            timeout=10,
+            timeout=self.PROBE_TIMEOUT_SECONDS,
         )
         if response.status_code not in (200, 206):
             raise OSError(
@@ -288,7 +291,7 @@ class Downloader:
             headers=request_headers,
             cookies=cookies,
             stream=True,
-            timeout=30,
+            timeout=self.STREAM_TIMEOUT_SECONDS,
         ) as response:
             if response.status_code not in (200, 206):
                 raise OSError(errno.EIO, f"HTTP {response.status_code}")

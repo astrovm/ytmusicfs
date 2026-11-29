@@ -59,7 +59,7 @@ class ConfigManager:
 
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as error:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
             self.logger.warning("Ignoring unreadable config file %s: %s", path, error)
             return {}
 

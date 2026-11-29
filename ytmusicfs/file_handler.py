@@ -9,7 +9,7 @@ from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from functools import partial
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import requests
 
@@ -27,6 +27,10 @@ from ytmusicfs.retry import RetryPolicy
 from ytmusicfs.yt_dlp_utils import PREFERRED_YOUTUBE_MUSIC_AUDIO_FORMAT
 
 
+class _StreamStatusError(OSError):
+    """An HTTP status failure that is already expressed as a FUSE error."""
+
+
 class FileHandler:
     """Handles file operations for the YouTube Music filesystem."""
 
@@ -34,6 +38,8 @@ class FileHandler:
     PROBE_EOF_OFFSET = 1024 * 1024
     PROBE_TAIL_BYTES = 512 * 1024
     STREAM_INFO_TTL = 60 * 60
+    STREAM_TIMEOUT_SECONDS = 30
+    STREAM_BUFFER_SIZE = 64 * 1024
     # Remote reads fetch ahead of the player and grow while playback stays
     # sequential, so most FUSE reads are served from memory instead of HTTP.
     READAHEAD_INITIAL_BYTES = 256 * 1024
@@ -95,7 +101,7 @@ class FileHandler:
             if preview.startswith("SAPISIDHASH"):
                 label = "SAPISIDHASH"
             else:
-                label = preview.split(" ", 1)[0]
+                label = preview.partition(" ")[0]
         else:
             label = "none"
 
@@ -172,6 +178,8 @@ class FileHandler:
                         f"Failed to stream after {request.retries} attempts: {error}",
                     ) from error
                 time.sleep(attempt.delay)
+            except _StreamStatusError:
+                raise
             except Exception as error:
                 self.logger.error("Unexpected streaming error: %s", error)
                 raise OSError(errno.EIO, f"Streaming error: {error!s}") from error
@@ -183,7 +191,6 @@ class FileHandler:
         base_headers: dict[str, str],
         cookies: dict[str, str] | None,
     ) -> bytes:
-        buffer_size = 64 * 1024
         end_byte = request.offset + request.size - 1
         headers = {**base_headers, "Range": f"bytes={request.offset}-{end_byte}"}
         self.logger.debug("Streaming with range: %d-%d", request.offset, end_byte)
@@ -192,7 +199,7 @@ class FileHandler:
             headers=headers,
             cookies=cookies,
             stream=True,
-            timeout=30,
+            timeout=self.STREAM_TIMEOUT_SECONDS,
         ) as response:
             if response.status_code == 416:
                 self._record_stat("range_416_eof")
@@ -203,10 +210,14 @@ class FileHandler:
                 )
                 return b""
             if response.status_code not in (200, 206):
-                raise OSError(errno.EIO, f"Stream failed: HTTP {response.status_code}")
+                raise _StreamStatusError(
+                    errno.EIO, f"Stream failed: HTTP {response.status_code}"
+                )
             if request.path:
                 self._update_size_from_response(request.path, response, request.offset)
-            return self._read_response_bytes(response, request.size, buffer_size)
+            return self._read_response_bytes(
+                response, request.size, self.STREAM_BUFFER_SIZE
+            )
 
     @staticmethod
     def _read_response_bytes(
@@ -511,13 +522,7 @@ class FileHandler:
         if self.cache.is_track_unavailable(video_id):
             return False
 
-        file_info: FileHandleState = {
-            "video_id": video_id,
-            "stream_url": None,
-            "headers": None,
-            "cookies": None,
-            "format_id": None,
-        }
+        file_info: FileHandleState = {"video_id": video_id}
         if not self._use_cached_stream_info(file_info):
             result = self._get_stream_info(video_id)
             if result["status"] == "error":
@@ -565,7 +570,7 @@ class FileHandler:
                 del self.futures[video_id]
         if not isinstance(result, dict):
             raise OSError(errno.EIO, "Invalid stream extraction result")
-        return cast("dict[str, Any]", result)
+        return result
 
     def _apply_stream_info(
         self, file_info: FileHandleState, result: dict[str, Any]
@@ -587,7 +592,9 @@ class FileHandler:
                 errno.EIO,
                 f"Refusing fallback format {format_id} after cached preferred ranges",
             )
-        stream_url = result["stream_url"]
+        stream_url = result.get("stream_url")
+        if not isinstance(stream_url, str):
+            raise OSError(errno.EIO, "Stream URL unavailable")
         self.logger.debug(
             "yt-dlp stream url for %s: %s...",
             video_id,
@@ -743,9 +750,11 @@ class FileHandler:
         for path in range_dir.glob("*.part"):
             try:
                 start_text, end_text = path.stem.split("-", 1)
-                ranges.append((int(start_text), int(end_text), path))
+                start, end = int(start_text), int(end_text)
             except ValueError:
                 continue
+            if start < end:
+                ranges.append((start, end, path))
         with self.range_index_lock:
             self.range_index[range_dir] = ranges
         return list(ranges)

@@ -135,3 +135,273 @@ pytest_add_cli_args = [
   "--ignore=tests/test_end_to_end.py",
   "--ignore-glob=tests/test_mutants*.py",
 ]
+
+# A fingerprint contains both full function ASTs and the original function name.
+# Changing either function invalidates the entry. Keep the behavior reason here.
+[tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/auth_adapter.py"]
+# _validate_client: first sentence of the terminal diagnostic is lowercase.
+"215618ab5020f662f2d97f838f52e1513161465e04d3507c1ae90339f3e85555" = "Changes the diagnostic's case without changing the exception or retry count."
+
+[tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/cli.py"]
+# positive_int
+"5818b1fd77175671e6a1704a75f4cbd7a9f4adb5dfaf758c854f6c13db54cbae" = "Only the validation diagnostic gains padding. Argparse still rejects the same value."
+# setup_logging
+"66f4c9ca2c447787987f842d56b3b25060292b9638a114a370540fe67015dbaf" = "When foreground is missing, False and None both allow background file logging."
+"4fea2406a8e3fe0e15457589524fe225f5a18f6ae39c97c10c8719594a73aef3" = "When skip_log_file is missing, False and None both allow background file logging."
+# refresh
+"1e9d5e3ff480047a4c819e72e2a509e1324369acc21c0a31d94d30550ffb3e31" = "False and None both preserve audio and range directories in the only conditional use."
+# read_database_stats
+"6402f96eade31f8290a75308df33e5f9b15b4eecc16df97234c8a42d6af7a264" = "Only SQLite keywords and unquoted identifiers change case. The bound table name does not change."
+# execute
+"4fc148980c007ff627e98c0a607a5158ac249e3e502f90d1ce57add144f5180f" = "False and None both return the successful code until a failed check sets the flag to True."
+# execute
+"22027400412f3a9e8edb18eca3982048bbc2a65b1a7c34feb29d1f6f49ffc88e" = "Only a heading changes case or gains padding. The same paths and account actions are displayed."
+"14d338059eb51902c9602f781ce296bd77111c8dc398f87e1d1b950289f260b6" = "Only a heading changes case or gains padding. The same paths and account actions are displayed."
+"4bd859e1dd7ba3829f6c5b660a88c4a5fa5088b84b7e131cdf3793c54f4eb6dc" = "Only a heading changes case or gains padding. The same paths and account actions are displayed."
+"9fd0be06357e1e096a399fe4b8a902b2b87bae1536092b43fa7ed4bb7a32822d" = "Only a heading changes case or gains padding. The same paths and account actions are displayed."
+"374c92671133258f74975c06858f43e8c7067683581339fe0eb6d3f5fe7c880c" = "Only a heading changes case or gains padding. The same paths and account actions are displayed."
+"4b3e1e3e74c7a06b7eb975dbaf6e93e2a35950b6d44f59514bf714c4ca842101" = "Only a heading changes case or gains padding. The same paths and account actions are displayed."
+"a8c88eacf8c133ff0651267083cfc6d773c4eae111ea6c5a68918bfae80853a7" = "Only the confirmation prompt gains padding. It still shows the default answer and requires the same input."
+"7f70b3f60bc80e1b9b24a512f1729aefc8875cb76f07696cbd9771e665ed33d5" = "Only the cancellation message gains padding. The same account updates are skipped."
+"71c50b159cf8fa92351d8acbd516823760be6d392285e14690db6866612392f9" = "Only the summary heading changes case or gains padding. The counts and exit code do not change."
+"3c6d0a3a7cb2fce4f6dd97fd8508e8c83f68434dcfe41c947055f30f236d96cf" = "Only the summary heading changes case or gains padding. The counts and exit code do not change."
+"98735b54211c24315571b5fec62a8c073d6cb2e273b755fbaee2d3be5fb8dcc5" = "Only the summary heading changes case or gains padding. The counts and exit code do not change."
+# install: lowercase the diagnostic around the command without changing the command.
+"45828ea7c7db7612be2eaae2ae261254dbe16cf722c1ce15c758d83e2ef8b664" = "The suggested recovery command and the failure exit status stay the same."
+# run_systemctl: pad the missing-executable diagnostic.
+"f3ae6dce0fb604ad45bc088ab57c9f0a4f81d5ed6598e002544d78b67a8d2d5e" = "Only the diagnostic text changes after a missing systemctl. The command still exits with failure."
+# main: change the missing-handler diagnostic argument while retaining parser.error().
+"7fedb0ad1e44dc9925ef7eb5ccce44304eaab7d5af65fd5ec6554a4eb12ebb25" = "Only the missing-handler error text changes. Argparse still reports failure with exit code 2."
+"f20ecd3eb5632f0e680a053f7c4b2e2b38a5059a814514b214a40a1164264d0b" = "Only the missing-handler error text changes. Argparse still reports failure with exit code 2."
+"60bf3faa83afc40d45b503b9ae874eea66fbcef9b830f0ffe00fc37f1da055ac" = "Only the missing-handler error text changes. Argparse still reports failure with exit code 2."
+"597465a623187cb10f3a7acbbafd3045c7c54f94351661f1c239cf3e20cd6d44" = "Only the missing-handler error text changes. Argparse still reports failure with exit code 2."
+
+[tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/content_fetcher.py"]
+# _refresh_tracks: uppercase, padded, and lowercase versions of "No content".
+"e6107baa1de8f0b0ce9c2f3e826a2e5da42ca4f70861122d1f98d09ed7b24bc7" = "Only the warning's capitalization changes. The stale status and cached tracks are unchanged."
+"92d68fd284098a5626a64d84cfdfd6ca008560d30e95bf24119918bb71c70c59" = "Only the warning text gains padding. The stale status and cached tracks are unchanged."
+"7a891b6b770927daa47aeec0c572ed60882898fe95afcc08e58562c2522f5a7c" = "Only the warning's capitalization changes. The stale status and cached tracks are unchanged."
+# fetch_playlist_content: use an empty string instead of None for the initial count.
+"21e976ddc30524b91f689e69f4134ad966003363b809c8c7d6d745f2e2767cdb" = "A successful album fetch sets the count before refresh reads it. Playlist refresh uses its own count."
+
+[tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/downloader.py"]
+# _run_download: replace the absent status marker with another non-marker string.
+"4ec8cd80b19a9bc407248218c8df5753afe8096e3bc6d68a566508f7071bb7e2" = "Neither string is an interrupted or complete marker. Both take the same download path."
+# _is_download_complete: substitute > 1 or >= 0 for > 0 in the unmarked-file debug check.
+"e2af988c69bc46127438335c22853dac654891884405f10a094fb763722af8cc" = "The M4A check rejects files below 100 bytes. This guard only controls a debug message."
+"fc9f2da3cf908be40299f9e8a19ffe02e2d320e0ba94c7a94b45ee3897be7cb4" = "The M4A check rejects files below 100 bytes. This guard only controls a debug message."
+
+[tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/file_handler.py"]
+# _attempt_auto_repair
+"91771293ac36116e94d69854b86bfdcbc183bebf2951d9870f1cc7749e6ca667" = "An empty URL and None both mark the old URL absent until replacement extraction sets the URL."
+# _next_readahead_size
+"ccccbe9198f24fe260961f66a05ec07810551c4d1f03f7250dea76941fe8b54f" = "Zero and None select the same initial read-ahead size before any numeric operation."
+"e0613484392cccd32153833b77ba2b10dc1046ae323bffc85fec834ee8412770" = "Zero and None select the same initial read-ahead size before any numeric operation."
+# _cached_ranges
+"d15084c768b8764ce3e85715bced6a30df14063d2bf15cae0bc4e3a161514770" = "Valid range part names have one separator. A second separator can only parse as a negative end, which the range index rejects."
+"5ab811915f69c2fed0d2bcf930f8104fc312f68bce9a2a78c0506f42b09b0abe" = "Valid range part names have one separator. A second separator can only parse as a negative end, which the range index rejects."
+# _content_range_total
+"cca1e9750379169bbc53f251fc29f8f18826fe16260551d528a09a0b99242a31" = "Neither wildcard string consists of digits, so the numerical check rejects both."
+# _update_size_from_response
+"75b821e9b6c6875717c1a22e4bd6d6f19544b2cf1e6329aef0cc7bbb45491473" = "The preceding truth check rejects zero. Both comparisons accept the same positive sizes."
+# _apply_stream_info
+"b4ac1cc956163c24a4d797179caee0988c6b3f20ec7d26cdd41132702e726ac1" = "The logging filter removes the entire cookie-header value. Only a local diagnostic argument changes."
+"a06633e1b05a581ef725a69c4e7f1c7d8757d60751cd2892ec7188a7df0dd242" = "The logging filter removes the entire cookie-header value. Only a local diagnostic argument changes."
+"53e2e151fe35b60837b62cba68c34c185db958ef902da1672ad3ef3724fe3b76" = "The logging filter removes the entire cookie-header value. Only a local diagnostic argument changes."
+"b2c1f2ede1cfd4ebb073528612802dd3e51a7e5b1abc05413636485eb02972b4" = "The logging filter removes the entire cookie-header value. Only a local diagnostic argument changes."
+"11e7e199358c7cdc9f70da6bbce8785f5facf61c5e50b2a4d69546ded3d8520b" = "The logging filter removes the entire cookie-header value. Only a local diagnostic argument changes."
+"2c88c67e7085c1b5541291620208143e24db12f320fca34b442a98b8e1416bbd" = "The logging filter removes the entire cookie-header value. Only a local diagnostic argument changes."
+"1d49020fab1bf7e9dff99f462726da0850b29dd5c7233044d2c82d73a1a7a725" = "The logging filter removes the entire cookie-header value. Only a local diagnostic argument changes."
+"0021374c274875010c739dabb3ab1288ddf53b21b45d02f18f9c8acde4ab735b" = "The logging filter removes the entire cookie-header value. Only a local diagnostic argument changes."
+"0ab62669b5f453b521c86c864993c09dbc286858ac8e58a517ac6b4ce668696a" = "The logging filter removes the entire cookie-header value. Only a local diagnostic argument changes."
+# _read_local_audio: pass None for cache_path only in the existing-FD branch.
+"a31669e8926dd538fc41baa344987dfb8d1cdbfc12053429903d38dca6b1be49" = "This branch uses an open descriptor and does not use the path to open a file."
+
+[tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/repair.py"]
+# plan_repairs
+"16dc45abaea365d29ae9c1299645ce382c06e9c431b820542bbc4944afe44fcb" = "All of these default path strings fail the same liked-songs prefix check."
+"b1b501b951bc95a74ca036cc12413a42fe1fdb47f4ddb5f0c68d012eafe75fdd" = "All of these default path strings fail the same liked-songs prefix check."
+"eec3416e75e205e0c397738b08cab372ae4cf2ac788f297466218bc4dcc6b39f" = "All of these default path strings fail the same liked-songs prefix check."
+"3778f81fa1328822bdb323f998785e1db67c52ba0f1b8e15e2ea97c23035cc80" = "Only tracks whose path starts with the liked-songs prefix reach the removals list, so this empty-path fallback is unused."
+# _find_replacement: change continue to break after a score misses the cutoff.
+"fdf5bf8b859fc2acb3370a79adf8dfad156fc1b7d6fb56f83916282e22daee0c" = "Scores are sorted high to low. After one misses the cutoff, no later score can pass it."
+# _replace_cached_liked_track: replace the initial False flag with None.
+"a27a0c261bc0d4af23aef66cfb91380100211e3e487866849580bb5b696e0e1e" = "False and None are both false here. A replacement sets the flag to True before it is read."
+# _match_score: assign three instead of adding three to the initial zero.
+"eddd9e106f1ab7e4020ca312056b4e5ae09543d8622ce9e0f4d567e20064be85" = "The score is zero at this point. Assigning three and adding three give the same score."
+
+[tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/cache.py"]
+# __init__
+"9f992267f396891080317622a5a46fd03e24005bcc96f6fa79d51945a9ec064f" = "SQLite treats None as false for this flag. The resulting connection allows access from a worker thread."
+# _attrs_are_directory
+"2dd8adde8a190596cfea1a90fb20bf36f145a17eafbcbdfd2bdc85bf6299a21f" = "Missing, zero, and one all fail the directory-mode test. None fails its integer guard."
+"4a4bcf298b3ff59552df1480d93aa300bc3fa029bad65381421cee396ed4eab7" = "Missing, zero, and one all fail the directory-mode test. None fails its integer guard."
+"66a26a508c75365b464a180d94c0293f301bd0dd09787722190d74a771c39464" = "Missing, zero, and one all fail the directory-mode test. None fails its integer guard."
+# _attrs_from_grandparent
+"52d51c9d5f6cea61c441952572ebe17591cfcd8e921f346b49834e000d7d61c6" = "A caller-provided dirname of root implies at most three path components, so the second condition still returns early."
+# invalidate_repaired_paths
+"9fad16bd593245b4e19ecaa5a163602e0ee80d91d56121afde22c0eddaeb71d3" = "The initial flag is used only in an if statement. None and False both ignore a notice without valid paths."
+# key_to_path
+"80f20aa4e96ad61911057434f89136bd95adc808bb418d21fbde826d558ca7e3" = "The following underscore and hash-length checks already require at least 63 characters."
+"794f03c4cbe9f2113d407d0f63f012a8e3d0c51beab9408197b7c4d6a78e30d3" = "The following underscore and hash-length checks already require at least 63 characters."
+# get_many
+"4248c8dd0ef9f2ef80f473ded57fd1f9d4d47afd1ae79f1ed65e3e093fdd28f1" = "Only the SQL keywords and unquoted identifiers change case. The dynamically bound key list is unchanged."
+"8b897270dc7143459bb01b241a5eef3e8b0f12c5ec9e45863d97655d3635b61e" = "Only the SQL keywords and unquoted identifiers change case. The dynamically bound key list is unchanged."
+# path_to_key
+"e24a0b683e28618659451863e85d2cf5042f85a06ec76f08ffae4a29fdda2978" = "The UTF-8 codec alias is case-insensitive. The path bytes and its hash stay the same."
+# set_directory_listing_with_attrs
+"86004fbb65435d654b4b1956e095781cdd5cc671db0addf610c7302bf07ef843" = "Both numeric defaults have no directory-mode bit. A listing child with no mode stays a file."
+# _load_valid_paths
+"b755c360971f9aa0315ccefbe320b212234348794ede2b930efe1cc61beb10bc" = "Only the case of SQLite keywords and unquoted identifiers changes. The path patterns do not change."
+"7266f2cd0a6f724434c08a63d3b2f16729c1fdee85320a1176221af7aa2a4eb2" = "Only the case of SQLite keywords and unquoted identifiers changes. The path patterns do not change."
+"da69c3d9363f631a37bb9308fcde764e8ad6423df2eec6dd83d6a07321df6940" = "Only the case of SQLite keywords and unquoted identifiers changes. The path patterns do not change."
+"f86381785d4f3a7677616de15973b2e116fe8ef728e7e2e0859dff46ca144d1f" = "Missing data cannot contain a path. AttributeError is suppressed and this row is still skipped."
+"2f8c27952062eec0a1f5594473af780b0f510ac2153eadaf3440fd82303e4754" = "Missing data cannot contain a path. AttributeError is suppressed and this row is still skipped."
+# _atomic_write
+"4d72c04eee78463ef23fc109ca3f2f84e7b408b3c053e8092e0c0111a3c8bcb2" = "If the temporary file is already gone, suppress(OSError) hides the same FileNotFoundError as missing_ok."
+"a30c390b630af0acaf53e9fad0f691ab58c8a1d834f2ad53e19c41400eb8edd3" = "If the temporary file is already gone, suppress(OSError) hides the same FileNotFoundError as missing_ok."
+
+# Case-only variants for these exact SQLite queries.
+# New SQL changes are reported unless an exact rule is added.
+# __init__
+"01c7b41032930b70231682a96c4caf3269f389aa92ef3338c72e73598bde8a03" = "Only this PRAGMA and its WAL mode value change case. SQLite selects the same journal mode."
+"4439dde76c4788ff15394931cb41b02f844c1fe41ac88f96bf905c963d320bc2" = "Only this PRAGMA and its WAL mode value change case. SQLite selects the same journal mode."
+# _entry_type_from_database
+"9d3c7028f19c24e6e3b761ec5c791f5b2048e461a56c0db4a9ba37c90b723224" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+"26c105af5195e47f8fa5fd3892e6e53946a744a9e3ff54e947493e414138017d" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+# _load_unavailable_tracks
+"339695fe5c7d9b332040c09ef3865e697b4784fe57166703ecb1fef1e6548b49" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+"279d1575695598cf3c0ba393a2bd592d7ad0dd1a21947157422d70b985b3ee9a" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+# _path_type_from_prefixed_entry
+"ea97517dd0dd2c44ff3db3a9e63bacb678bec295ad109962d9e5343ac915c6ae" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+"06935c8ce59c1c9db0af75be63ac15f7a50053e8a2a90f2c71e9dc012b7cd33f" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+# clear_metadata
+"9820cfd12f06c6af3fe9d6525b9e4fb150d512be8b3a2f6113ab106a64d15299" = "Only fixed SQL names and keywords change case. SQLite deletes the same rows with the same bound keys."
+"b946c96c6f73130c79d864dd2963ca7fdb80493cf0b3d1a15ede285906b3e4be" = "Only fixed SQL names and keywords change case. SQLite deletes the same rows with the same bound keys."
+"79b8966eb1965e909eba63b15dcca81c7069d9bec8c342dc4d26a4ab3859af5d" = "Only fixed SQL names and keywords change case. SQLite deletes the same rows with the same bound keys."
+"f93633db8c3e56fd5ac5667b13d6bbd24328be7a3295b85124e9ea9b6c14b850" = "Only fixed SQL names and keywords change case. SQLite deletes the same rows with the same bound keys."
+"802843306ea45475b319cb953a5a04ec200aab90ab92843fb41e90c95cc78e41" = "Only fixed SQL names and keywords change case. SQLite deletes the same rows with the same bound keys."
+"b0dedbb692a89bb44ba5d857bd4e5d89124f922b353e55396451811f84db133e" = "Only fixed SQL names and keywords change case. SQLite deletes the same rows with the same bound keys."
+# delete
+"bd5217e3d4d2375c18d932b21c3732cba3156bcb8d63d4ccd53d66b5c6c2997a" = "Only fixed SQL names and keywords change case. SQLite deletes the same rows with the same bound keys."
+"f9ad74b2cce07e1789c0013e0a912d18ffbe4da69093bfda8112753658eae8f2" = "Only fixed SQL names and keywords change case. SQLite deletes the same rows with the same bound keys."
+# get
+"090bac021beebb6daa99ad882f9b8f27ef25979bc3245ffc3819e08f0ec7e067" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+"a96e97ac2d31acf77c22821e1e6830f8a09f19af3796f836916f82f8ceedcdc6" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+# get_directory_listing_with_attrs
+"70f2acd70208708b8ee8dfefdfdd2b601c21d2988eb1391c9245b574251db6c0" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+"7923ab19bd0c8e26afe175531d5baef0db74f6e186c979b4ad5cc60e9316f8cf" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+# get_original_path
+"6b97a5954afc3285e30ad7dd1d266a1344c6965362a1a19e49da6e7dbcc3ef75" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+"4b07288ce6026d418eabeddf4212c1a5f0ba38f9a5052e6646fbb28de4021973" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+# get_refresh_metadata
+"960e02e85f07b8d84ed9bd3298887e924838ba2872b6d43dbfcaed07f44631da" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+"a40f842367673389094d0b7d197df6fac8ec528e427778753ba4942228772051" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+# get_unavailable_tracks
+"f0eecb475fb84e50595a3bc80ceec9e2d3e8d3435b2f0463ae5b1a6e8fc6db85" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+"f560733a2c901864976d185c5c40671cf005f1f6cf34035b44e710d634a32530" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+# mark_valid
+"34b4187993ab79f8ba7c628c5315226786f549bf98cb06415cb96f525d2fb18c" = "Only fixed SQL names and keywords change case. SQLite deletes the same rows with the same bound keys."
+"5a6e870b4622e835bf2d2e928e6583aaff4aa20ae731004d8f9f91108c92b7fa" = "Only fixed SQL names and keywords change case. SQLite deletes the same rows with the same bound keys."
+
+[tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/filesystem.py"]
+# _cache_routed_listing
+"22a7707a34c32f10daadafe104d1ac33f03b74660072234d922ad2d0dfc37dc8" = "Public readdir resolves root from the static listing before it calls the routed listing cache."
+# _routed_getattr
+"38863e3686509243c6dec6c93b606ad45081a0dba44b6eea7e4920bf1ffb0a6e" = "FuseOSError always has the inherited OSError.errno field; the missing attribute default is unused."
+# _get_profiler_summary
+"ac4d1844efb879a37da673a0a19dd315dee20abc6075d8864405cdfc4f6b171f" = "If the hit counter is absent the numerator is zero. Either denominator reports the same zero rate."
+"9deeb9d94614ffca0046ebeb6c4e39437dd361071a4b7ee96680d256cc396b26" = "If the hit counter is absent the numerator is zero. Either denominator reports the same zero rate."
+"460d3caf970b8e94e34efbcdbcdc999fc640a128b1c021ef338150f68c0fe035" = "If the hit counter is absent the numerator is zero. Either denominator reports the same zero rate."
+# _check_repair_notifications
+"45beda1acdbbc9c9980f8f4f5d0a2320494fa66ba552fb5c3a14229d164b8a6d" = "Both empty-list and None defaults skip invalidation and clear the same notification file."
+"0b292ce6335651de8df8280b989eb2ccbdd4df217cf9aa2a1d9eb2d20e507807" = "Both empty-list and omitted defaults skip invalidation and clear the same notification file."
+# _cache_directory_listing_with_attrs
+"fc40182a76865db05b8dd618f599959ed4b7aafbefe90befb088ffa038629f4e" = "The flag only selects a directory or file mode. Missing and False both select file mode."
+"ff86a223d453e19cf425d092a61fbca1167dd909ff6829704b8b3e5adb978f96" = "The flag only selects a directory or file mode. Missing and False both select file mode."
+# _increment_playlist_prefetch_state
+"a214e66b59e3dac6d49eb0d7ebf1167479a6e5053d8fdda88ca1e91d74355e57" = "The type guard uses zero for a missing counter even if dict.get returns None."
+"c1bea40284834ced7aa1b78c671c7dac39332819e0ed88b475122f267c347c27" = "The type guard uses zero for a missing counter even if dict.get returns None."
+# _get_status_json
+"9b8495a55c21f73058480d4bbf418d9182e227d2328e74b8ed0bf890308e17dd" = "UTF-8 codec names are case-insensitive. The exact JSON bytes are unchanged."
+# _schedule_precache_for_entries
+"53dfbe7721a9dba4a69716a61b0368dc05370dff4bd32d7c09ed728771cecc46" = "Neither the old nor the new dot name ends in .m4a. The suffix guard skips both."
+"f537e415ad28cf0ab083e91ae4ecd3569309594c47985f39725fd528f8b0d413" = "Neither the old nor the new dot name ends in .m4a. The suffix guard skips both."
+"7e69446d36a52a857daa14ae6d992e19b0857983eb3bc1790429bd3df59de417" = "The local flag is only used as a condition. False and None both leave the worker alone."
+# _available_audio_video_id
+"153e418765125aa67c5b031157678fa82223a4e6a3068f0328d323637ef1899b" = "The only caller treats both missing ID values as false and follows the same fallback."
+# _record_refresh_backoff
+"b0432396eb6dcba48dc0c3904475d9ad5cd0b61c2136e9418c05eff28fc685cb" = "A missing counter uses zero even with a None default because the type guard rejects None."
+"7d699b3eef004e45ad3ac6c31c226547e81f2acbbf51178fa27e57db04fe2ef4" = "A missing counter uses zero even with no default because the type guard rejects None."
+# _average_ms
+"19453e1416bffc166e7fb86a00c218daf27259ee7ca08010a774124addcedc4a" = "Omitted counts already return zero; the type guard rejects None before division."
+"f5a2af9bd6dd3149e115e6c50e3041e368e6a80dc6a6489718a665a8431ad805" = "Omitted counts already return zero; the type guard rejects None before division."
+
+[tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/http_utils.py"]
+# merge_cookie_sources
+"e9bcdd5583a61906e57e0439218f178c4325780bc3e1a160c6717fefd470c9d1" = "The second authorization lookup still finds the same header in the sanitized request."
+"a62b0fab826a138e8e34f1070bcaf961019cb6610937b18204bddc22eadfe33d" = "The second authorization lookup still finds the same header in the sanitized request."
+"9384eb7471e17d519aa99fa1c62bddea1b3fd29eee6d5f7cfeeaf77e56e6204c" = "The second authorization lookup still finds the same header in the sanitized request."
+"661be6dd54a4e4e8608b838c3d128b8a5f3911130687164fd040023a499c87aa" = "The second authorization lookup still finds the same header in the sanitized request."
+"60ea74da91c8a23bfae3987c09003d5d5475004a535b89113f398d2d56a25bd9" = "Removing a Cookie header and adding origin defaults do not install or remove an Authorization header."
+"6641818914961c81c25133860260fe861a22a5a6445a44545f0941caabaf3458" = "Removing a Cookie header and adding origin defaults do not install or remove an Authorization header."
+"a461effd362eddf640f3685f370008608777065e75fe851711419f4c3613e1d0" = "Removing a Cookie header and adding origin defaults do not install or remove an Authorization header."
+"dd03c7ee51f9062c599b8dac64bc5a7a7e11510176b75e6f6e63c8a5f90164c1" = "Removing a Cookie header and adding origin defaults do not install or remove an Authorization header."
+"aafff92e03b25725c2006cdb85963ea790d050a25a664614643255a021f0ff4e" = "Removing a Cookie header and adding origin defaults do not install or remove an Authorization header."
+"7e2675d8b96d033f79598ca4761b834324fb145ee895a19a69876d51ddea144b" = "If a sanitized cookie map is not empty, updating merged makes merged nonempty before this fallback."
+"6d0b3c084e646bfbbae9531926e7556c872df12db59764895be76b8d91de31a7" = "If a sanitized cookie map is not empty, updating merged makes merged nonempty before this fallback."
+# _set_sapisidhash_authorization
+"35d9ac507ad3003e9d91722ebc57479a5339227b0a1d8259b9781918debec1d7" = "The sanitized header map has only string keys. Looking up a missing auth key also returns None."
+"9e80ea017925cf389e2b4e325da4fdc0e655c41dafec5120e7722d330e7dae82" = "The case-insensitive lookup already found this header. Nothing removes it before this pop."
+
+[tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/logging_utils.py"]
+# redact_log_text
+"bf828f97b403fc080bd51cde0d0123c5a70360c086db0a697f4d154680504061" = "Only the placeholder gains padding. The input cookie filename is still removed."
+
+[tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/yt_dlp_utils.py"]
+# extract_browser_cookies
+"619a380c4f9aff836a3a67a0653e0a03bc3cb5e323a1254fdf7a33eb29b02b70" = "A missing or empty domain is not a YouTube domain with either fallback."
+"015639dd19cb2ae032452153d357ef374a723e6f6bc9a11b699dcf2c8a60d44c" = "The MozillaCookieJar creates Cookie objects, which always have a domain attribute."
+"c568a6fd2290a53b9c01066038b016d25167c306b3f5e1fcc7646958bfe1fd20" = "A missing or empty domain is not a YouTube domain with either fallback."
+"c114163e08420ca93665eabebf29edbb11110e050634e84d7d84be11b566712e" = "A missing or empty domain is not a YouTube domain with either fallback."
+"f39551e447f8078e4d827b448fdf127b405c5ee1bc8adf3e1e7ba8020f6b6565" = "The MozillaCookieJar creates Cookie objects, which always have a value attribute."
+# __init__
+"b6dae87d5bafafb295a1966d969a9d450e632b696ce1694546469e2cd917140e" = "The preferred-format flag is false until set to True. None follows the same truth checks."
+# _playlist_url
+"430768e9e200cf23cc1f77b4812c120a160f402f12a4a73b746e29c854e9de0c" = "Neither string matches the album playlist ID pattern, so the browse URL is still returned."
+# _cache_browser_cookies
+"2e446124dbef2d030f11012ce13f086a3921061ce98fe9eece20ea70580ec100" = "The post-extraction cookie hook ignores both arguments, leaves the file in place, and its caller ignores the return value."
+# _extract_album_redirect
+"8ed6b0ca2cf0dd1235dca449a431ff2193a96a0916898e4ad37a9cb0ca600e47" = "The post-extraction cookie hook ignores both arguments, leaves the file in place, and its caller ignores the return value."
+"6bb130569f560443a0d3d94fe4aff6cd26f45daadc2daef9333d73e55b195822" = "The post-extraction cookie hook ignores both arguments, leaves the file in place, and its caller ignores the return value."
+# _extract_playlist_result
+"49e5fbbf391239fe75be2f4b04eab6e6cf5036c9c670a290204ea4dd00fe51d5" = "The post-extraction cookie hook ignores both arguments, leaves the file in place, and its caller ignores the return value."
+"9c7ef45565916bc1e604ba483d4a59136d7ce7c512f5c56f6b7118004066530a" = "The post-extraction cookie hook ignores both arguments, leaves the file in place, and its caller ignores the return value."
+# extract_playlist_content
+"c2327dda6ac177e52d5707829662c97f2af312f08e85cb259d9c692b4f9e6952" = "The post-extraction cookie hook ignores both arguments, leaves the file in place, and its caller ignores the return value."
+# extract_stream_url
+"3f901f28f001e457685ec5bbfe4998981958fee20cc68884e3673a28cacce254" = "The post-extraction cookie hook ignores both arguments, leaves the file in place, and its caller ignores the return value."
+"fa44bd0830d3cd6b68a6453513b4f20f2cf1a7d965dd2e894c80a0ad2d629f00" = "The post-extraction cookie hook ignores both arguments, leaves the file in place, and its caller ignores the return value."
+# _retry_stream_url_with_cached_cookies
+"28618c23f8db14e072761f6ea351e67289931ac379ac3a94f5e650c2da5630af" = "The post-extraction cookie hook ignores both arguments, leaves the file in place, and its caller ignores the return value."
+"baf71ef9262d7f76860d9893584e119a2403d9c1bc4eadb110abe87d8154bbc1" = "The post-extraction cookie hook ignores both arguments, leaves the file in place, and its caller ignores the return value."
+# extract_playlist_content
+"5a8d424d3182a4486ccd54219a3d672f15e26ccd06057313d496477fe7b00bfe" = "The initial count is used only in a truth test. Both values are false until a nonempty result replaces them."
+# _new_cookie_file
+"f965bd413e72368fe1c35f536f0d715d3b1d7ca6a0834d41d9020df48947aa26" = "NamedTemporaryFile treats False and None as false for deletion, so both retain the cookie file."
+# _stream_result_from_info
+"c8f2371dbff7cb51260608f838d64168888a9b36e70c47c8521f44ac18acb462" = "A None or empty-string cookie fallback is false, so the result omits cookies either way."
+"c59173e086018d45bb8cfebf0f0cf97c1209329d6501bcb04e6ccc6beec493ed" = "A None or empty-string cookie fallback is false, so the result omits cookies either way."
+
+[tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/thread_manager.py"]
+# get_pool
+"557c1315c956bf3ca1e1adf5bc1abebf13c28523d1c23885aa0d3d69027715ea" = "Only the case of the shutdown diagnostic changes. The same RuntimeError still rejects the submission."
+"bf9d34de49ffe65b0f67a2f7af13a02a04925612a1ad3bd6401d355b104d3db5" = "Only the case of the shutdown diagnostic changes. The same RuntimeError still rejects the submission."
+# _PoolWork.reserve
+"10b8b6d1034c3b51fbb8dd6f3ea26c6368e3c6367fab8e8750feadea834ff113" = "Only the case of the shutdown diagnostic changes. The same RuntimeError still rejects a direct submission."
+"4584b9e80fc3ae9ba026918a8a3472291ebda4d9868958e79d8084ad295af2a1" = "Only the case of the shutdown diagnostic changes. The same RuntimeError still rejects a direct submission."
+# __init__
+"961dfc9c173c55e6b43c86bf9231993b546c3529d8276aa5e885a4d0cec4b805" = "The configured pool defaults supply the same worker count and thread name when the argument is omitted or None."
+"1d287b68eec1cd15bb1957696b535a959ba03e413553c7e3d13b4db273690217" = "The configured pool defaults supply the same worker count and thread name when the argument is omitted or None."
+"c57ae746bfb914d4895b108edc1a70201ec5e442605a95cc2d2195a19e9d3eda" = "The configured pool defaults supply the same worker count and thread name when the argument is omitted or None."
+"26cf38c46395e68fab9d5d9f503b0d28a402f5f69a9ad4fef3980aca35da0dfa" = "The configured pool defaults supply the same worker count and thread name when the argument is omitted or None."

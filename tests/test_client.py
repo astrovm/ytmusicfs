@@ -9,7 +9,7 @@ from ytmusicfs.client import YouTubeMusicClient
 
 
 class TestYouTubeMusicClient:
-    def test_library_playlist_fetch_retries_transient_non_json_response(self):
+    def test_library_playlist_fetch_retries_transient_non_json_response(self, caplog):
         auth_adapter = Mock()
         auth_adapter.get_library_playlists.side_effect = [
             JSONDecodeError("Expecting value", "", 0),
@@ -21,8 +21,11 @@ class TestYouTubeMusicClient:
             result = client.get_library_playlists(limit=1000)
 
         assert result == [{"title": "Playlist", "playlistId": "PL123"}]
-        assert auth_adapter.get_library_playlists.call_count == 2
+        assert [
+            call.kwargs for call in auth_adapter.get_library_playlists.call_args_list
+        ] == [{"limit": 1000}, {"limit": 1000}]
         mock_sleep.assert_called_once_with(1.0)
+        assert caplog.records[-1].name == "YouTubeMusicClient"
 
     def test_library_playlist_fetch_raises_after_persistent_non_json_response(self):
         auth_adapter = Mock()
@@ -88,6 +91,49 @@ class TestYouTubeMusicClient:
         assert getattr(client, method)(*args, **kwargs) is sentinel
         getattr(auth_adapter, method).assert_called_once_with(*args, **kwargs)
 
+    @pytest.mark.parametrize(
+        ("method", "args", "limit"),
+        [
+            ("get_library_playlists", (), 100),
+            ("get_liked_songs", (), 10000),
+            ("get_playlist", ("PL1",), 10000),
+            ("get_library_artists", (), 10000),
+            ("get_library_albums", (), 10000),
+        ],
+    )
+    def test_fetch_methods_request_default_page_size(self, method, args, limit):
+        adapter = Mock()
+        client = YouTubeMusicClient(auth_adapter=adapter)
+
+        getattr(client, method)(*args)
+
+        getattr(adapter, method).assert_called_once_with(*args, limit=limit)
+
+    @pytest.mark.parametrize(
+        ("method", "args", "operation"),
+        [
+            ("get_library_playlists", (), "fetch library playlists"),
+            ("get_liked_songs", (), "fetch liked songs"),
+            ("get_playlist", ("PL1",), "fetch playlist PL1"),
+            ("get_library_artists", (), "fetch library artists"),
+            ("get_artist", ("UC1",), "fetch artist UC1"),
+            ("get_library_albums", (), "fetch library albums"),
+            ("search", ("Oasis",), "search 'Oasis'"),
+            ("rate_song", ("vid", "LIKE"), "rate song vid as LIKE"),
+        ],
+    )
+    def test_api_failure_names_the_operation(self, method, args, operation, caplog):
+        adapter = Mock()
+        failure = ValueError("API rejected the request")
+        getattr(adapter, method).side_effect = failure
+        client = YouTubeMusicClient(auth_adapter=adapter)
+
+        with pytest.raises(ValueError) as error:
+            getattr(client, method)(*args)
+
+        assert error.value is failure
+        assert f"Failed to {operation}: {failure}" in caplog.messages
+
     def test_search_maps_filter_type_and_returns_results(self):
         auth_adapter = Mock()
         auth_adapter.search.return_value = [{"videoId": "abc"}]
@@ -110,6 +156,9 @@ class TestYouTubeMusicClient:
         client = YouTubeMusicClient(auth_adapter=auth_adapter)
 
         assert client.search("Oasis") == []
+        auth_adapter.search.assert_called_once_with(
+            query="Oasis", filter=None, scope=None, limit=100, ignore_spelling=False
+        )
 
     def test_rate_song_returns_response_dict(self):
         auth_adapter = Mock()

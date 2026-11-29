@@ -50,7 +50,7 @@ class PathRouter:
         self.pattern_handlers.append((self._compile_pattern(pattern), handler))
 
         if self.cache:
-            prefix = pattern.split("*", 1)[0].rstrip("/")
+            prefix = pattern.partition("*")[0].rstrip("/")
             if prefix:
                 self.cache.mark_valid(prefix, is_directory=True)
 

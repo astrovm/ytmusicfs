@@ -63,6 +63,16 @@ class TestPathRouter(unittest.TestCase):
             "/playlists/my_playlist/song_01.m4a", "my_playlist", "01"
         )
 
+    def test_dynamic_registration_marks_only_the_prefix_before_the_first_wildcard(self):
+        handler = Mock()
+        for pattern in ("*/track", "/**", "/Mix/IndexX/*/track/**", "/exact//"):
+            self.router.register_dynamic(pattern, handler)
+
+        self.assertEqual(
+            self.mock_cache.mark_valid.call_args_list,
+            [call("/Mix/IndexX", is_directory=True), call("/exact", is_directory=True)],
+        )
+
     def test_match_wildcard_pattern_captures_single_segments(self):
         test_cases = [
             # pattern, path, should_match, expected_wildcards
@@ -253,10 +263,13 @@ class TestPathRouterRegistration(unittest.TestCase):
     def test_set_fetcher_adopts_fetcher_cache(self):
         router = PathRouter()
         cache = Mock()
+        fetcher = SimpleNamespace(cache=cache)
+        self.assertIsNone(router.fetcher)
 
-        router.set_fetcher(SimpleNamespace(cache=cache))
+        router.set_fetcher(fetcher)
 
         self.assertIs(router.cache, cache)
+        self.assertIs(router.fetcher, fetcher)
 
     def test_set_fetcher_without_cache_attribute_leaves_cache_unset(self):
         router = PathRouter()
@@ -273,6 +286,7 @@ class TestPathRouterRegistration(unittest.TestCase):
         router.register("/playlists", Mock())
         router.register_subpath("/albums/", Mock())
         router.register_dynamic("/liked_songs/*", Mock())
+        router.register_dynamic("/mix/*/song_*.m4a", Mock())
         router.register_dynamic("*", Mock())
 
         self.assertEqual(
@@ -281,6 +295,7 @@ class TestPathRouterRegistration(unittest.TestCase):
                 call("/playlists", is_directory=True),
                 call("/albums/", is_directory=True),
                 call("/liked_songs", is_directory=True),
+                call("/mix", is_directory=True),
             ],
         )
 

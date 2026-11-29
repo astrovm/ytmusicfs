@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import ast
 import json
 import os
 import subprocess
@@ -312,6 +313,231 @@ class TestLocate:
 
         assert len(where.old) == len(where.new) == 70
         assert where.old.endswith("...")
+
+
+class TestCliHelpFilter:
+    @pytest.mark.parametrize(
+        ("before", "after", "help_only"),
+        [
+            (
+                'parser.add_parser("logs", help="Recent logs")',
+                'parser.add_parser("logs", help="RECENT LOGS")',
+                True,
+            ),
+            (
+                'parser.add_parser("logs", help="Recent logs")',
+                'parser.add_parser("logs")',
+                True,
+            ),
+            (
+                'parser.add_parser("logs", help="Recent logs")',
+                'parser.add_parser("other", help="Recent logs")',
+                False,
+            ),
+            (
+                "parser.add_parser(action, help=help_text)",
+                "parser.add_parser(action, help=None)",
+                True,
+            ),
+            (
+                'parser.add_argument("--mount-point", "-m", help="Mount point")',
+                'parser.add_argument("--mount-point", help="Mount point")',
+                False,
+            ),
+            (
+                'parser.add_argument("--tail", default=50, help="Tail")',
+                'parser.add_argument("--tail", help="Tail")',
+                False,
+            ),
+            (
+                'parser.add_argument("--path", action="store_true", help="Log path")',
+                'parser.add_argument("--path", help="Log path")',
+                False,
+            ),
+            (
+                'parser.add_argument("--debug", "-d", action="store_true", help="Debug")',
+                'parser.add_argument("--debug", "-d", help="Debug")',
+                False,
+            ),
+            (
+                'argparse.ArgumentParser(description="Music")',
+                "argparse.ArgumentParser(description=None)",
+                True,
+            ),
+            (
+                'argparse.ArgumentParser(description="Music", allow_abbrev=False)',
+                'argparse.ArgumentParser(description="MUSIC")',
+                False,
+            ),
+            (
+                'service_help = {"install": "Install service"}',
+                'service_help = {"install": "INSTALL SERVICE"}',
+                True,
+            ),
+            (
+                'service_help = {"install": "Install service"}',
+                'service_help = {"INSTALL": "Install service"}',
+                False,
+            ),
+            (
+                'parser.add_parser("logs", help=write_cache())',
+                'parser.add_parser("logs", help=None)',
+                False,
+            ),
+        ],
+    )
+    def test_only_display_copy_is_removed_from_the_report(
+        self, before, after, help_only
+    ):
+        source = f"def f():\n    {before}\n"
+        generated = (
+            f"def x_f__mutmut_orig():\n    {before}\n"
+            f"def x_f__mutmut_1():\n    {after}\n"
+        )
+        where = mutants.locate(source, generated, file="ytmusicfs/cli.py")[
+            "x_f__mutmut_1"
+        ]
+
+        rows, total = mutants.lived([Mutant("ytmusicfs/cli.py", "m", 0, where)])
+
+        assert total == (0 if help_only else 1)
+        assert bool(rows) is not help_only
+
+
+class TestSQLiteReporting:
+    @pytest.mark.parametrize(
+        ("before", "after"),
+        [
+            (
+                '"SELECT entry FROM cache_entries WHERE key = ?", (key,)',
+                '"select ENTRY from CACHE_ENTRIES where KEY = ?", (key,)',
+            ),
+            (
+                '"SELECT entry FROM cache_entries WHERE key = ?", (key,)',
+                '"select ENTRY from CACHE_ENTRIES where KEY = ?", (None,)',
+            ),
+            ('"DELETE FROM cache_entries"', "None"),
+            (
+                '"CREATE TABLE hash_mappings (hashed_key TEXT)"',
+                '"CREATE TABLE HASH_MAPPINGS (HASHED_KEY TEXT)"',
+            ),
+            (
+                "\"SELECT entry FROM cache_entries WHERE key = 'valid:/a'\"",
+                "\"SELECT ENTRY FROM CACHE_ENTRIES WHERE KEY = 'VALID:/A'\"",
+            ),
+            (
+                '"SELECT entry FROM cache_entries WHERE key = :key"',
+                '"SELECT ENTRY FROM CACHE_ENTRIES WHERE KEY = :KEY"',
+            ),
+            (
+                '"SELECT entry AS value FROM cache_entries"',
+                '"SELECT entry AS VALUE FROM cache_entries"',
+            ),
+        ],
+    )
+    def test_sql_changes_are_reported_without_an_exact_exclusion(self, before, after):
+        source = f"def f():\n    cursor.execute({before})\n"
+        generated = (
+            f"def x_f__mutmut_orig():\n    cursor.execute({before})\n"
+            f"def x_f__mutmut_1():\n    cursor.execute({after})\n"
+        )
+        where = mutants.locate(source, generated, file="ytmusicfs/cache.py")[
+            "x_f__mutmut_1"
+        ]
+        rows, total = mutants.lived([Mutant("ytmusicfs/cache.py", "m", 0, where)])
+
+        assert total == 1
+        assert len(rows) == 1
+
+
+class TestExactReportingExclusions:
+    def test_fingerprint_keeps_imports_stable_across_python_versions(self):
+        source = 'def f():\n    import sqlite3\n    return "a"\n'
+        changed = source.replace('"a"', '"A"')
+        before = mutants.function_shape(ast.parse(source).body[0])
+        after = mutants.function_shape(ast.parse(changed).body[0])
+
+        # Python 3.15 reports is_lazy=0 for an ordinary import. It is absent in 3.14.
+        assert (
+            mutants.mutation_fingerprint("x_f", before, after)
+            == "0c2593522f01b5165a207c725818369399454dbc38aac1e6388be7ab1fb97d2d"
+        )
+
+    def test_fingerprint_retains_a_nondefault_import_flag(self):
+        parsed = ast.parse("def f():\n    from pkg import member\n").body[0]
+        ordinary = mutants.function_shape(parsed)
+        statement = parsed.body[0]
+        if "is_lazy" not in statement._fields:
+            statement._fields = (*statement._fields, "is_lazy")
+        statement.is_lazy = 0
+        assert mutants.function_shape(parsed) == ordinary
+
+        statement.is_lazy = 1
+        assert mutants.function_shape(parsed) != ordinary
+
+    def test_exact_exclusion_preserves_neighboring_behavior_mutants(self, tmp_path):
+        file = "ytmusicfs/sample.py"
+        source = 'def f():\n    print("A diagnostic")\n    return 0\n'
+        display = source.replace("A diagnostic", "A DIAGNOSTIC")
+        behavior = display.replace("return 0", "return 1")
+        original = mutants.function_shape(ast.parse(source).body[0])
+        changed_copy = mutants.function_shape(ast.parse(display).body[0])
+        fingerprint = mutants.mutation_fingerprint("x_f", original, changed_copy)
+        assert (
+            fingerprint
+            == "6e1f31d8acbae99f271ebbf504d985d8bff79e175e3fe9a440508551c5501a11"
+        )
+        (tmp_path / "pyproject.toml").write_text(
+            f'[tool.ytmusicfs-mutations.exact-exclusions."{file}"]\n'
+            f'"{fingerprint}" = "Only diagnostic capitalization changes."\n',
+            encoding="utf-8",
+        )
+        generated = (
+            source.replace("def f", "def x_f__mutmut_orig")
+            + display.replace("def f", "def x_f__mutmut_1")
+            + behavior.replace("def f", "def x_f__mutmut_2")
+        )
+
+        located = mutants.locate(
+            source, generated, exclusions=mutants.exact_exclusions(tmp_path, file)
+        )
+        assert (
+            located["x_f__mutmut_1"].exact_exclusion
+            == "Only diagnostic capitalization changes."
+        )
+        assert located["x_f__mutmut_2"].exact_exclusion is None
+        rows, total = mutants.lived(
+            [Mutant(file, name, 0, where) for name, where in located.items()]
+        )
+        assert total == 1
+        assert len(rows) == 1 and "return 1" in rows[0]
+
+
+class TestTextEncodingReporting:
+    @pytest.mark.parametrize(
+        ("mutated_args", "excluded"),
+        [
+            ('encoding="UTF-8", errors="replace"', True),
+            ('encoding="UTF-8", errors="strict"', False),
+            ('encoding=None, errors="replace"', False),
+            ('errors="replace"', False),
+            ('encoding="ASCII", errors="replace"', False),
+        ],
+    )
+    def test_only_spelling_case_of_utf8_is_excluded(self, mutated_args, excluded):
+        before = 'path.read_text(encoding="utf-8", errors="replace")'
+        after = f"path.read_text({mutated_args})"
+        source = f"def f():\n    {before}\n"
+        generated = (
+            f"def x_f__mutmut_orig():\n    {before}\n"
+            f"def x_f__mutmut_1():\n    {after}\n"
+        )
+        where = mutants.locate(source, generated, file="ytmusicfs/config.py")[
+            "x_f__mutmut_1"
+        ]
+        rows, total = mutants.lived([Mutant("ytmusicfs/config.py", "m", 0, where)])
+        assert total == (0 if excluded else 1)
+        assert bool(rows) is not excluded
 
 
 class TestSelect:

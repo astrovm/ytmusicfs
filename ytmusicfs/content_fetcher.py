@@ -3,7 +3,7 @@
 import time
 import traceback
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeIs
 
 from ytmusicfs.dependencies import ContentFetcherDependencies, RepairDependencies
 from ytmusicfs.logging_utils import add_secret_redaction
@@ -184,15 +184,13 @@ class ContentFetcher:
         cached_data = self.cache.get(self.PLAYLIST_REGISTRY_CACHE_KEY)
         if not isinstance(cached_data, list):
             return self._registry_from_cached_root_listings()
-        return [
-            cast("RegistryEntry", entry)
-            for entry in cached_data
-            if isinstance(entry, dict)
-            and all(
-                isinstance(entry.get(key), str)
-                for key in ("name", "id", "type", "path")
-            )
-        ]
+        return [entry for entry in cached_data if self._is_registry_entry(entry)]
+
+    @staticmethod
+    def _is_registry_entry(entry: object) -> TypeIs[RegistryEntry]:
+        return isinstance(entry, dict) and all(
+            isinstance(entry.get(key), str) for key in ("name", "id", "type", "path")
+        )
 
     def _load_cached_playlist_registry(self) -> bool:
         """Use the saved registry when it has more than the built-in liked songs."""
@@ -320,9 +318,7 @@ class ContentFetcher:
                 return self.fetch_playlist_content(
                     playlist_entry["id"], path, limit, force_refresh
                 )
-            existing_tracks = self.cache.get(cache_key)
-            if not isinstance(existing_tracks, list):
-                existing_tracks = []
+            existing_tracks = self._cached_tracks(cache_key)
             if existing_tracks:
                 self.logger.warning("Missing playlist ID for %s, using cache", path)
                 self._cache_directory_listing_with_attrs(path, existing_tracks)
@@ -386,11 +382,12 @@ class ContentFetcher:
     ) -> list[str]:
         """List playlists/albums/liked_songs instantly using cached data."""
         if not directory_path:
-            directory_path = {
-                "playlist": "/playlists",
-                "album": "/albums",
-                "liked_songs": "/liked_songs",
-            }.get(playlist_type or "", "")
+            if playlist_type:
+                directory_path = {
+                    "playlist": "/playlists",
+                    "album": "/albums",
+                    "liked_songs": "/liked_songs",
+                }.get(playlist_type)
             if not directory_path:
                 self.logger.error(f"Invalid playlist type: {playlist_type}")
                 return [".", ".."]
@@ -453,7 +450,7 @@ class ContentFetcher:
 
     def _repair_unavailable_liked_songs_locally(self) -> bool:
         if not any(
-            str(track.get("path", "")).startswith("/liked_songs/")
+            str(track.get("path")).startswith("/liked_songs/")
             for track in self.cache.get_unavailable_tracks()
         ):
             return False
@@ -491,7 +488,7 @@ class ContentFetcher:
 
         album = result.get("title") if isinstance(result.get("title"), str) else None
         year = result.get("year")
-        tracks = result.get("tracks", [])
+        tracks = result.get("tracks")
         if not isinstance(tracks, list):
             return []
 

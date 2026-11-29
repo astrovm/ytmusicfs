@@ -50,6 +50,7 @@ class TestEnsureHeadersAndCookies:
         headers = {
             "Authorization": "SAPISIDHASH 1111111111_deadbeef",
             "Cookie": "SAPISID=fresh_cookie",
+            "X-Request": "fixture",
         }
         cookies = {"SAPISID": "fresh_cookie"}
 
@@ -65,6 +66,7 @@ class TestEnsureHeadersAndCookies:
         expected_auth = f"SAPISIDHASH {fixed_timestamp}_{expected_digest}"
 
         assert merged_headers["Authorization"] == expected_auth
+        assert tuple(merged_headers)[:2] == ("Authorization", "X-Request")
         assert merged_cookies == {"SAPISID": "fresh_cookie"}
 
     def test_replaces_lowercase_sapisidhash_header_with_canonical_key(self):
@@ -99,8 +101,14 @@ class TestEnsureHeadersAndCookies:
     def test_leaves_authorization_unset_without_cookies(self):
         merged_headers, merged_cookies = ensure_headers_and_cookies(None, None)
 
-        assert "Authorization" not in merged_headers
-        assert merged_headers["Referer"] == "https://music.youtube.com/"
+        assert merged_headers == {
+            "Origin": "https://music.youtube.com",
+            "Referer": "https://music.youtube.com/",
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "*/*",
+            "Accept-Language": "en-US,en;q=0.5",
+            "Accept-Encoding": "identity",
+        }
         assert merged_cookies is None
 
     def test_leaves_authorization_unset_without_sapisid_cookie(self):
@@ -110,6 +118,41 @@ class TestEnsureHeadersAndCookies:
 
         assert "Authorization" not in merged_headers
         assert merged_cookies == {"PREF": "1"}
+
+    def test_keeps_cookie_values_with_equals_and_uses_secure_sid_fallback(self):
+        headers, cookies = ensure_headers_and_cookies(
+            {"Cookie": "PREF=opaque==; __Secure-3PSID=fixture"}, None
+        )
+
+        assert cookies == {"PREF": "opaque==", "__Secure-3PSID": "fixture"}
+        assert headers["Authorization"].startswith("SAPISIDHASH ")
+
+    def test_preserves_a_mixed_case_oauth_header_and_fills_later_defaults(self):
+        headers, _ = ensure_headers_and_cookies(
+            {"Origin": "https://example.test", "aUtHoRiZaTiOn": "Bearer fixture"},
+            {"SAPISID": "unused"},
+        )
+
+        assert headers["aUtHoRiZaTiOn"] == "Bearer fixture"
+        assert "Authorization" not in headers
+        assert headers["Accept-Encoding"] == "identity"
+
+    def test_preserves_every_explicit_default_header_without_adding_case_duplicates(
+        self,
+    ):
+        source = {
+            "oRiGiN": "https://example.test",
+            "REFERER": "https://example.test/saved",
+            "user-agent": "Player",
+            "accept": "audio/mp4",
+            "ACCEPT-LANGUAGE": "es",
+            "accept-encoding": "gzip",
+        }
+        headers, cookies = ensure_headers_and_cookies(source, {})
+
+        assert headers == source
+        assert headers is not source
+        assert cookies is None
 
 
 class TestSanitizeHeaders:
@@ -132,22 +175,40 @@ class TestSanitizeCookies:
 
 
 class TestHttpSession:
-    def test_http_session_is_reused_within_a_thread(self):
+    def test_http_session_is_reused_within_a_thread(self, monkeypatch):
+        monkeypatch.setattr(http_utils, "_session_local", threading.local())
         assert http_session() is http_session()
 
     def test_http_session_is_separate_per_thread(self):
         other = []
         thread = threading.Thread(target=lambda: other.append(http_session()))
         thread.start()
-        thread.join()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
 
         assert other[0] is not http_session()
         other[0].close()
 
-    def test_http_session_rejects_response_cookies(self):
+    def test_http_session_rejects_response_cookies(self, monkeypatch):
+        monkeypatch.setattr(http_utils, "_session_local", threading.local())
         session = http_session()
 
         assert session.cookies.get_policy().allowed_domains() == ()
+
+    def test_http_and_https_share_the_same_bounded_pool(self, monkeypatch):
+        monkeypatch.setattr(http_utils, "_session_local", threading.local())
+        session = http_session()
+        adapter = session.get_adapter("https://example.test")
+        assert session.get_adapter("http://example.test") is adapter
+
+        pools = adapter.poolmanager
+        first = pools.connection_from_url("https://host0.example.test")
+        assert first.pool.maxsize == 4
+        for index in range(1, 5):
+            pools.connection_from_url(f"https://host{index}.example.test")
+
+        assert len(pools.pools) == 4
+        assert pools.connection_from_url("https://host0.example.test") is not first
 
 
 class TestHttpGet:
