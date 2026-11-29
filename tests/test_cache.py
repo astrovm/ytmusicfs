@@ -831,6 +831,7 @@ class TestCacheManager(unittest.TestCase):
                 self.assertEqual(self.cache.attrs_cache[folder], attrs)
 
     def test_get_file_attrs_from_parent_dir_rejects_unknown_registry_entry(self):
+        self.cache.set_directory_listing_with_attrs("/", {"albums": DIR_ATTRS})
         self.assertIsNone(self.cache.get_file_attrs_from_parent_dir("/albums/Ghost"))
 
     def test_get_file_attrs_from_parent_dir_infers_file_from_grandparent(self):

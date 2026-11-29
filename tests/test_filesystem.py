@@ -697,7 +697,9 @@ class TestYouTubeMusicFS(YouTubeMusicFSTestCase):
             "my_playlist": {"st_mode": stat.S_IFDIR | 0o555}
         }
 
-        attrs = self.fs.getattr("/playlists/my_playlist")
+        with patch("ytmusicfs.filesystem.time.time", return_value=100):
+            attrs = self.fs.getattr("/playlists/my_playlist")
+            self.assertIs(self.fs.getattr("/playlists/my_playlist"), attrs)
 
         self.assertEqual(attrs["st_mode"], stat.S_IFDIR | 0o555)
         self.assertEqual(attrs["st_nlink"], 2)
@@ -711,6 +713,21 @@ class TestYouTubeMusicFS(YouTubeMusicFSTestCase):
         self.assertNotIn(
             call("/playlists/my_playlist", is_directory=True),
             self.mock_cache.mark_valid.mock_calls,
+        )
+
+    def test_getattr_album_needs_a_parent_listing_before_returning_directory_attrs(
+        self,
+    ):
+        path = "/albums/Undiscovered"
+        self.mock_router.validate_path.return_value = True
+        self.mock_cache.get_directory_listing_with_attrs.return_value = None
+
+        with self.assertRaises(FuseOSError) as missing:
+            self.fs.getattr(path)
+
+        self.assertEqual(missing.exception.errno, errno.ENOENT)
+        self.assertEqual(
+            self.mock_cache.get_directory_listing_with_attrs.call_args, call("/albums")
         )
 
     def test_getattr_playlist_in_empty_library_raises_enoent(self):
@@ -942,12 +959,29 @@ class TestYouTubeMusicFS(YouTubeMusicFSTestCase):
 
     def test_getattr_audio_uses_cached_real_size(self):
         file_path = "/liked_songs/song.m4a"
-        self.mock_cache.get.return_value = 12345
+        self.mock_cache.get.side_effect = {f"filesize:{file_path}": 12345}.get
         self.mock_router.validate_path.return_value = True
 
-        attrs = self.fs.getattr(file_path, None)
+        now = 100.0
+
+        def validate(path):
+            nonlocal now
+            self.assertEqual(path, file_path)
+            now += 0.25
+            return True
+
+        self.mock_router.validate_path.side_effect = validate
+        with (
+            patch("ytmusicfs.filesystem.time.time", side_effect=lambda: now),
+            self.assertLogs("test", level="INFO") as logs,
+        ):
+            attrs = self.fs.getattr(file_path)
+            self.assertIs(self.fs.getattr(file_path), attrs)
 
         self.assertEqual(attrs["st_size"], 12345)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn(f"getattr for {file_path} took", logs.output[0])
+        self.assertTrue(logs.output[0].endswith("(router)"))
 
     def test_getattr_audio_prefers_complete_cached_audio_size(self):
         file_path = "/liked_songs/song.m4a"
@@ -968,8 +1002,9 @@ class TestYouTubeMusicFS(YouTubeMusicFSTestCase):
     def test_slow_getattr_is_logged(self):
         self.fs.logger = Mock()
 
-        self.fs._log_slow_getattr("/a", time.time() - 1, "cache")
-        self.fs._log_slow_getattr("/b", time.time(), "cache")
+        with patch("ytmusicfs.filesystem.time.time", return_value=0.1):
+            self.fs._log_slow_getattr("/a", -1, "cache")
+            self.fs._log_slow_getattr("/b", 0, "cache")
 
         self.fs.logger.info.assert_called_once()
 
@@ -1381,9 +1416,11 @@ class TestYouTubeMusicFSOpen(YouTubeMusicFSTestCase):
         self.mock_file_handler.open.return_value = 7
         self.mock_file_handler.read.return_value = b"data"
         self.mock_file_handler.release.return_value = 0
-        info = SimpleNamespace(flags=0, fh=0, direct_io=0)
+        info = SimpleNamespace(flags=os.O_NONBLOCK, fh=0, direct_io=0)
 
-        self.assertEqual(self.fs.open(path, info), 0)
+        with self.assertLogs("test", level="DEBUG") as logs:
+            self.assertEqual(self.fs.open(path, info), 0)
+        self.assertTrue(any(f"flags={os.O_NONBLOCK}" in line for line in logs.output))
 
         self.assertEqual(info.fh, 7)
         self.assertEqual(info.direct_io, 1)
@@ -2321,7 +2358,11 @@ class TestYouTubeMusicFSBackgroundWork(YouTubeMusicFSTestCase):
 
     def test_check_repair_notifications_falls_back_to_repair(self):
         path = "/liked_songs/song.m4a"
-        repairs = [{"old_video_id": "old1", "path": path}, {"old_video_id": "x"}]
+        repairs = [
+            {"old_video_id": "old1", "path": path},
+            {"old_video_id": "x"},
+            {"path": "/liked_songs/already_invalidated.m4a"},
+        ]
         self.mock_cache.get_pending_cache_trigger.return_value = None
         self.mock_cache.get_pending_repair_trigger.return_value = {"repairs": repairs}
         self.fs.hot_paths[path] = HotPath(video_id="old1")
