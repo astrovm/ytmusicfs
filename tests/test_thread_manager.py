@@ -13,7 +13,7 @@ from ytmusicfs.thread_manager import ThreadManager
 def manager():
     tm = ThreadManager(logger=Mock())
     yield tm
-    tm.shutdown(wait=True)
+    tm.shutdown(timeout=0)
 
 
 class TestThreadManager:
@@ -49,7 +49,7 @@ class TestThreadManager:
         try:
             assert manager.logger.name == "ThreadManager"
         finally:
-            manager.shutdown()
+            manager.shutdown(timeout=0)
 
     def test_get_pool_returns_same_pool_for_same_name(self, manager):
         assert manager.get_pool("api") is manager.get_pool("api")
@@ -134,9 +134,9 @@ class TestThreadManager:
     def test_shutdown_is_clean_and_idempotent(self, manager):
         assert manager.is_shutdown() is False
 
-        assert manager.shutdown(wait=True) is True
+        assert manager.shutdown(timeout=0) is True
         assert manager.is_shutdown() is True
-        assert manager.shutdown(wait=True) is True
+        assert manager.shutdown(timeout=0) is True
 
     def test_shutdown_waits_for_active_tasks_to_finish(self, manager):
         release = threading.Event()
@@ -197,7 +197,14 @@ class TestThreadManager:
 
     def test_shutdown_waits_by_default_without_a_deadline(self, manager):
         io = manager.get_pool("io")
-        with patch.object(io, "shutdown", wraps=io.shutdown) as shutdown:
+        with (
+            patch.object(io, "shutdown", wraps=io.shutdown) as shutdown,
+            patch.object(
+                threading.Condition,
+                "wait",
+                side_effect=AssertionError("idle shutdown must not wait"),
+            ),
+        ):
             assert manager.shutdown() is True
 
         shutdown.assert_called_once_with(wait=True)
@@ -283,6 +290,43 @@ class TestThreadManager:
             assert completed.wait(5)
 
         assert manager.shutdown(timeout=0) is True
+
+    def test_unbounded_shutdown_waits_for_work_in_a_replaced_pool(self, manager):
+        original = manager.get_pool("io")
+        started = threading.Event()
+        release = threading.Event()
+
+        def hold_worker():
+            started.set()
+            return release.wait(5)
+
+        future = original.submit(hold_worker)
+        caller = threading.current_thread()
+        wait = threading.Condition.wait
+
+        def release_when_shutdown_waits(condition, timeout=None):
+            if threading.current_thread() is not caller:
+                return wait(condition, timeout)
+            assert not release.is_set()
+            release.set()
+            # Bound the regression if a mutant loses the completion wakeup.
+            assert wait(condition, 1), "worker completion did not wake shutdown"
+            return True
+
+        try:
+            assert started.wait(5)
+            original.shutdown(wait=False)
+            assert manager.get_pool("io") is not original
+
+            with patch.object(threading.Condition, "wait", release_when_shutdown_waits):
+                clean = manager.shutdown(wait=True)
+
+            assert clean is True
+            assert future.done()
+            assert future.result() is True
+        finally:
+            release.set()
+            future.result(timeout=5)
 
     def test_cancelling_queued_work_leaves_only_the_running_task(self, manager, caplog):
         pool = manager.get_pool("single", max_workers=1)
@@ -379,7 +423,7 @@ class TestThreadManager:
             release.set()
 
     def test_shutdown_cannot_recreate_a_closed_pool(self, manager):
-        manager.shutdown()
+        manager.shutdown(timeout=0)
 
         for name in ("io", "new"):
             with pytest.raises(RuntimeError, match=r"(?i)\bshut down\b"):
@@ -455,7 +499,7 @@ class TestThreadManager:
         broken_pool.shutdown.side_effect = RuntimeError("stuck")
         manager._pools["broken"] = broken_pool
 
-        assert manager.shutdown(wait=True) is True
+        assert manager.shutdown(timeout=0) is True
         assert all(
             pool._shutdown for name, pool in manager._pools.items() if name != "broken"
         )
@@ -473,7 +517,7 @@ class TestThreadManager:
         assert all(pool._shutdown for pool in pools)
 
     def test_del_is_noop_after_shutdown(self, manager):
-        manager.shutdown(wait=True)
+        manager.shutdown(timeout=0)
         manager.logger.reset_mock()
 
         manager.__del__()

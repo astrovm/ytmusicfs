@@ -398,8 +398,8 @@ pytest_add_cli_args = [
 "557c1315c956bf3ca1e1adf5bc1abebf13c28523d1c23885aa0d3d69027715ea" = "Only the case of the shutdown diagnostic changes. The same RuntimeError still rejects the submission."
 "bf9d34de49ffe65b0f67a2f7af13a02a04925612a1ad3bd6401d355b104d3db5" = "Only the case of the shutdown diagnostic changes. The same RuntimeError still rejects the submission."
 # _PoolWork.reserve
-"2a413768f14060f2b84bd853275a035396cea2e61305017eb71aa4a7a8c1b416" = "Only the case of the shutdown diagnostic changes. The same RuntimeError still rejects a direct submission."
-"e3f933d14f366cf4cf90f7f3f87ed372d5226598f3fd976e77abc8ea8d26e228" = "Only the case of the shutdown diagnostic changes. The same RuntimeError still rejects a direct submission."
+"10b8b6d1034c3b51fbb8dd6f3ea26c6368e3c6367fab8e8750feadea834ff113" = "Only the case of the shutdown diagnostic changes. The same RuntimeError still rejects a direct submission."
+"4584b9e80fc3ae9ba026918a8a3472291ebda4d9868958e79d8084ad295af2a1" = "Only the case of the shutdown diagnostic changes. The same RuntimeError still rejects a direct submission."
 # __init__
 "961dfc9c173c55e6b43c86bf9231993b546c3529d8276aa5e885a4d0cec4b805" = "The configured pool defaults supply the same worker count and thread name when the argument is omitted or None."
 "1d287b68eec1cd15bb1957696b535a959ba03e413553c7e3d13b4db273690217" = "The configured pool defaults supply the same worker count and thread name when the argument is omitted or None."

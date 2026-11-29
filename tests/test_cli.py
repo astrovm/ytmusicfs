@@ -942,7 +942,7 @@ class TestCacheCommandHandler:
             assert CacheCommandHandler(args, logger).execute() == 0
         finally:
             cache.close()
-            manager.shutdown()
+            manager.shutdown(timeout=0)
 
         assert "hash_mappings: 1" in capsys.readouterr().out.splitlines()
 

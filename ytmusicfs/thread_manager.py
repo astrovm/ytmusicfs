@@ -17,19 +17,25 @@ class _PoolWork:
     """Admission and task count shared by all of a manager's executors."""
 
     def __init__(self) -> None:
-        self.lock = threading.Lock()
+        self.condition = threading.Condition()
         self.closed = False
         self.count = 0
 
     def reserve(self) -> None:
-        with self.lock:
+        with self.condition:
             if self.closed:
                 raise RuntimeError("ThreadManager is shut down")
             self.count += 1
 
     def release(self, _finished: Future[Any] | None) -> None:
-        with self.lock:
+        with self.condition:
             self.count -= 1
+            if not self.count:
+                self.condition.notify_all()
+
+    def wait_until_idle(self) -> None:
+        with self.condition:
+            self.condition.wait_for(lambda: not self.count)
 
 
 class _TrackedExecutor(ThreadPoolExecutor):
@@ -182,7 +188,7 @@ class ThreadManager:
         Returns:
             True if shutdown was clean, False if there were still active tasks.
         """
-        with self._pools_lock, self._work.lock:
+        with self._pools_lock, self._work.condition:
             self._work.closed = True
             pools = tuple(self._pools.items())
 
@@ -200,6 +206,10 @@ class ThreadManager:
                 pool.shutdown(wait=join)
             except Exception as e:
                 self.logger.error(f"Error shutting down '{pool_name}' pool: {e}")
+
+        if join:
+            # Replaced executors are no longer in pools, but their work still counts.
+            self._work.wait_until_idle()
 
         active_tasks = self.get_active_tasks()
         if deadline is not None:
@@ -225,7 +235,7 @@ class ThreadManager:
         Returns:
             The number of active tasks.
         """
-        with self._work.lock:
+        with self._work.condition:
             return self._work.count
 
     def __del__(self) -> None:
