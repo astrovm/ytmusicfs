@@ -13,7 +13,7 @@ of the source a change is on. So this script:
 3. works out each mutant's source line by diffing its function against the unchanged
    copy mutmut writes next to it in mutants/;
 4. keeps only the mutants on the picked lines, and lists what lived by file and line.
-   CLI help copy and case changes to unquoted SQL or UTF-8 spelling do not count.
+   CLI help copy, UTF-8 spelling, and exact reviewed exclusions do not count.
 
 Only what the coverage gate counts (``[tool.coverage.run]`` in pyproject.toml) is
 changed, and mutmut only changes code inside functions and methods. --out also writes
@@ -89,7 +89,6 @@ class Located:
     old: str
     new: str
     cli_help_only: bool = False
-    sqlite_case_only: bool = False
     utf8_case_only: bool = False
     exact_exclusion: str | None = None
 
@@ -319,41 +318,6 @@ def _cli_help_free_shape(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     return ast.dump(WithoutCliHelp().visit(normalized))
 
 
-class NormalizeSQLiteCase(ast.NodeTransformer):
-    """Normalize literal cache SQL without changing quoted values or parameters."""
-
-    def visit_Call(self, node: ast.Call) -> ast.Call:
-        self.generic_visit(node)
-        func = node.func
-        if not isinstance(func, ast.Attribute) or func.attr not in {
-            "execute",
-            "executemany",
-        }:
-            return node
-        if ast.unparse(func.value) not in {"self.conn", "cursor"} or not node.args:
-            return node
-        sql = node.args[0]
-        if (
-            isinstance(sql, ast.Constant)
-            and isinstance(sql.value, str)
-            and sql.value.isascii()
-            # Quotes can hold values, and named parameters are case-sensitive.
-            and all(
-                mark not in sql.value
-                for mark in ("'", '"', "`", "[", "]", ":", "@", "$")
-            )
-            and "as" not in sql.value.lower().split()
-        ):
-            sql.value = sql.value.lower()
-        return node
-
-
-def _sqlite_case_free_shape(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
-    normalized = copy.deepcopy(node)
-    normalized.name = ""
-    return ast.dump(NormalizeSQLiteCase().visit(normalized))
-
-
 class NormalizeUTF8Case(ast.NodeTransformer):
     """Path text I/O accepts the same UTF-8 codec regardless of spelling case."""
 
@@ -385,7 +349,15 @@ def function_shape(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     """Keep the executable structure but ignore the generated function name."""
     normalized = copy.copy(node)
     normalized.name = ""
-    # Python versions omit different default fields in the compact dump.
+    # Python 3.15 adds is_lazy=0 to regular imports. Preserve non-default
+    # values, since a lazy import can change when code is executed.
+    if any(getattr(child, "is_lazy", -1) == 0 for child in ast.walk(normalized)):
+        normalized = copy.deepcopy(normalized)
+        for child in ast.walk(normalized):
+            if getattr(child, "is_lazy", -1) == 0:
+                child._fields = tuple(
+                    field for field in child._fields if field != "is_lazy"
+                )
     return ast.dump(normalized, show_empty=True)
 
 
@@ -429,7 +401,6 @@ def locate(
     `source` it changed. The unchanged copy mutmut keeps next to each mutant is the
     original function verbatim, so diffing the two shows the change."""
     is_cli = file == "ytmusicfs/cli.py"
-    is_sqlite_cache = file == "ytmusicfs/cache.py"
     is_path_text_io = file in {
         "ytmusicfs/cache.py",
         "ytmusicfs/cli.py",
@@ -451,19 +422,11 @@ def locate(
         size = (origin.end_lineno or origin.lineno) - origin.lineno + 1
         before_lines, after_lines = _lines_of(lines, original), _lines_of(lines, node)
         change = _where(origin.lineno, before_lines, after_lines, size)
-        if (is_cli or is_sqlite_cache) and before_lines != after_lines:
-            shape = _cli_help_free_shape if is_cli else _sqlite_case_free_shape
+        if is_cli and before_lines != after_lines:
             if base not in original_shapes:
-                original_shapes[base] = shape(original)
-            if shape(node) == original_shapes[base]:
-                change = Located(
-                    change.first,
-                    change.last,
-                    change.old,
-                    change.new,
-                    cli_help_only=is_cli,
-                    sqlite_case_only=is_sqlite_cache,
-                )
+                original_shapes[base] = _cli_help_free_shape(original)
+            if _cli_help_free_shape(node) == original_shapes[base]:
+                change = replace(change, cli_help_only=True)
         if is_path_text_io and "UTF-8" in "".join(after_lines):
             if base not in original_encoding_shapes:
                 original_encoding_shapes[base] = _utf8_case_free_shape(original)
@@ -525,7 +488,6 @@ def lived(mutants: Sequence[Mutant]) -> tuple[list[str], int]:
         for m in mutants
         if m.code not in SKIPPED_CODES
         and not m.where.cli_help_only
-        and not m.where.sqlite_case_only
         and not m.where.utf8_case_only
         and not m.where.exact_exclusion
     ]

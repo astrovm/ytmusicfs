@@ -14,6 +14,7 @@ from unittest.mock import Mock, call, patch
 import pytest
 
 from ytmusicfs import __version__, cli
+from ytmusicfs.cache import CacheManager
 from ytmusicfs.cli import (
     CacheCommandHandler,
     ConfigCommandHandler,
@@ -33,6 +34,7 @@ from ytmusicfs.cli import (
 from ytmusicfs.config import ConfigManager
 from ytmusicfs.dependencies import RepairDependencies
 from ytmusicfs.repair import LikedSongRepair
+from ytmusicfs.thread_manager import ThreadManager
 
 
 @pytest.fixture(autouse=True)
@@ -926,6 +928,23 @@ class TestCacheCommandHandler:
         stats = CacheCommandHandler.read_database_stats(db_path)
 
         assert stats == {"cache_entries": 1}
+
+    def test_cache_stats_includes_hash_mappings_created_by_the_cache(
+        self, tmp_path, capsys
+    ):
+        args = make_command_args(tmp_path, cache_action="stats")
+        logger = logging.getLogger("test")
+        manager = ThreadManager(logger=logger)
+        cache = CacheManager(thread_manager=manager, cache_dir=args.cache_dir)
+        try:
+            cache.path_to_key("/a/" + "long path/" * 30)
+            cache.conn.commit()
+            assert CacheCommandHandler(args, logger).execute() == 0
+        finally:
+            cache.close()
+            manager.shutdown()
+
+        assert "hash_mappings: 1" in capsys.readouterr().out.splitlines()
 
     def test_audio_stats_counts_files_and_bytes(self, tmp_path):
         cache_dir = tmp_path / "cache"

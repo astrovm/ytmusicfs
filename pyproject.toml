@@ -155,17 +155,17 @@ pytest_add_cli_args = [
 # execute
 "4fc148980c007ff627e98c0a607a5158ac249e3e502f90d1ce57add144f5180f" = "False and None both return the successful code until a failed check sets the flag to True."
 # execute
-"bc872cba3980b16362ec69da37393af8e788f186a088de3b22229a508c3c0db8" = "Only a heading changes case or gains padding. The same paths and account actions are displayed."
-"f2cc069a1a732f5e59489934b4469b5383b7885e939b26d82df35a41de5a40cc" = "Only a heading changes case or gains padding. The same paths and account actions are displayed."
-"a0c6bd5087e63c64e3f3e81fb99aff42829f642a5115f0ff7831aa502b7b0467" = "Only a heading changes case or gains padding. The same paths and account actions are displayed."
-"31d19ce015e0dbbf673ade6e3ddf0e7aa43ed8486c8e3938cd2e838ea2738f70" = "Only a heading changes case or gains padding. The same paths and account actions are displayed."
-"2ae8894218f05ffdb02c26bcae30bc30a5aaf00fb6b71a451d4972b380e83036" = "Only a heading changes case or gains padding. The same paths and account actions are displayed."
-"33e41b96fb8054074976845c0079a07ff730ef05e6635963663b264434b83188" = "Only a heading changes case or gains padding. The same paths and account actions are displayed."
-"639fc8677d695ca1f65adda6d02db928e6b27abed226b2da8ab833c031a15d31" = "Only the confirmation prompt gains padding. It still shows the default answer and requires the same input."
-"b0c850b2533141d64bfd45428a4311214a19dcd905bc205797341d3052372b74" = "Only the cancellation message gains padding. The same account updates are skipped."
-"2a8a61332d177b904d68e61172918995a06b047e4a0cd959ddaaf771315099e9" = "Only the summary heading changes case or gains padding. The counts and exit code do not change."
-"fb3ecbd6be37e9b268b91a7177a9e624e21d8bee0f29c7044ef5d9f604d8fb3e" = "Only the summary heading changes case or gains padding. The counts and exit code do not change."
-"06728c378d78d9f7218a352e4f63c2936864137b343658bb913d5c0a54ee9557" = "Only the summary heading changes case or gains padding. The counts and exit code do not change."
+"22027400412f3a9e8edb18eca3982048bbc2a65b1a7c34feb29d1f6f49ffc88e" = "Only a heading changes case or gains padding. The same paths and account actions are displayed."
+"14d338059eb51902c9602f781ce296bd77111c8dc398f87e1d1b950289f260b6" = "Only a heading changes case or gains padding. The same paths and account actions are displayed."
+"4bd859e1dd7ba3829f6c5b660a88c4a5fa5088b84b7e131cdf3793c54f4eb6dc" = "Only a heading changes case or gains padding. The same paths and account actions are displayed."
+"9fd0be06357e1e096a399fe4b8a902b2b87bae1536092b43fa7ed4bb7a32822d" = "Only a heading changes case or gains padding. The same paths and account actions are displayed."
+"374c92671133258f74975c06858f43e8c7067683581339fe0eb6d3f5fe7c880c" = "Only a heading changes case or gains padding. The same paths and account actions are displayed."
+"4b3e1e3e74c7a06b7eb975dbaf6e93e2a35950b6d44f59514bf714c4ca842101" = "Only a heading changes case or gains padding. The same paths and account actions are displayed."
+"a8c88eacf8c133ff0651267083cfc6d773c4eae111ea6c5a68918bfae80853a7" = "Only the confirmation prompt gains padding. It still shows the default answer and requires the same input."
+"7f70b3f60bc80e1b9b24a512f1729aefc8875cb76f07696cbd9771e665ed33d5" = "Only the cancellation message gains padding. The same account updates are skipped."
+"71c50b159cf8fa92351d8acbd516823760be6d392285e14690db6866612392f9" = "Only the summary heading changes case or gains padding. The counts and exit code do not change."
+"3c6d0a3a7cb2fce4f6dd97fd8508e8c83f68434dcfe41c947055f30f236d96cf" = "Only the summary heading changes case or gains padding. The counts and exit code do not change."
+"98735b54211c24315571b5fec62a8c073d6cb2e273b755fbaee2d3be5fb8dcc5" = "Only the summary heading changes case or gains padding. The counts and exit code do not change."
 # install: lowercase the diagnostic around the command without changing the command.
 "45828ea7c7db7612be2eaae2ae261254dbe16cf722c1ce15c758d83e2ef8b664" = "The suggested recovery command and the failure exit status stay the same."
 # run_systemctl: pad the missing-executable diagnostic.
@@ -255,16 +255,54 @@ pytest_add_cli_args = [
 "b755c360971f9aa0315ccefbe320b212234348794ede2b930efe1cc61beb10bc" = "Only the case of SQLite keywords and unquoted identifiers changes. The path patterns do not change."
 "7266f2cd0a6f724434c08a63d3b2f16729c1fdee85320a1176221af7aa2a4eb2" = "Only the case of SQLite keywords and unquoted identifiers changes. The path patterns do not change."
 "da69c3d9363f631a37bb9308fcde764e8ad6423df2eec6dd83d6a07321df6940" = "Only the case of SQLite keywords and unquoted identifiers changes. The path patterns do not change."
-"8d45d3c1339719a859e0c91898c63ba58dd6aff08e84f224252f3bdcd78ceb44" = "SQLite LIKE matches these ASCII prefixes without regard to case on this connection."
 "f86381785d4f3a7677616de15973b2e116fe8ef728e7e2e0859dff46ca144d1f" = "Missing data cannot contain a path. AttributeError is suppressed and this row is still skipped."
 "2f8c27952062eec0a1f5594473af780b0f510ac2153eadaf3440fd82303e4754" = "Missing data cannot contain a path. AttributeError is suppressed and this row is still skipped."
-# _load_unavailable_tracks
-"7d6ec18539b98f7472c2d9eff7cdc1a0b4831564b5ca25d14bfc389ef8d51382" = "SQLite LIKE matches this ASCII prefix without regard to case on this connection."
-# get_unavailable_tracks
-"508d3a06475b4cf71e90a273b46012554c2b322ab2c8aeb1ebee97cbb8629418" = "SQLite LIKE matches this ASCII prefix without regard to case on this connection."
 # _atomic_write
 "4d72c04eee78463ef23fc109ca3f2f84e7b408b3c053e8092e0c0111a3c8bcb2" = "If the temporary file is already gone, suppress(OSError) hides the same FileNotFoundError as missing_ok."
 "a30c390b630af0acaf53e9fad0f691ab58c8a1d834f2ad53e19c41400eb8edd3" = "If the temporary file is already gone, suppress(OSError) hides the same FileNotFoundError as missing_ok."
+
+# Case-only variants for these exact SQLite queries.
+# New SQL changes are reported unless an exact rule is added.
+# __init__
+"01c7b41032930b70231682a96c4caf3269f389aa92ef3338c72e73598bde8a03" = "Only this PRAGMA and its WAL mode value change case. SQLite selects the same journal mode."
+"4439dde76c4788ff15394931cb41b02f844c1fe41ac88f96bf905c963d320bc2" = "Only this PRAGMA and its WAL mode value change case. SQLite selects the same journal mode."
+# _entry_type_from_database
+"9d3c7028f19c24e6e3b761ec5c791f5b2048e461a56c0db4a9ba37c90b723224" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+"26c105af5195e47f8fa5fd3892e6e53946a744a9e3ff54e947493e414138017d" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+# _load_unavailable_tracks
+"339695fe5c7d9b332040c09ef3865e697b4784fe57166703ecb1fef1e6548b49" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+"279d1575695598cf3c0ba393a2bd592d7ad0dd1a21947157422d70b985b3ee9a" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+# _path_type_from_prefixed_entry
+"ea97517dd0dd2c44ff3db3a9e63bacb678bec295ad109962d9e5343ac915c6ae" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+"06935c8ce59c1c9db0af75be63ac15f7a50053e8a2a90f2c71e9dc012b7cd33f" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+# clear_metadata
+"9820cfd12f06c6af3fe9d6525b9e4fb150d512be8b3a2f6113ab106a64d15299" = "Only fixed SQL names and keywords change case. SQLite deletes the same rows with the same bound keys."
+"b946c96c6f73130c79d864dd2963ca7fdb80493cf0b3d1a15ede285906b3e4be" = "Only fixed SQL names and keywords change case. SQLite deletes the same rows with the same bound keys."
+"79b8966eb1965e909eba63b15dcca81c7069d9bec8c342dc4d26a4ab3859af5d" = "Only fixed SQL names and keywords change case. SQLite deletes the same rows with the same bound keys."
+"f93633db8c3e56fd5ac5667b13d6bbd24328be7a3295b85124e9ea9b6c14b850" = "Only fixed SQL names and keywords change case. SQLite deletes the same rows with the same bound keys."
+"802843306ea45475b319cb953a5a04ec200aab90ab92843fb41e90c95cc78e41" = "Only fixed SQL names and keywords change case. SQLite deletes the same rows with the same bound keys."
+"b0dedbb692a89bb44ba5d857bd4e5d89124f922b353e55396451811f84db133e" = "Only fixed SQL names and keywords change case. SQLite deletes the same rows with the same bound keys."
+# delete
+"bd5217e3d4d2375c18d932b21c3732cba3156bcb8d63d4ccd53d66b5c6c2997a" = "Only fixed SQL names and keywords change case. SQLite deletes the same rows with the same bound keys."
+"f9ad74b2cce07e1789c0013e0a912d18ffbe4da69093bfda8112753658eae8f2" = "Only fixed SQL names and keywords change case. SQLite deletes the same rows with the same bound keys."
+# get
+"090bac021beebb6daa99ad882f9b8f27ef25979bc3245ffc3819e08f0ec7e067" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+"a96e97ac2d31acf77c22821e1e6830f8a09f19af3796f836916f82f8ceedcdc6" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+# get_directory_listing_with_attrs
+"70f2acd70208708b8ee8dfefdfdd2b601c21d2988eb1391c9245b574251db6c0" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+"7923ab19bd0c8e26afe175531d5baef0db74f6e186c979b4ad5cc60e9316f8cf" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+# get_original_path
+"6b97a5954afc3285e30ad7dd1d266a1344c6965362a1a19e49da6e7dbcc3ef75" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+"4b07288ce6026d418eabeddf4212c1a5f0ba38f9a5052e6646fbb28de4021973" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+# get_refresh_metadata
+"960e02e85f07b8d84ed9bd3298887e924838ba2872b6d43dbfcaed07f44631da" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+"a40f842367673389094d0b7d197df6fac8ec528e427778753ba4942228772051" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+# get_unavailable_tracks
+"f0eecb475fb84e50595a3bc80ceec9e2d3e8d3435b2f0463ae5b1a6e8fc6db85" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+"f560733a2c901864976d185c5c40671cf005f1f6cf34035b44e710d634a32530" = "Only fixed SQL names and keywords change case. Bound parameters and the positional result values are unchanged."
+# mark_valid
+"34b4187993ab79f8ba7c628c5315226786f549bf98cb06415cb96f525d2fb18c" = "Only fixed SQL names and keywords change case. SQLite deletes the same rows with the same bound keys."
+"5a6e870b4622e835bf2d2e928e6583aaff4aa20ae731004d8f9f91108c92b7fa" = "Only fixed SQL names and keywords change case. SQLite deletes the same rows with the same bound keys."
 
 [tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/filesystem.py"]
 # _cache_routed_listing

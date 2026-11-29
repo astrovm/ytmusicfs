@@ -144,19 +144,30 @@ class TestThreadManager:
         completed = threading.Event()
         future = manager.submit_task("io", release.wait, 5)
         future.add_done_callback(lambda _: completed.set())
+        pool = manager.get_pool("io")
+        close = pool.shutdown
 
         def fake_sleep(_seconds):
             # Finish the task during the wait instead of racing a real timer.
             release.set()
             assert completed.wait(5)
 
-        with (
-            patch("ytmusicfs.thread_manager.time.monotonic", side_effect=[100, 100]),
-            patch(
-                "ytmusicfs.thread_manager.time.sleep", side_effect=fake_sleep
-            ) as sleep,
-        ):
-            clean = manager.shutdown(wait=True, timeout=1.0)
+        try:
+            with (
+                patch(
+                    "ytmusicfs.thread_manager.time.monotonic", side_effect=[100, 100]
+                ),
+                patch.object(
+                    pool, "shutdown", side_effect=lambda wait: close(wait=False)
+                ),
+                patch(
+                    "ytmusicfs.thread_manager.time.sleep", side_effect=fake_sleep
+                ) as sleep,
+            ):
+                clean = manager.shutdown(wait=True, timeout=1.0)
+        finally:
+            release.set()
+            future.result(timeout=5)
 
         assert clean is True
         assert manager.get_active_tasks() == 0
@@ -200,6 +211,52 @@ class TestThreadManager:
             assert manager.shutdown(wait=True, timeout=1.0) is True
 
         sleep.assert_not_called()
+
+    def test_shutdown_rejects_new_work_after_observing_an_idle_pool(self, manager):
+        pool = manager.get_pool("io")
+        active_tasks = manager.get_active_tasks
+        release = threading.Event()
+        late_attempts = []
+
+        def inspect_idle_pool():
+            active = active_tasks()
+            if not late_attempts:
+                try:
+                    late_attempts.append(manager.submit_task("io", release.wait))
+                except RuntimeError:
+                    late_attempts.append("rejected")
+            return active
+
+        def reject_unbounded_join(*, wait):
+            if wait:
+                release.set()
+            close_pool(wait=wait)
+
+        close_pool = pool.shutdown
+        try:
+            with (
+                patch.object(manager, "get_active_tasks", inspect_idle_pool),
+                patch.object(
+                    pool, "shutdown", side_effect=reject_unbounded_join
+                ) as close,
+            ):
+                assert manager.shutdown(timeout=0) is True
+
+            assert late_attempts == ["rejected"]
+            close.assert_called_once_with(wait=False)
+        finally:
+            release.set()
+
+    def test_shutdown_cannot_recreate_a_closed_pool(self, manager):
+        manager.shutdown()
+
+        for name in ("io", "new"):
+            with pytest.raises(RuntimeError):
+                manager.get_pool(name)
+            with pytest.raises(RuntimeError):
+                manager.submit_task(name, lambda: None)
+
+        assert manager.get_active_tasks() == 0
 
     def test_shutdown_at_exact_deadline_does_not_sleep_even_with_active_work(
         self, manager

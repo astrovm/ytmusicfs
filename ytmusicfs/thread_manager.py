@@ -71,6 +71,8 @@ class ThreadManager:
             The requested ThreadPoolExecutor instance.
         """
         with self._pools_lock:
+            if self._shutdown:
+                raise RuntimeError("ThreadManager is shut down")
             if pool_name in self._pools and not self._pools[pool_name]._shutdown:
                 return self._pools[pool_name]
 
@@ -105,21 +107,20 @@ class ThreadManager:
         Returns:
             Future object representing the submitted task.
         """
-        pool = self.get_pool(pool_name)
-
-        with self._active_tasks_lock:
-            self._active_tasks += 1
-
-        try:
-            future = pool.submit(fn, *args, **kwargs)
-        except BaseException:
-            # A rejected task (e.g. after shutdown) must not count as active.
+        with self._pools_lock:
+            pool = self.get_pool(pool_name)
             with self._active_tasks_lock:
-                self._active_tasks -= 1
-            raise
+                self._active_tasks += 1
+
+            try:
+                future = pool.submit(fn, *args, **kwargs)
+            except BaseException:
+                # A rejected task must not count as active.
+                with self._active_tasks_lock:
+                    self._active_tasks -= 1
+                raise
 
         future.add_done_callback(self._task_done_callback)
-
         return future
 
     def _task_done_callback(self, future: Future[Any]) -> None:
@@ -160,33 +161,35 @@ class ThreadManager:
         Returns:
             True if shutdown was clean, False if there were still active tasks.
         """
-        if self._shutdown:
-            return True
+        with self._pools_lock:
+            if self._shutdown:
+                return True
+            self._shutdown = True
+            pools = tuple(self._pools.items())
 
-        self._shutdown = True
         self.logger.info(
             f"Shutting down ThreadManager (wait={wait}, timeout={timeout})"
         )
 
-        wait_for_pools = wait
-        if wait and timeout is not None:
-            deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + timeout if wait and timeout is not None else None
+        # The executor's join has no deadline. Close admission and join only
+        # for an unbounded shutdown, without holding the admission lock.
+        join = wait and deadline is None
+        for pool_name, pool in pools:
+            self.logger.debug(f"Shutting down '{pool_name}' thread pool")
+            try:
+                pool.shutdown(wait=join)
+            except Exception as e:
+                self.logger.error(f"Error shutting down '{pool_name}' pool: {e}")
+
+        if deadline is not None:
             while self.get_active_tasks():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    wait_for_pools = False
                     break
                 time.sleep(min(0.1, remaining))
 
-        with self._pools_lock:
-            for pool_name, pool in self._pools.items():
-                self.logger.debug(f"Shutting down '{pool_name}' thread pool")
-                try:
-                    pool.shutdown(wait=wait_for_pools)
-                except Exception as e:
-                    self.logger.error(f"Error shutting down '{pool_name}' pool: {e}")
-
-        clean_shutdown = self._active_tasks == 0
+        clean_shutdown = self.get_active_tasks() == 0
         if not clean_shutdown:
             self.logger.warning(
                 f"Shutdown with {self._active_tasks} tasks still active"

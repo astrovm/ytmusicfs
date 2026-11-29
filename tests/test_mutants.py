@@ -406,39 +406,36 @@ class TestCliHelpFilter:
 
 class TestSQLiteReporting:
     @pytest.mark.parametrize(
-        ("before", "after", "excluded"),
+        ("before", "after"),
         [
             (
                 '"SELECT entry FROM cache_entries WHERE key = ?", (key,)',
                 '"select ENTRY from CACHE_ENTRIES where KEY = ?", (key,)',
-                True,
             ),
             (
                 '"SELECT entry FROM cache_entries WHERE key = ?", (key,)',
                 '"select ENTRY from CACHE_ENTRIES where KEY = ?", (None,)',
-                False,
             ),
-            ('"DELETE FROM cache_entries"', "None", False),
+            ('"DELETE FROM cache_entries"', "None"),
+            (
+                '"CREATE TABLE hash_mappings (hashed_key TEXT)"',
+                '"CREATE TABLE HASH_MAPPINGS (HASHED_KEY TEXT)"',
+            ),
             (
                 "\"SELECT entry FROM cache_entries WHERE key = 'valid:/a'\"",
                 "\"SELECT ENTRY FROM CACHE_ENTRIES WHERE KEY = 'VALID:/A'\"",
-                False,
             ),
             (
                 '"SELECT entry FROM cache_entries WHERE key = :key"',
                 '"SELECT ENTRY FROM CACHE_ENTRIES WHERE KEY = :KEY"',
-                False,
             ),
             (
                 '"SELECT entry AS value FROM cache_entries"',
                 '"SELECT entry AS VALUE FROM cache_entries"',
-                False,
             ),
         ],
     )
-    def test_only_case_edits_to_unquoted_sql_are_excluded(
-        self, before, after, excluded
-    ):
+    def test_sql_changes_are_reported_without_an_exact_exclusion(self, before, after):
         source = f"def f():\n    cursor.execute({before})\n"
         generated = (
             f"def x_f__mutmut_orig():\n    cursor.execute({before})\n"
@@ -449,11 +446,35 @@ class TestSQLiteReporting:
         ]
         rows, total = mutants.lived([Mutant("ytmusicfs/cache.py", "m", 0, where)])
 
-        assert total == (0 if excluded else 1)
-        assert bool(rows) is not excluded
+        assert total == 1
+        assert len(rows) == 1
 
 
 class TestExactReportingExclusions:
+    def test_fingerprint_keeps_imports_stable_across_python_versions(self):
+        source = 'def f():\n    import sqlite3\n    return "a"\n'
+        changed = source.replace('"a"', '"A"')
+        before = mutants.function_shape(ast.parse(source).body[0])
+        after = mutants.function_shape(ast.parse(changed).body[0])
+
+        # Python 3.15 reports is_lazy=0 for an ordinary import. It is absent in 3.14.
+        assert (
+            mutants.mutation_fingerprint("x_f", before, after)
+            == "0c2593522f01b5165a207c725818369399454dbc38aac1e6388be7ab1fb97d2d"
+        )
+
+    def test_fingerprint_retains_a_nondefault_import_flag(self):
+        parsed = ast.parse("def f():\n    from pkg import member\n").body[0]
+        ordinary = mutants.function_shape(parsed)
+        statement = parsed.body[0]
+        if "is_lazy" not in statement._fields:
+            statement._fields = (*statement._fields, "is_lazy")
+        statement.is_lazy = 0
+        assert mutants.function_shape(parsed) == ordinary
+
+        statement.is_lazy = 1
+        assert mutants.function_shape(parsed) != ordinary
+
     def test_exact_exclusion_preserves_neighboring_behavior_mutants(self, tmp_path):
         file = "ytmusicfs/sample.py"
         source = 'def f():\n    print("A diagnostic")\n    return 0\n'

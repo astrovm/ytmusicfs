@@ -484,6 +484,20 @@ class TestCacheManager(unittest.TestCase):
         self.assertIn("/playlists/Mix/Track.m4a", cache.valid_paths)
         self.assertNotIn("/playlists/Mix/Track.m4a", cache.path_types)
 
+    def test_load_valid_paths_with_case_sensitive_like(self):
+        directory = "/albums/Case"
+        track = "/tracks/Case.m4a"
+        self.cache.mark_valid(directory, is_directory=True)
+        self.cache.mark_valid(track, is_directory=False)
+        self.cache.valid_paths.clear()
+        self.cache.path_types.clear()
+        self.cache.conn.execute("PRAGMA case_sensitive_like = ON")
+
+        self.cache._load_valid_paths()
+
+        self.assertEqual(self.cache.path_types[directory], "directory")
+        self.assertEqual(self.cache.path_types[track], "file")
+
     def test_load_valid_paths_restores_paths_with_underscores_and_spaces(self):
         self.cache.mark_valid("/liked_songs/My Song_1.m4a", is_directory=False)
         self.cache.set_directory_listing_with_attrs(
@@ -1048,6 +1062,22 @@ class TestCacheManager(unittest.TestCase):
         tracks = self.cache.get_unavailable_tracks()
 
         self.assertEqual(sorted(t["videoId"] for t in tracks), ["a", "b"])
+
+    def test_load_and_list_blocked_tracks_with_case_sensitive_like(self):
+        path = "/liked_songs/Case.m4a"
+        self.cache.mark_unavailable_track("Case_ID", path, "offline")
+        self.cache.unavailable_video_ids.clear()
+        self.cache.unavailable_paths.clear()
+        self.cache.conn.execute("PRAGMA case_sensitive_like = ON")
+
+        self.cache._load_unavailable_tracks()
+
+        self.assertEqual(self.cache.get_unavailable_video_ids(), {"Case_ID"})
+        self.assertTrue(self.cache.is_path_unavailable(path))
+        self.assertEqual(
+            [entry["videoId"] for entry in self.cache.get_unavailable_tracks()],
+            ["Case_ID"],
+        )
 
     def test_get_unavailable_tracks_returns_empty_on_database_error(self):
         with self._broken_db():
