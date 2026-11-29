@@ -3,6 +3,7 @@
 import errno
 import json
 import logging
+import math
 import os
 import shutil
 import stat
@@ -495,6 +496,10 @@ class TestYouTubeMusicFS(YouTubeMusicFSTestCase):
         self.assertEqual(
             average({"read": 2, "read_total_ms": "x"}, "read_total_ms", "read"), 0.0
         )
+        self.assertEqual(average({"read": 2}, "read_total_ms", "read"), 0.0)
+        self.assertEqual(
+            math.copysign(1, average({"read": -2}, "read_total_ms", "read")), -1
+        )
 
     def test_status_reports_first_operation_after_counters_are_reset(self):
         self.fs.stats.clear()
@@ -567,7 +572,9 @@ class TestYouTubeMusicFS(YouTubeMusicFSTestCase):
     def test_readdir_rejected_path_returns_empty_listing(self):
         self.mock_router.validate_path.return_value = False
 
-        self.assertEqual(self.fs.readdir("/playlists/nope", None), [".", ".."])
+        with self.assertNoLogs("test", level="WARNING"):
+            self.assertEqual(self.fs.readdir("/playlists/nope", None), [".", ".."])
+        self.mock_router.validate_path.assert_called_once_with("/playlists/nope")
         self.mock_router.route.assert_not_called()
 
     def test_readdir_router_error_returns_empty_listing(self):
@@ -899,6 +906,7 @@ class TestYouTubeMusicFS(YouTubeMusicFSTestCase):
             self.assertTrue(stat.S_ISDIR(attrs["st_mode"]))
             self.assertEqual((attrs["st_uid"], attrs["st_gid"]), (1234, 2345))
         self.assertTrue(stat.S_ISREG(status["st_mode"]))
+        self.assertEqual(status["st_nlink"], 1)
         self.assertEqual(
             self.mock_cache.mark_valid.call_args_list,
             [call("/", is_directory=True), call("/albums", is_directory=True)],
@@ -1073,6 +1081,48 @@ class TestYouTubeMusicFS(YouTubeMusicFSTestCase):
         self.assertEqual(self.fs.hot_dir_entries["/albums"], ["LP"])
         self.assertIsNone(self.fs.hot_paths["/albums/LP"].video_id)
 
+    def test_cached_listing_never_looks_up_audio_files_for_invalid_video_ids(self):
+        directory = "/liked_songs"
+        tracks = [
+            {"filename": "Empty.m4a", "videoId": ""},
+            {"filename": "Number.m4a", "videoId": 17},
+        ]
+        for impossible_id in ("", "17"):
+            self.write_cached_audio(impossible_id, b"wrong")
+
+        self.fs._cache_directory_listing_with_attrs(directory, tracks)
+        self.fs._update_hot_metadata(
+            directory,
+            {
+                ".": {},
+                "..": {},
+                "Empty.m4a": {"videoId": ""},
+                "Number.m4a": {"videoId": 17},
+            },
+        )
+
+        attrs = self.mock_cache.set_directory_listing_with_attrs.call_args.args[1]
+        self.assertGreater(attrs["Empty.m4a"]["st_size"], 5)
+        self.assertGreater(attrs["Number.m4a"]["st_size"], 5)
+        self.assertEqual(
+            self.fs.readdir(directory), [".", "..", "Empty.m4a", "Number.m4a"]
+        )
+        self.assertIsNone(self.fs.hot_paths[f"{directory}/Empty.m4a"].video_id)
+        self.assertIsNone(self.fs.hot_paths[f"{directory}/Number.m4a"].video_id)
+        self.assertNotIn(f"{directory}/..", self.fs.hot_paths)
+
+    def test_hot_readdir_tolerates_one_missing_metadata_record(self):
+        directory = "/playlists/Mix"
+        self.fs.hot_dir_entries[directory] = ["Gone.m4a", "Remaining.m4a"]
+        self.fs.hot_paths[f"{directory}/Remaining.m4a"] = HotPath(
+            video_id="still-valid"
+        )
+
+        self.assertEqual(
+            self.fs.readdir(directory), [".", "..", "Gone.m4a", "Remaining.m4a"]
+        )
+        self.mock_router.route.assert_not_called()
+
     def test_mkdir_and_rmdir_are_not_permitted(self):
         for operation, reason in (
             (
@@ -1118,7 +1168,8 @@ class TestYouTubeMusicFS(YouTubeMusicFSTestCase):
         self.fs.thread_manager = None
         self.fs.cache = None
 
-        self.fs.destroy("/mnt")
+        with self.assertNoLogs("test", level="ERROR"):
+            self.fs.destroy("/mnt")
 
     def test_mount_uses_short_kernel_metadata_ttls(self):
         attr_timeout = YouTubeMusicFS.FUSE_ATTR_TIMEOUT
@@ -1411,14 +1462,23 @@ class TestYouTubeMusicFSOpen(YouTubeMusicFSTestCase):
         self.assertEqual(cm.exception.errno, errno.EIO)
 
     def test_read_failure_logs_once_per_cooldown(self):
-        self.mock_file_handler.read.side_effect = OSError(errno.ENOENT, "missing")
+        path = "/playlists/my_playlist/song.m4a"
+        error = OSError(errno.ENOENT, "missing")
+        self.mock_file_handler.read.side_effect = error
         self.fs.logger = Mock()
 
-        for _ in range(2):
-            with self.assertRaises(FuseOSError):
-                self.fs.read("/playlists/my_playlist/song.m4a", 1024, 0, 42)
+        for now in (60, 119.99, 120):
+            with (
+                patch("ytmusicfs.filesystem.time.time", return_value=now),
+                self.assertRaises(FuseOSError) as failed,
+            ):
+                self.fs.read(path, 1024, 0, 42)
+            self.assertIs(failed.exception.__cause__, error)
 
-        self.fs.logger.warning.assert_called_once()
+        self.assertEqual(
+            self.fs.logger.warning.call_args_list,
+            [call(f"Read failed for {path}: {error}")] * 2,
+        )
 
     def test_release_delegates_to_file_handler(self):
         file_path = "/playlists/my_playlist/song.m4a"
@@ -1558,6 +1618,9 @@ class TestYouTubeMusicFSSizeLookups(unittest.TestCase):
         self.fs.metadata_manager.get_video_id.return_value = "meta"
 
         self.assertEqual(self.fs._get_real_file_size("/liked_songs/a.m4a"), 3)
+        self.fs.metadata_manager.get_video_id.assert_called_once_with(
+            "/liked_songs/a.m4a"
+        )
 
     def test_real_file_size_uses_persisted_size_or_none(self):
         self.assertIsNone(self.fs._get_real_file_size("/liked_songs/a.m4a"))
@@ -1578,6 +1641,8 @@ class TestYouTubeMusicFSSizeLookups(unittest.TestCase):
 
         self.fs.cache.get.return_value = 60
         self.assertEqual(self.fs._get_advertised_file_size(path), 60)
+        self.fs.cache.get_file_attrs_from_parent_dir.assert_called_with(path)
+        self.fs.cache.get.assert_called_with(f"filesize:{path}")
 
     def test_update_file_size_without_hot_entry_only_persists(self):
         self.fs._update_file_size("/liked_songs/cold.m4a", 10)
@@ -1987,6 +2052,31 @@ class TestYouTubeMusicFSBackgroundWork(YouTubeMusicFSTestCase):
                     },
                 )
 
+    def test_wait_for_playlist_prefetch_stops_waiting_at_the_idle_boundary(self):
+        self.fs.last_fs_activity = 100
+        with (
+            patch(
+                "ytmusicfs.filesystem.time.time",
+                side_effect=[107, 108],
+            ),
+            patch.object(self.fs, "_sleep_refresh_delay", return_value=True) as sleep,
+        ):
+            self.assertIs(self.fs._wait_for_playlist_prefetch_idle(), True)
+
+        sleep.assert_called_once_with(5)
+        self.assertEqual(self.refresh_state()["backoffs"], 1)
+
+    def test_prefetch_counters_handle_missing_or_invalid_state(self):
+        for state in (None, {}, {"completed": "invalid"}, {"completed": 4}):
+            with self.subTest(state=state):
+                self.fs.refresh_state["playlist_prefetch"] = state
+                self.fs._increment_playlist_prefetch_state("completed")
+
+                expected = 5 if state == {"completed": 4} else 1
+                self.assertEqual(
+                    self.refresh_state()["playlist_prefetch"], {"completed": expected}
+                )
+
     def test_automatic_refresh_records_failure_and_skips_prefetch(self):
         self.fs.last_fs_activity = 0
         self.mock_fetcher.refresh_liked_songs_automatic.side_effect = RuntimeError(
@@ -2285,7 +2375,7 @@ class TestYouTubeMusicFSBackgroundWork(YouTubeMusicFSTestCase):
             self.fs._poll_repair_notifications()
 
         self.assertEqual(check.call_count, 2)
-        self.assertEqual(sleep.call_count, 5)
+        self.assertEqual(sleep.call_args_list, [call(1)] * 5)
         self.assertEqual(self.fs.logger.warning.call_count, 2)
 
     def test_poll_repair_notifications_exits_immediately_after_shutdown(self):

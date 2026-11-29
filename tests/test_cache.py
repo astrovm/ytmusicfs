@@ -684,6 +684,59 @@ class TestCacheManager(unittest.TestCase):
 
         self.assertEqual(cache.get_directory_listing_with_attrs("/test/dir"), listing)
 
+    def test_reopened_directory_listings_count_cold_and_hot_reads_separately(self):
+        listings = {
+            "/albums/A": {"Track.m4a": FILE_ATTRS},
+            "/albums/B": {"Other.m4a": FILE_ATTRS},
+        }
+        # Use a clock far enough from the Unix epoch that adding timestamps
+        # would make a fresh listing look expired.
+        original_time = 50_000_000
+        with patch("ytmusicfs.cache.time.time", return_value=original_time):
+            for path, listing in listings.items():
+                self.cache.set_directory_listing_with_attrs(path, listing)
+            cache = self._reopen()
+
+        with patch("ytmusicfs.cache.time.time", return_value=original_time + 1):
+            for _ in range(2):
+                for path, listing in listings.items():
+                    self.assertEqual(
+                        cache.get_directory_listing_with_attrs(path), listing
+                    )
+
+        stats = cache.get_cache_stats()
+        self.assertEqual((stats["db_hits"], stats["hits"]), (2, 2))
+
+    def test_directory_listing_persists_a_directory_and_a_child_without_mode(self):
+        parent = "/albums/Road_Trip"
+        file = f"{parent}/Song.m4a"
+        attrs = {"st_size": 9}
+        with patch("ytmusicfs.cache.time.time", return_value=100):
+            self.cache.set_directory_listing_with_attrs(parent, {"Song.m4a": attrs})
+            cache = self._reopen()
+
+        with patch("ytmusicfs.cache.time.time", return_value=101):
+            self.assertEqual(
+                cache.get(f"valid_dir:{parent}"),
+                {"data": True, "time": 100, "path": parent},
+            )
+            self.assertEqual(
+                cache.get(f"exact_path:{file}"),
+                {"data": True, "time": 100, "path": file},
+            )
+            self.assertEqual(cache.get_entry_type(file), "file")
+
+    def test_new_child_attributes_are_available_without_reading_sqlite(self):
+        parent = "/albums/Hot"
+        file = f"{parent}/Track.m4a"
+        self.cache.set_directory_listing_with_attrs(parent, {"Track.m4a": FILE_ATTRS})
+        self.cache.directory_listings_cache.clear()
+        read_before = self.cache.stats["db_hits"]
+
+        self.assertEqual(self.cache.get_file_attrs_from_parent_dir(file), FILE_ATTRS)
+
+        self.assertEqual(self.cache.stats["db_hits"], read_before)
+
     def test_set_directory_listing_skips_empty_listing(self):
         rows_before = self._row_count()
         self.cache.set_directory_listing_with_attrs("/empty", {})

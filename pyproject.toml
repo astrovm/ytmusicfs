@@ -143,6 +143,29 @@ pytest_add_cli_args = [
 "215618ab5020f662f2d97f838f52e1513161465e04d3507c1ae90339f3e85555" = "Changes the diagnostic's case without changing the exception or retry count."
 
 [tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/cli.py"]
+# positive_int
+"5818b1fd77175671e6a1704a75f4cbd7a9f4adb5dfaf758c854f6c13db54cbae" = "Only the validation diagnostic gains padding. Argparse still rejects the same value."
+# setup_logging
+"66f4c9ca2c447787987f842d56b3b25060292b9638a114a370540fe67015dbaf" = "When foreground is missing, False and None both allow background file logging."
+"4fea2406a8e3fe0e15457589524fe225f5a18f6ae39c97c10c8719594a73aef3" = "When skip_log_file is missing, False and None both allow background file logging."
+# refresh
+"1e9d5e3ff480047a4c819e72e2a509e1324369acc21c0a31d94d30550ffb3e31" = "False and None both preserve audio and range directories in the only conditional use."
+# read_database_stats
+"6402f96eade31f8290a75308df33e5f9b15b4eecc16df97234c8a42d6af7a264" = "Only SQLite keywords and unquoted identifiers change case. The bound table name does not change."
+# execute
+"4fc148980c007ff627e98c0a607a5158ac249e3e502f90d1ce57add144f5180f" = "False and None both return the successful code until a failed check sets the flag to True."
+# execute
+"bc872cba3980b16362ec69da37393af8e788f186a088de3b22229a508c3c0db8" = "Only a heading changes case or gains padding. The same paths and account actions are displayed."
+"f2cc069a1a732f5e59489934b4469b5383b7885e939b26d82df35a41de5a40cc" = "Only a heading changes case or gains padding. The same paths and account actions are displayed."
+"a0c6bd5087e63c64e3f3e81fb99aff42829f642a5115f0ff7831aa502b7b0467" = "Only a heading changes case or gains padding. The same paths and account actions are displayed."
+"31d19ce015e0dbbf673ade6e3ddf0e7aa43ed8486c8e3938cd2e838ea2738f70" = "Only a heading changes case or gains padding. The same paths and account actions are displayed."
+"2ae8894218f05ffdb02c26bcae30bc30a5aaf00fb6b71a451d4972b380e83036" = "Only a heading changes case or gains padding. The same paths and account actions are displayed."
+"33e41b96fb8054074976845c0079a07ff730ef05e6635963663b264434b83188" = "Only a heading changes case or gains padding. The same paths and account actions are displayed."
+"639fc8677d695ca1f65adda6d02db928e6b27abed226b2da8ab833c031a15d31" = "Only the confirmation prompt gains padding. It still shows the default answer and requires the same input."
+"b0c850b2533141d64bfd45428a4311214a19dcd905bc205797341d3052372b74" = "Only the cancellation message gains padding. The same account updates are skipped."
+"2a8a61332d177b904d68e61172918995a06b047e4a0cd959ddaaf771315099e9" = "Only the summary heading changes case or gains padding. The counts and exit code do not change."
+"fb3ecbd6be37e9b268b91a7177a9e624e21d8bee0f29c7044ef5d9f604d8fb3e" = "Only the summary heading changes case or gains padding. The counts and exit code do not change."
+"06728c378d78d9f7218a352e4f63c2936864137b343658bb913d5c0a54ee9557" = "Only the summary heading changes case or gains padding. The counts and exit code do not change."
 # install: lowercase the diagnostic around the command without changing the command.
 "45828ea7c7db7612be2eaae2ae261254dbe16cf722c1ce15c758d83e2ef8b664" = "The suggested recovery command and the failure exit status stay the same."
 # run_systemctl: pad the missing-executable diagnostic.
@@ -169,6 +192,10 @@ pytest_add_cli_args = [
 "fc9f2da3cf908be40299f9e8a19ffe02e2d320e0ba94c7a94b45ee3897be7cb4" = "The M4A check rejects files below 100 bytes. This guard only controls a debug message."
 
 [tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/file_handler.py"]
+# _content_range_total
+"cca1e9750379169bbc53f251fc29f8f18826fe16260551d528a09a0b99242a31" = "Neither wildcard string consists of digits, so the numerical check rejects both."
+# _update_size_from_response
+"75b821e9b6c6875717c1a22e4bd6d6f19544b2cf1e6329aef0cc7bbb45491473" = "The preceding truth check rejects zero. Both comparisons accept the same positive sizes."
 # _apply_stream_info
 "b4ac1cc956163c24a4d797179caee0988c6b3f20ec7d26cdd41132702e726ac1" = "The logging filter removes the entire cookie-header value. Only a local diagnostic argument changes."
 "a06633e1b05a581ef725a69c4e7f1c7d8757d60751cd2892ec7188a7df0dd242" = "The logging filter removes the entire cookie-header value. Only a local diagnostic argument changes."
@@ -183,6 +210,11 @@ pytest_add_cli_args = [
 "a31669e8926dd538fc41baa344987dfb8d1cdbfc12053429903d38dca6b1be49" = "This branch uses an open descriptor and does not use the path to open a file."
 
 [tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/repair.py"]
+# plan_repairs
+"16dc45abaea365d29ae9c1299645ce382c06e9c431b820542bbc4944afe44fcb" = "All of these default path strings fail the same liked-songs prefix check."
+"b1b501b951bc95a74ca036cc12413a42fe1fdb47f4ddb5f0c68d012eafe75fdd" = "All of these default path strings fail the same liked-songs prefix check."
+"eec3416e75e205e0c397738b08cab372ae4cf2ac788f297466218bc4dcc6b39f" = "All of these default path strings fail the same liked-songs prefix check."
+"3778f81fa1328822bdb323f998785e1db67c52ba0f1b8e15e2ea97c23035cc80" = "Only tracks whose path starts with the liked-songs prefix reach the removals list, so this empty-path fallback is unused."
 # _find_replacement: change continue to break after a score misses the cutoff.
 "fdf5bf8b859fc2acb3370a79adf8dfad156fc1b7d6fb56f83916282e22daee0c" = "Scores are sorted high to low. After one misses the cutoff, no later score can pass it."
 # _replace_cached_liked_track: replace the initial False flag with None.
@@ -191,6 +223,8 @@ pytest_add_cli_args = [
 "eddd9e106f1ab7e4020ca312056b4e5ae09543d8622ce9e0f4d567e20064be85" = "The score is zero at this point. Assigning three and adding three give the same score."
 
 [tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/cache.py"]
+# set_directory_listing_with_attrs
+"86004fbb65435d654b4b1956e095781cdd5cc671db0addf610c7302bf07ef843" = "Both numeric defaults have no directory-mode bit. A listing child with no mode stays a file."
 # _load_valid_paths
 "b755c360971f9aa0315ccefbe320b212234348794ede2b930efe1cc61beb10bc" = "Only the case of SQLite keywords and unquoted identifiers changes. The path patterns do not change."
 "7266f2cd0a6f724434c08a63d3b2f16729c1fdee85320a1176221af7aa2a4eb2" = "Only the case of SQLite keywords and unquoted identifiers changes. The path patterns do not change."
@@ -207,6 +241,17 @@ pytest_add_cli_args = [
 "a30c390b630af0acaf53e9fad0f691ab58c8a1d834f2ad53e19c41400eb8edd3" = "If the temporary file is already gone, suppress(OSError) hides the same FileNotFoundError as missing_ok."
 
 [tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/filesystem.py"]
+# _check_repair_notifications
+"45beda1acdbbc9c9980f8f4f5d0a2320494fa66ba552fb5c3a14229d164b8a6d" = "Both empty-list and None defaults skip invalidation and clear the same notification file."
+"0b292ce6335651de8df8280b989eb2ccbdd4df217cf9aa2a1d9eb2d20e507807" = "Both empty-list and omitted defaults skip invalidation and clear the same notification file."
+# _cache_directory_listing_with_attrs
+"fc40182a76865db05b8dd618f599959ed4b7aafbefe90befb088ffa038629f4e" = "The flag only selects a directory or file mode. Missing and False both select file mode."
+"ff86a223d453e19cf425d092a61fbca1167dd909ff6829704b8b3e5adb978f96" = "The flag only selects a directory or file mode. Missing and False both select file mode."
+# _increment_playlist_prefetch_state
+"a214e66b59e3dac6d49eb0d7ebf1167479a6e5053d8fdda88ca1e91d74355e57" = "The type guard uses zero for a missing counter even if dict.get returns None."
+"c1bea40284834ced7aa1b78c671c7dac39332819e0ed88b475122f267c347c27" = "The type guard uses zero for a missing counter even if dict.get returns None."
+# _get_status_json
+"9b8495a55c21f73058480d4bbf418d9182e227d2328e74b8ed0bf890308e17dd" = "UTF-8 codec names are case-insensitive. The exact JSON bytes are unchanged."
 # _schedule_precache_for_entries
 "53dfbe7721a9dba4a69716a61b0368dc05370dff4bd32d7c09ed728771cecc46" = "Neither the old nor the new dot name ends in .m4a. The suffix guard skips both."
 "f537e415ad28cf0ab083e91ae4ecd3569309594c47985f39725fd528f8b0d413" = "Neither the old nor the new dot name ends in .m4a. The suffix guard skips both."
@@ -242,6 +287,10 @@ pytest_add_cli_args = [
 "bf828f97b403fc080bd51cde0d0123c5a70360c086db0a697f4d154680504061" = "Only the placeholder gains padding. The input cookie filename is still removed."
 
 [tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/yt_dlp_utils.py"]
+# __init__
+"b6dae87d5bafafb295a1966d969a9d450e632b696ce1694546469e2cd917140e" = "The preferred-format flag is false until set to True. None follows the same truth checks."
+# _playlist_url
+"430768e9e200cf23cc1f77b4812c120a160f402f12a4a73b746e29c854e9de0c" = "Neither string matches the album playlist ID pattern, so the browse URL is still returned."
 # _cache_browser_cookies
 "2e446124dbef2d030f11012ce13f086a3921061ce98fe9eece20ea70580ec100" = "The post-extraction cookie hook ignores both arguments, leaves the file in place, and its caller ignores the return value."
 # _extract_album_redirect
@@ -265,3 +314,10 @@ pytest_add_cli_args = [
 # _stream_result_from_info
 "c8f2371dbff7cb51260608f838d64168888a9b36e70c47c8521f44ac18acb462" = "A None or empty-string cookie fallback is false, so the result omits cookies either way."
 "c59173e086018d45bb8cfebf0f0cf97c1209329d6501bcb04e6ccc6beec493ed" = "A None or empty-string cookie fallback is false, so the result omits cookies either way."
+
+[tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/thread_manager.py"]
+# __init__
+"988809d5036624f9ee4a223648f0a3202e2784cb8a9e083a962cbc1c81631d5e" = "The configured pool defaults supply the same worker count and thread name when the argument is omitted or None."
+"4be95e50988356a9f2d573a2df198f3359af2005292d12297bc37017d5b8bfcd" = "The configured pool defaults supply the same worker count and thread name when the argument is omitted or None."
+"fb1750a38b19d221cb7ebec79557eb555f34fd5cffe24c0d809cb1bc05cb65ae" = "The configured pool defaults supply the same worker count and thread name when the argument is omitted or None."
+"916756112c0f537bca3578de821abddf58eb326b9ea348945926ac5c94a768b0" = "The configured pool defaults supply the same worker count and thread name when the argument is omitted or None."

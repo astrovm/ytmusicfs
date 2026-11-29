@@ -1684,7 +1684,7 @@ class TestFileHandlerStreamInfo(_RealFileHandlerMixin, unittest.TestCase):
 
     def test_read_does_not_send_an_empty_or_cached_stream_url_to_http(self):
         path = "/liked_songs/Track.m4a"
-        for url in (None, "", "cached"):
+        for url in (None, 10, "", "cached"):
             with self.subTest(url=url):
                 handle = self.handler.open(path, "vid")
                 self.yt_dlp.extract_stream_url_async.return_value = self._stream_result(
@@ -1701,6 +1701,10 @@ class TestFileHandlerStreamInfo(_RealFileHandlerMixin, unittest.TestCase):
                     (failed.exception.errno, failed.exception.strerror),
                     (errno.EIO, "Stream URL unavailable"),
                 )
+                if not isinstance(url, str):
+                    cause = failed.exception.__cause__
+                    self.assertIsInstance(cause, OSError)
+                    self.assertEqual(cause.errno, errno.EIO)
                 get.assert_not_called()
 
     def test_timed_out_read_keeps_pending_extraction_for_a_new_handle(self):
