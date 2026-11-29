@@ -1668,6 +1668,41 @@ class _RealFileHandlerMixin:
 class TestFileHandlerStreamInfo(_RealFileHandlerMixin, unittest.TestCase):
     """Stream extraction, auth preparation and precaching."""
 
+    def test_read_reports_an_unavailable_track_with_missing_reason(self):
+        path = "/liked_songs/Track.m4a"
+        handle = self.handler.open(path, "vid")
+        self.cache.get_unavailable_track.return_value = {"videoId": "vid"}
+
+        with self.assertRaises(OSError) as failed:
+            self.handler.read(path, 1, 0, handle)
+
+        self.assertEqual(
+            (failed.exception.errno, failed.exception.strerror),
+            (errno.ENOENT, "Track unavailable"),
+        )
+        self.yt_dlp.extract_stream_url_async.assert_not_called()
+
+    def test_read_does_not_send_an_empty_or_cached_stream_url_to_http(self):
+        path = "/liked_songs/Track.m4a"
+        for url in (None, "", "cached"):
+            with self.subTest(url=url):
+                handle = self.handler.open(path, "vid")
+                self.yt_dlp.extract_stream_url_async.return_value = self._stream_result(
+                    stream_url=url
+                )
+                self.handler.stream_info_cache.clear()
+                with (
+                    patch("ytmusicfs.file_handler.http_get") as get,
+                    self.assertRaises(OSError) as failed,
+                ):
+                    self.handler.read(path, 1, 0, handle)
+
+                self.assertEqual(
+                    (failed.exception.errno, failed.exception.strerror),
+                    (errno.EIO, "Stream URL unavailable"),
+                )
+                get.assert_not_called()
+
     def test_timed_out_read_keeps_pending_extraction_for_a_new_handle(self):
         path = "/liked_songs/Track.m4a"
         first = self.handler.open(path, "vid")
@@ -2331,8 +2366,10 @@ class TestFileHandlerCaches(_RealFileHandlerMixin, unittest.TestCase):
     def test_maybe_start_cache_download_ignores_empty_reads(self):
         fh = self._open()
         file_info = self.handler.open_files[fh]
+        file_info["bytes_read"] = FileHandler.CACHE_START_BYTES
         self.handler._maybe_start_cache_download("/a.m4a", file_info, 0)
-        self.assertEqual(file_info["bytes_read"], 0)
+        self.assertEqual(file_info["bytes_read"], FileHandler.CACHE_START_BYTES)
+        self.handler.downloader.download_file.assert_not_called()
 
     def test_maybe_start_cache_download_requires_format(self):
         fh = self._open(format_id=None)
@@ -2357,6 +2394,21 @@ class TestFileHandlerCaches(_RealFileHandlerMixin, unittest.TestCase):
         self.assertFalse(
             self.handler._is_uncached_probe_read("/a.m4a", FileHandler.PROBE_EOF_OFFSET)
         )
+
+    def test_uncached_probe_includes_the_exact_tail_boundaries(self):
+        path = "/liked_songs/a.m4a"
+        minimum = FileHandler.PROBE_EOF_OFFSET
+        tail = FileHandler.PROBE_TAIL_BYTES
+        self.file_sizes[path] = minimum + tail
+        self.assertFalse(self.handler._is_uncached_probe_read(path, minimum - 1))
+        self.assertTrue(self.handler._is_uncached_probe_read(path, minimum))
+
+        self.file_sizes[path] += 128
+        self.assertFalse(self.handler._is_uncached_probe_read(path, minimum + 127))
+        self.assertTrue(self.handler._is_uncached_probe_read(path, minimum + 128))
+
+        self.handler.get_file_size_callback = None
+        self.assertFalse(self.handler._is_uncached_probe_read(path, minimum + 128))
 
     def test_update_size_uses_content_length_for_full_response(self):
         response = Mock(status_code=200, headers={"Content-Length": "4096"})
@@ -2390,6 +2442,26 @@ class TestFileHandlerCaches(_RealFileHandlerMixin, unittest.TestCase):
         self.assertIsNone(FileHandler._content_range_total("bytes 0-1/x"))
         self.assertEqual(FileHandler._content_range_total("bytes 0-1/99"), 99)
 
+    def test_one_byte_http_range_updates_the_file_size(self):
+        path = "/liked_songs/One.m4a"
+        fh = self._open()
+        response = Mock(status_code=206, headers={"Content-Range": "bytes 0-0/1"})
+        response.iter_content.return_value = [b"x"]
+        with (
+            patch("ytmusicfs.file_handler.http_get") as get,
+            self.assertLogs("test", level="DEBUG") as logs,
+        ):
+            get.return_value.__enter__.return_value = response
+            self.assertEqual(self.handler.read(path, 1, 0, fh), b"x")
+
+        self.update_size.assert_called_once_with(path, 1)
+        self.assertTrue(any("vid at offset 0" in line for line in logs.output))
+
+    def test_content_range_total_uses_text_after_the_last_separator(self):
+        self.assertEqual(FileHandler._content_range_total("bytes/0-1/99"), 99)
+        self.assertIsNone(FileHandler._content_range_total("9/"))
+        self.assertIsNone(FileHandler._content_range_total("99"))
+
     def test_release_unknown_handle_is_noop(self):
         self.assertEqual(self.handler.release("/a.m4a", 12345), 0)
         self.assertEqual(self.handler.get_recent_handles(), [])
@@ -2408,6 +2480,19 @@ class TestFileHandlerCaches(_RealFileHandlerMixin, unittest.TestCase):
         (self.audio_dir / "vid.m4a").write_bytes(b"data")
 
         self.assertIsNone(self.handler._cached_audio_format("vid"))
+
+    def test_legacy_failed_audio_marker_does_not_serve_or_append_stale_bytes(self):
+        path = "/liked_songs/a.m4a"
+        audio = self.audio_dir / "vid.m4a"
+        audio.write_bytes(b"stale")
+        (self.audio_dir / "vid.status").write_text("failed")
+        fh = self._open()
+
+        with patch.object(self.handler, "_stream_content", return_value=b"new") as http:
+            self.assertEqual(self.handler.read(path, 3, 0, fh), b"new")
+
+        http.assert_called_once()
+        self.assertEqual(audio.read_bytes(), b"stale")
 
 
 class TestFileHandlerStreaming(unittest.TestCase):

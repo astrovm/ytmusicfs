@@ -592,7 +592,9 @@ class FileHandler:
                 errno.EIO,
                 f"Refusing fallback format {format_id} after cached preferred ranges",
             )
-        stream_url = result["stream_url"]
+        stream_url = result.get("stream_url")
+        if not isinstance(stream_url, str):
+            raise OSError(errno.EIO, "Stream URL unavailable")
         self.logger.debug(
             "yt-dlp stream url for %s: %s...",
             video_id,

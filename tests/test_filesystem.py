@@ -1600,6 +1600,7 @@ class TestYouTubeMusicFSPrecache(YouTubeMusicFSTestCase):
         dir_path = "/liked_songs"
         names = self.publish_tracks(dir_path, 3)
         self.mock_cache.get_unavailable_video_ids.return_value = {"song-v1"}
+        self.fs.hot_paths[f"{dir_path}/cover.jpg"] = HotPath(video_id="cover")
         self.fs.precache_queued_paths.add(f"{dir_path}/song2.m4a")
         self.fs.precache_worker_running = True
 

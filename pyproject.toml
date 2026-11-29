@@ -169,6 +169,16 @@ pytest_add_cli_args = [
 "fc9f2da3cf908be40299f9e8a19ffe02e2d320e0ba94c7a94b45ee3897be7cb4" = "The M4A check rejects files below 100 bytes. This guard only controls a debug message."
 
 [tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/file_handler.py"]
+# _apply_stream_info
+"b4ac1cc956163c24a4d797179caee0988c6b3f20ec7d26cdd41132702e726ac1" = "The logging filter removes the entire cookie-header value. Only a local diagnostic argument changes."
+"a06633e1b05a581ef725a69c4e7f1c7d8757d60751cd2892ec7188a7df0dd242" = "The logging filter removes the entire cookie-header value. Only a local diagnostic argument changes."
+"53e2e151fe35b60837b62cba68c34c185db958ef902da1672ad3ef3724fe3b76" = "The logging filter removes the entire cookie-header value. Only a local diagnostic argument changes."
+"b2c1f2ede1cfd4ebb073528612802dd3e51a7e5b1abc05413636485eb02972b4" = "The logging filter removes the entire cookie-header value. Only a local diagnostic argument changes."
+"11e7e199358c7cdc9f70da6bbce8785f5facf61c5e50b2a4d69546ded3d8520b" = "The logging filter removes the entire cookie-header value. Only a local diagnostic argument changes."
+"2c88c67e7085c1b5541291620208143e24db12f320fca34b442a98b8e1416bbd" = "The logging filter removes the entire cookie-header value. Only a local diagnostic argument changes."
+"1d49020fab1bf7e9dff99f462726da0850b29dd5c7233044d2c82d73a1a7a725" = "The logging filter removes the entire cookie-header value. Only a local diagnostic argument changes."
+"0021374c274875010c739dabb3ab1288ddf53b21b45d02f18f9c8acde4ab735b" = "The logging filter removes the entire cookie-header value. Only a local diagnostic argument changes."
+"0ab62669b5f453b521c86c864993c09dbc286858ac8e58a517ac6b4ce668696a" = "The logging filter removes the entire cookie-header value. Only a local diagnostic argument changes."
 # _read_local_audio: pass None for cache_path only in the existing-FD branch.
 "a31669e8926dd538fc41baa344987dfb8d1cdbfc12053429903d38dca6b1be49" = "This branch uses an open descriptor and does not use the path to open a file."
 
@@ -179,3 +189,79 @@ pytest_add_cli_args = [
 "a27a0c261bc0d4af23aef66cfb91380100211e3e487866849580bb5b696e0e1e" = "False and None are both false here. A replacement sets the flag to True before it is read."
 # _match_score: assign three instead of adding three to the initial zero.
 "eddd9e106f1ab7e4020ca312056b4e5ae09543d8622ce9e0f4d567e20064be85" = "The score is zero at this point. Assigning three and adding three give the same score."
+
+[tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/cache.py"]
+# _load_valid_paths
+"b755c360971f9aa0315ccefbe320b212234348794ede2b930efe1cc61beb10bc" = "Only the case of SQLite keywords and unquoted identifiers changes. The path patterns do not change."
+"7266f2cd0a6f724434c08a63d3b2f16729c1fdee85320a1176221af7aa2a4eb2" = "Only the case of SQLite keywords and unquoted identifiers changes. The path patterns do not change."
+"da69c3d9363f631a37bb9308fcde764e8ad6423df2eec6dd83d6a07321df6940" = "Only the case of SQLite keywords and unquoted identifiers changes. The path patterns do not change."
+"8d45d3c1339719a859e0c91898c63ba58dd6aff08e84f224252f3bdcd78ceb44" = "SQLite LIKE matches these ASCII prefixes without regard to case on this connection."
+"f86381785d4f3a7677616de15973b2e116fe8ef728e7e2e0859dff46ca144d1f" = "Missing data cannot contain a path. AttributeError is suppressed and this row is still skipped."
+"2f8c27952062eec0a1f5594473af780b0f510ac2153eadaf3440fd82303e4754" = "Missing data cannot contain a path. AttributeError is suppressed and this row is still skipped."
+# _load_unavailable_tracks
+"7d6ec18539b98f7472c2d9eff7cdc1a0b4831564b5ca25d14bfc389ef8d51382" = "SQLite LIKE matches this ASCII prefix without regard to case on this connection."
+# get_unavailable_tracks
+"508d3a06475b4cf71e90a273b46012554c2b322ab2c8aeb1ebee97cbb8629418" = "SQLite LIKE matches this ASCII prefix without regard to case on this connection."
+# _atomic_write
+"4d72c04eee78463ef23fc109ca3f2f84e7b408b3c053e8092e0c0111a3c8bcb2" = "If the temporary file is already gone, suppress(OSError) hides the same FileNotFoundError as missing_ok."
+"a30c390b630af0acaf53e9fad0f691ab58c8a1d834f2ad53e19c41400eb8edd3" = "If the temporary file is already gone, suppress(OSError) hides the same FileNotFoundError as missing_ok."
+
+[tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/filesystem.py"]
+# _schedule_precache_for_entries
+"53dfbe7721a9dba4a69716a61b0368dc05370dff4bd32d7c09ed728771cecc46" = "Neither the old nor the new dot name ends in .m4a. The suffix guard skips both."
+"f537e415ad28cf0ab083e91ae4ecd3569309594c47985f39725fd528f8b0d413" = "Neither the old nor the new dot name ends in .m4a. The suffix guard skips both."
+"7e69446d36a52a857daa14ae6d992e19b0857983eb3bc1790429bd3df59de417" = "The local flag is only used as a condition. False and None both leave the worker alone."
+# _available_audio_video_id
+"153e418765125aa67c5b031157678fa82223a4e6a3068f0328d323637ef1899b" = "The only caller treats both missing ID values as false and follows the same fallback."
+# _record_refresh_backoff
+"b0432396eb6dcba48dc0c3904475d9ad5cd0b61c2136e9418c05eff28fc685cb" = "A missing counter uses zero even with a None default because the type guard rejects None."
+"7d699b3eef004e45ad3ac6c31c226547e81f2acbbf51178fa27e57db04fe2ef4" = "A missing counter uses zero even with no default because the type guard rejects None."
+# _average_ms
+"19453e1416bffc166e7fb86a00c218daf27259ee7ca08010a774124addcedc4a" = "Omitted counts already return zero; the type guard rejects None before division."
+"f5a2af9bd6dd3149e115e6c50e3041e368e6a80dc6a6489718a665a8431ad805" = "Omitted counts already return zero; the type guard rejects None before division."
+
+[tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/http_utils.py"]
+# merge_cookie_sources
+"e9bcdd5583a61906e57e0439218f178c4325780bc3e1a160c6717fefd470c9d1" = "The second authorization lookup still finds the same header in the sanitized request."
+"a62b0fab826a138e8e34f1070bcaf961019cb6610937b18204bddc22eadfe33d" = "The second authorization lookup still finds the same header in the sanitized request."
+"9384eb7471e17d519aa99fa1c62bddea1b3fd29eee6d5f7cfeeaf77e56e6204c" = "The second authorization lookup still finds the same header in the sanitized request."
+"661be6dd54a4e4e8608b838c3d128b8a5f3911130687164fd040023a499c87aa" = "The second authorization lookup still finds the same header in the sanitized request."
+"60ea74da91c8a23bfae3987c09003d5d5475004a535b89113f398d2d56a25bd9" = "Removing a Cookie header and adding origin defaults do not install or remove an Authorization header."
+"6641818914961c81c25133860260fe861a22a5a6445a44545f0941caabaf3458" = "Removing a Cookie header and adding origin defaults do not install or remove an Authorization header."
+"a461effd362eddf640f3685f370008608777065e75fe851711419f4c3613e1d0" = "Removing a Cookie header and adding origin defaults do not install or remove an Authorization header."
+"dd03c7ee51f9062c599b8dac64bc5a7a7e11510176b75e6f6e63c8a5f90164c1" = "Removing a Cookie header and adding origin defaults do not install or remove an Authorization header."
+"aafff92e03b25725c2006cdb85963ea790d050a25a664614643255a021f0ff4e" = "Removing a Cookie header and adding origin defaults do not install or remove an Authorization header."
+"7e2675d8b96d033f79598ca4761b834324fb145ee895a19a69876d51ddea144b" = "If a sanitized cookie map is not empty, updating merged makes merged nonempty before this fallback."
+"6d0b3c084e646bfbbae9531926e7556c872df12db59764895be76b8d91de31a7" = "If a sanitized cookie map is not empty, updating merged makes merged nonempty before this fallback."
+# _set_sapisidhash_authorization
+"35d9ac507ad3003e9d91722ebc57479a5339227b0a1d8259b9781918debec1d7" = "The sanitized header map has only string keys. Looking up a missing auth key also returns None."
+"9e80ea017925cf389e2b4e325da4fdc0e655c41dafec5120e7722d330e7dae82" = "The case-insensitive lookup already found this header. Nothing removes it before this pop."
+
+[tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/logging_utils.py"]
+# redact_log_text
+"bf828f97b403fc080bd51cde0d0123c5a70360c086db0a697f4d154680504061" = "Only the placeholder gains padding. The input cookie filename is still removed."
+
+[tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/yt_dlp_utils.py"]
+# _cache_browser_cookies
+"2e446124dbef2d030f11012ce13f086a3921061ce98fe9eece20ea70580ec100" = "The post-extraction cookie hook ignores both arguments, leaves the file in place, and its caller ignores the return value."
+# _extract_album_redirect
+"8ed6b0ca2cf0dd1235dca449a431ff2193a96a0916898e4ad37a9cb0ca600e47" = "The post-extraction cookie hook ignores both arguments, leaves the file in place, and its caller ignores the return value."
+"6bb130569f560443a0d3d94fe4aff6cd26f45daadc2daef9333d73e55b195822" = "The post-extraction cookie hook ignores both arguments, leaves the file in place, and its caller ignores the return value."
+# _extract_playlist_result
+"49e5fbbf391239fe75be2f4b04eab6e6cf5036c9c670a290204ea4dd00fe51d5" = "The post-extraction cookie hook ignores both arguments, leaves the file in place, and its caller ignores the return value."
+"9c7ef45565916bc1e604ba483d4a59136d7ce7c512f5c56f6b7118004066530a" = "The post-extraction cookie hook ignores both arguments, leaves the file in place, and its caller ignores the return value."
+# extract_playlist_content
+"c2327dda6ac177e52d5707829662c97f2af312f08e85cb259d9c692b4f9e6952" = "The post-extraction cookie hook ignores both arguments, leaves the file in place, and its caller ignores the return value."
+# extract_stream_url
+"3f901f28f001e457685ec5bbfe4998981958fee20cc68884e3673a28cacce254" = "The post-extraction cookie hook ignores both arguments, leaves the file in place, and its caller ignores the return value."
+"fa44bd0830d3cd6b68a6453513b4f20f2cf1a7d965dd2e894c80a0ad2d629f00" = "The post-extraction cookie hook ignores both arguments, leaves the file in place, and its caller ignores the return value."
+# _retry_stream_url_with_cached_cookies
+"28618c23f8db14e072761f6ea351e67289931ac379ac3a94f5e650c2da5630af" = "The post-extraction cookie hook ignores both arguments, leaves the file in place, and its caller ignores the return value."
+"baf71ef9262d7f76860d9893584e119a2403d9c1bc4eadb110abe87d8154bbc1" = "The post-extraction cookie hook ignores both arguments, leaves the file in place, and its caller ignores the return value."
+# extract_playlist_content
+"5a8d424d3182a4486ccd54219a3d672f15e26ccd06057313d496477fe7b00bfe" = "The initial count is used only in a truth test. Both values are false until a nonempty result replaces them."
+# _new_cookie_file
+"f965bd413e72368fe1c35f536f0d715d3b1d7ca6a0834d41d9020df48947aa26" = "NamedTemporaryFile treats False and None as false for deletion, so both retain the cookie file."
+# _stream_result_from_info
+"c8f2371dbff7cb51260608f838d64168888a9b36e70c47c8521f44ac18acb462" = "A None or empty-string cookie fallback is false, so the result omits cookies either way."
+"c59173e086018d45bb8cfebf0f0cf97c1209329d6501bcb04e6ccc6beec493ed" = "A None or empty-string cookie fallback is false, so the result omits cookies either way."
