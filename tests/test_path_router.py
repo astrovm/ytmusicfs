@@ -63,6 +63,16 @@ class TestPathRouter(unittest.TestCase):
             "/playlists/my_playlist/song_01.m4a", "my_playlist", "01"
         )
 
+    def test_dynamic_registration_marks_only_the_prefix_before_the_first_wildcard(self):
+        handler = Mock()
+        for pattern in ("*/track", "/**", "/Mix/IndexX/*/track/**", "/exact//"):
+            self.router.register_dynamic(pattern, handler)
+
+        self.assertEqual(
+            self.mock_cache.mark_valid.call_args_list,
+            [call("/Mix/IndexX", is_directory=True), call("/exact", is_directory=True)],
+        )
+
     def test_match_wildcard_pattern_captures_single_segments(self):
         test_cases = [
             # pattern, path, should_match, expected_wildcards

@@ -87,16 +87,29 @@ class TestTrackProcessor:
         assert result[0]["duration_seconds"] == 200
         assert result[0]["duration_formatted"] == "3:20"
 
-    def test_extract_track_info_handles_missing_uploader(self):
-        processor = TrackProcessor()
-
-        result = processor.extract_track_info(
-            {"title": "Song", "videoId": "video-one", "uploader": None}
-        )
+    @pytest.mark.parametrize("artist", [{}, {"uploader": None}, {"uploader": ""}])
+    def test_extract_track_info_handles_missing_uploader(self, artist):
+        result = TrackProcessor().extract_track_info({"title": "Song", **artist})
 
         assert result["artist"] == "Unknown Artist"
 
-    def test_extract_track_info_uses_yt_dlp_uploader_and_declared_track_number(self):
+    def test_track_and_album_artist_defaults_handle_missing_blank_and_null_names(self):
+        result = TrackProcessor().extract_track_info(
+            {
+                "artists": [{}, {"name": None}, {"name": ""}, {"name": "Band - Topic"}],
+                "album": {"artists": [{"name": None}, {"name": "Label - Topic"}]},
+            }
+        )
+
+        assert (
+            result["artist"] == "Unknown Artist, Unknown Artist, Unknown Artist, Band"
+        )
+        assert result["album_artist"] == "Unknown Artist"
+
+    @pytest.mark.parametrize("year", [0, -1, 1990])
+    def test_extract_track_info_uses_yt_dlp_uploader_and_declared_track_number(
+        self, year
+    ):
         processor = TrackProcessor()
         result = processor.extract_track_info(
             {
@@ -107,14 +120,14 @@ class TestTrackProcessor:
                 "trackNumber": 7,
                 "index": 2,
                 "genre": "Jazz",
-                "year": 0,
+                "year": year,
             }
         )
 
         assert processor.logger.name == "TrackProcessor"
         assert result["artist"] == result["album_artist"] == "Band"
         assert result["track_number"] == 7
-        assert result["year"] == 0
+        assert result["year"] == year
         assert result["genre"] == "Jazz"
 
     def test_extract_track_info_uses_position_and_fills_missing_metadata(self):

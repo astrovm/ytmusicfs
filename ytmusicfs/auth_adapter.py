@@ -9,13 +9,11 @@ from typing import Any
 
 from ytmusicapi import YTMusic
 
-from ytmusicfs.http_utils import _build_sapisidhash
+from ytmusicfs.http_utils import _YT_ORIGIN, _build_sapisidhash
 from ytmusicfs.logging_utils import add_secret_redaction
 from ytmusicfs.retry import RetryPolicy
 
-_YT_ORIGIN = "https://music.youtube.com"
 _VALIDATION_ATTEMPTS = 3
-_VALIDATION_RETRY_DELAY_SECONDS = 1.0
 
 
 class YTMusicAuthAdapter:
@@ -65,7 +63,7 @@ class YTMusicAuthAdapter:
         cookies = self._filter_browser_cookies(
             self.yt_dlp_utils.extract_browser_cookies(self.browser)
         )
-        auth_header = _build_sapisidhash(cookies, _YT_ORIGIN)
+        auth_header = _build_sapisidhash(cookies)
         if not auth_header:
             raise ValueError(
                 f"No YouTube SAPISID cookies found in {self.browser} browser profile"
@@ -89,9 +87,7 @@ class YTMusicAuthAdapter:
 
     def _validate_client(self) -> None:
         # Perform a very small request so we fail fast if auth is invalid.
-        for attempt in RetryPolicy(
-            _VALIDATION_ATTEMPTS, _VALIDATION_RETRY_DELAY_SECONDS
-        ):
+        for attempt in RetryPolicy(_VALIDATION_ATTEMPTS):
             try:
                 self.ytmusic.get_library_playlists(limit=1)
                 return

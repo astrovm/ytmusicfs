@@ -369,6 +369,20 @@ class TestCacheManager(unittest.TestCase):
         self.cache.set_durations_batch({})
         self.assertEqual(self._row_count(), rows_before)
 
+    def test_duration_batch_is_readable_before_the_database_write(self):
+        original_set_batch = self.cache.set_batch
+
+        def persist(entries):
+            self.assertEqual(self.cache.get_duration("first"), 0)
+            self.assertEqual(self.cache.get_duration("second"), 205)
+            self.assertEqual(self.cache.stats["hits"], 2)
+            original_set_batch(entries)
+
+        with patch.object(self.cache, "set_batch", side_effect=persist):
+            self.cache.set_durations_batch({"first": 0, "second": 205})
+
+        self.assertEqual(self._reopen().get_duration("second"), 205)
+
     # --- valid paths ---------------------------------------------------------
 
     def test_mark_valid_ignores_root(self):
@@ -470,6 +484,25 @@ class TestCacheManager(unittest.TestCase):
         self.assertNotIn(42, cache.valid_paths)
         self.assertNotIn("/a.m4a", cache.valid_paths)
 
+    def test_load_valid_paths_reports_only_the_valid_rows_after_corruption(self):
+        self.cache.conn.execute("DELETE FROM cache_entries")
+        for key, entry in (
+            ("exact_path:/null.m4a", None),
+            ("valid_dir:/bad-json", "invalid"),
+            ("exact_path:/valid_a.m4a", '{"path":"/valid_a.m4a"}'),
+            ("valid_dir:/valid_b", '{"data":{"path":"/valid_b"}}'),
+        ):
+            self._insert_raw(key, entry)
+
+        with self.assertLogs(self.logger, level="INFO") as logs:
+            cache = self._reopen()
+
+        self.assertTrue({"/valid_a.m4a", "/valid_b"} <= cache.valid_paths)
+        self.assertNotIn("/null.m4a", cache.valid_paths)
+        self.assertTrue(
+            any("Loaded 2 valid paths into memory" in line for line in logs.output)
+        )
+
     def test_load_valid_paths_survives_database_error(self):
         with self._broken_db():
             self.cache._load_valid_paths()
@@ -561,6 +594,23 @@ class TestCacheManager(unittest.TestCase):
             self.assertFalse(self.cache.is_valid_path(path))
         with patch("ytmusicfs.cache.time.time", return_value=start + 60):
             self.assertTrue(self.cache.is_valid_path(path))
+
+    def test_repeated_validation_uses_cached_paths_and_counts_both_hits(self):
+        path = "/albums/Previously Listed"
+        self.cache.mark_valid(path, is_directory=True)
+        hits = self.cache.stats["hits"]
+
+        self.assertTrue(self.cache.is_valid_path(path))
+        self.assertTrue(self.cache.is_valid_path(path))
+
+        self.assertEqual(self.cache.stats["hits"], hits + 2)
+
+    def test_validation_ignores_a_memory_record_without_an_expiry(self):
+        path = "/not-a-directory"
+        self.cache.path_validation_cache[path] = {"valid": True}
+
+        with patch("ytmusicfs.cache.time.time", return_value=0):
+            self.assertFalse(self.cache.is_valid_path(path))
 
     def test_is_valid_path_rejects_relative_path(self):
         self.assertFalse(self.cache.is_valid_path("relative"))
@@ -885,6 +935,7 @@ class TestCacheManager(unittest.TestCase):
             json.dumps({"data": {"videoId": "", "path": 7}}),
         )
         self._insert_raw("unavailable:scalar", json.dumps({"data": "gone"}))
+        self._insert_raw("unavailable:with:unavailable:marker", None)
 
         cache = self._reopen()
 
@@ -892,7 +943,21 @@ class TestCacheManager(unittest.TestCase):
         self.assertTrue(cache.is_track_unavailable("blankid"))
         self.assertFalse(cache.is_track_unavailable(""))
         self.assertTrue(cache.is_track_unavailable("scalar"))
+        self.assertTrue(cache.is_track_unavailable("with:unavailable:marker"))
         self.assertEqual(cache.unavailable_paths, {"/albums/A/x.m4a"})
+
+    def test_list_unavailable_tracks_skips_missing_or_non_mapping_rows(self):
+        self._insert_raw("unavailable:legacy", '{"timestamp":1}')
+        self._insert_raw("unavailable:null", None)
+        self._insert_raw("unavailable:list", "[]")
+        self._insert_raw("unavailable:broken", "{")
+        path = "/liked_songs/Gone.m4a"
+        self.cache.mark_unavailable_track("gone", path, "removed")
+
+        data = self.cache.get_unavailable_tracks()
+
+        self.assertEqual(len(data), 1)
+        self.assertEqual((data[0]["videoId"], data[0]["path"]), ("gone", path))
 
     def test_load_unavailable_tracks_survives_database_error(self):
         with self._broken_db():
@@ -957,9 +1022,10 @@ class TestCacheManager(unittest.TestCase):
         )
 
     def test_refresh_metadata_preserves_each_valid_status_after_reopen(self):
-        for timestamp, status in enumerate(("fresh", "pending", "stale"), 100):
-            self.cache.set_refresh_metadata(f"/albums/{status}", timestamp, status)
-        self.cache.set_refresh_metadata("/albums/default", 150)
+        with self.assertNoLogs(self.logger, level="WARNING"):
+            for timestamp, status in enumerate(("fresh", "pending", "stale"), 100):
+                self.cache.set_refresh_metadata(f"/albums/{status}", timestamp, status)
+            self.cache.set_refresh_metadata("/albums/default", 150)
         self.assertEqual(self.cache._pending_writes, 0)
 
         cache = self._reopen()
@@ -1048,6 +1114,42 @@ class TestCacheManager(unittest.TestCase):
         ):
             self.cache.record_repair_trigger([{"old_video_id": "x"}])
         self.assertEqual(list(self.cache_dir.glob(".repair_trigger*")), [])
+
+    def test_atomic_write_uses_utf8_and_renames_the_staging_file(self):
+        path = self.cache_dir / "report.json"
+        destination = []
+        original_write = Path.write_text
+        original_rename = Path.rename
+
+        def write_text(staging, data, encoding=None):
+            return original_write(staging, data, encoding=encoding or "ascii")
+
+        def rename(staging, target):
+            self.assertEqual(staging.name, "report.json.tmp")
+            destination.append(target)
+            return original_rename(staging, target)
+
+        with (
+            patch.object(Path, "write_text", write_text),
+            patch.object(Path, "rename", rename),
+        ):
+            self.cache._atomic_write(path, '{"title":"Música"}')
+
+        self.assertEqual(path.read_bytes(), '{"title":"Música"}'.encode())
+        self.assertEqual(destination, [path])
+        self.assertFalse(path.with_suffix(".json.tmp").exists())
+
+    def test_atomic_write_preserves_the_initial_error_when_cleanup_fails(self):
+        path = self.cache_dir / "report.json"
+        rename_error = OSError("cannot replace target")
+        with (
+            patch.object(Path, "rename", side_effect=rename_error),
+            patch.object(Path, "unlink", side_effect=PermissionError("busy")),
+            self.assertRaises(OSError) as caught,
+        ):
+            self.cache._atomic_write(path, "fixture")
+
+        self.assertIs(caught.exception, rename_error)
 
     def test_get_pending_repair_trigger_parses_file(self):
         (self.cache_dir / ".repair_trigger").write_text(

@@ -462,6 +462,10 @@ class TestExactReportingExclusions:
         original = mutants.function_shape(ast.parse(source).body[0])
         changed_copy = mutants.function_shape(ast.parse(display).body[0])
         fingerprint = mutants.mutation_fingerprint("x_f", original, changed_copy)
+        assert (
+            fingerprint
+            == "6e1f31d8acbae99f271ebbf504d985d8bff79e175e3fe9a440508551c5501a11"
+        )
         (tmp_path / "pyproject.toml").write_text(
             f'[tool.ytmusicfs-mutations.exact-exclusions."{file}"]\n'
             f'"{fingerprint}" = "Only diagnostic capitalization changes."\n',

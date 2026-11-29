@@ -522,13 +522,7 @@ class FileHandler:
         if self.cache.is_track_unavailable(video_id):
             return False
 
-        file_info: FileHandleState = {
-            "video_id": video_id,
-            "stream_url": None,
-            "headers": None,
-            "cookies": None,
-            "format_id": None,
-        }
+        file_info: FileHandleState = {"video_id": video_id}
         if not self._use_cached_stream_info(file_info):
             result = self._get_stream_info(video_id)
             if result["status"] == "error":

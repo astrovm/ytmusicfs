@@ -48,8 +48,7 @@ class TrackProcessor:
             A comma-separated string of cleaned artist names.
         """
         artists = [
-            self._clean_artist_name(artist.get("name", "Unknown Artist"))
-            for artist in raw_artists
+            self._clean_artist_name(artist.get("name")) for artist in raw_artists
         ]
         return ", ".join(artists)
 
@@ -204,7 +203,7 @@ class TrackProcessor:
         elif "artists" in track and isinstance(track["artists"], list):
             artist = self.clean_artists(track["artists"])
         else:
-            artist = self._clean_artist_name(track.get("uploader", "Unknown Artist"))
+            artist = self._clean_artist_name(track.get("uploader"))
 
         if "album" in track and isinstance(track["album"], str):
             album = track["album"]

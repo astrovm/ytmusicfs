@@ -140,42 +140,42 @@ pytest_add_cli_args = [
 # Changing either function invalidates the entry. Keep the behavior reason here.
 [tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/auth_adapter.py"]
 # _validate_client: first sentence of the terminal diagnostic is lowercase.
-"3a4d73806fbccb332b4a04a0770a61804e5a80ff01b909b077c780fabdaef784" = "Changes the diagnostic's case without changing the exception or retry count."
+"215618ab5020f662f2d97f838f52e1513161465e04d3507c1ae90339f3e85555" = "Changes the diagnostic's case without changing the exception or retry count."
 
 [tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/cli.py"]
 # install: lowercase the diagnostic around the command without changing the command.
-"70ab6418e71052dd7f0b88fc287058ab4e8bec620bab08179249c94bca6c2e09" = "The suggested recovery command and the failure exit status stay the same."
+"45828ea7c7db7612be2eaae2ae261254dbe16cf722c1ce15c758d83e2ef8b664" = "The suggested recovery command and the failure exit status stay the same."
 # run_systemctl: pad the missing-executable diagnostic.
-"37e879899b87bb10eab6096f77aa86efe2846a98ecf6ac13cb9be1fb73a1824e" = "Only the diagnostic text changes after a missing systemctl. The command still exits with failure."
+"f3ae6dce0fb604ad45bc088ab57c9f0a4f81d5ed6598e002544d78b67a8d2d5e" = "Only the diagnostic text changes after a missing systemctl. The command still exits with failure."
 # main: change the missing-handler diagnostic argument while retaining parser.error().
-"3bf132bb19349846e7545211b11b43e9e5795a81de1162c6e520a865cda1bc1a" = "Only the missing-handler error text changes. Argparse still reports failure with exit code 2."
-"25fd31f09ea7082a72413e8235c5934a0c1e99fad18a0c023ed1e833fd228223" = "Only the missing-handler error text changes. Argparse still reports failure with exit code 2."
-"c3555e522e6a6fe7e86b243f72d98440e2cf7b1c2b71daf3dde15941dc8dcd23" = "Only the missing-handler error text changes. Argparse still reports failure with exit code 2."
-"603b749ddc2e7a4b51e3d892d68efcfcb68e40d96919f094acbc7f9bf8282756" = "Only the missing-handler error text changes. Argparse still reports failure with exit code 2."
+"7fedb0ad1e44dc9925ef7eb5ccce44304eaab7d5af65fd5ec6554a4eb12ebb25" = "Only the missing-handler error text changes. Argparse still reports failure with exit code 2."
+"f20ecd3eb5632f0e680a053f7c4b2e2b38a5059a814514b214a40a1164264d0b" = "Only the missing-handler error text changes. Argparse still reports failure with exit code 2."
+"60bf3faa83afc40d45b503b9ae874eea66fbcef9b830f0ffe00fc37f1da055ac" = "Only the missing-handler error text changes. Argparse still reports failure with exit code 2."
+"597465a623187cb10f3a7acbbafd3045c7c54f94351661f1c239cf3e20cd6d44" = "Only the missing-handler error text changes. Argparse still reports failure with exit code 2."
 
 [tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/content_fetcher.py"]
 # _refresh_tracks: uppercase, padded, and lowercase versions of "No content".
-"8c047279ff831f52209165c4a63cd6f68e95e28eda92af6679d6164368c1d76e" = "Only the warning's capitalization changes. The stale status and cached tracks are unchanged."
-"8d6ebd46f3a1b2cba7158e6b898ec1c38f02330e248cf6195692aa61761e3667" = "Only the warning text gains padding. The stale status and cached tracks are unchanged."
-"08ff82f75efabf6f1afc278dafd62c0db320a995f679f49a002a158400c580e1" = "Only the warning's capitalization changes. The stale status and cached tracks are unchanged."
+"e6107baa1de8f0b0ce9c2f3e826a2e5da42ca4f70861122d1f98d09ed7b24bc7" = "Only the warning's capitalization changes. The stale status and cached tracks are unchanged."
+"92d68fd284098a5626a64d84cfdfd6ca008560d30e95bf24119918bb71c70c59" = "Only the warning text gains padding. The stale status and cached tracks are unchanged."
+"7a891b6b770927daa47aeec0c572ed60882898fe95afcc08e58562c2522f5a7c" = "Only the warning's capitalization changes. The stale status and cached tracks are unchanged."
 # fetch_playlist_content: use an empty string instead of None for the initial count.
-"e6b838b39a458d0f1b465a05ab3a076bd5d8313627283c652da2031f0db56285" = "A successful album fetch sets the count before refresh reads it. Playlist refresh uses its own count."
+"21e976ddc30524b91f689e69f4134ad966003363b809c8c7d6d745f2e2767cdb" = "A successful album fetch sets the count before refresh reads it. Playlist refresh uses its own count."
 
 [tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/downloader.py"]
 # _run_download: replace the absent status marker with another non-marker string.
-"ba7f077e854ea784a9e2dada8c3a7c904adcdab7019fa9e6897d9432706c72ed" = "Neither string is an interrupted or complete marker. Both take the same download path."
+"4ec8cd80b19a9bc407248218c8df5753afe8096e3bc6d68a566508f7071bb7e2" = "Neither string is an interrupted or complete marker. Both take the same download path."
 # _is_download_complete: substitute > 1 or >= 0 for > 0 in the unmarked-file debug check.
-"794847239674098674e8d987c7d04ff62f056461051bd35c2f49dafe5dd6e489" = "The M4A check rejects files below 100 bytes. This guard only controls a debug message."
-"32f838bf4b3b7ea11754507e56aad6f6ddb5c754a8b177474651e3c6a9c23525" = "The M4A check rejects files below 100 bytes. This guard only controls a debug message."
+"e2af988c69bc46127438335c22853dac654891884405f10a094fb763722af8cc" = "The M4A check rejects files below 100 bytes. This guard only controls a debug message."
+"fc9f2da3cf908be40299f9e8a19ffe02e2d320e0ba94c7a94b45ee3897be7cb4" = "The M4A check rejects files below 100 bytes. This guard only controls a debug message."
 
 [tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/file_handler.py"]
 # _read_local_audio: pass None for cache_path only in the existing-FD branch.
-"924a2b92e266dc567c34a452194e4dfb178af133cc7c115da85865b885da52bb" = "This branch uses an open descriptor and does not use the path to open a file."
+"a31669e8926dd538fc41baa344987dfb8d1cdbfc12053429903d38dca6b1be49" = "This branch uses an open descriptor and does not use the path to open a file."
 
 [tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/repair.py"]
 # _find_replacement: change continue to break after a score misses the cutoff.
-"08438f55256c9cc2a98560684d0363ee31e3ea0973f9f819d4b52ed703b43641" = "Scores are sorted high to low. After one misses the cutoff, no later score can pass it."
+"fdf5bf8b859fc2acb3370a79adf8dfad156fc1b7d6fb56f83916282e22daee0c" = "Scores are sorted high to low. After one misses the cutoff, no later score can pass it."
 # _replace_cached_liked_track: replace the initial False flag with None.
-"ec57d3454a513633517e7ecb48bc6cecff07ae3390f8e49c9c64a5c93ecd168b" = "False and None are both false here. A replacement sets the flag to True before it is read."
+"a27a0c261bc0d4af23aef66cfb91380100211e3e487866849580bb5b696e0e1e" = "False and None are both false here. A replacement sets the flag to True before it is read."
 # _match_score: assign three instead of adding three to the initial zero.
-"d56ec6436c2acfabf06a952a5d34586fa2072b733e7e1680ce031f79720eb680" = "The score is zero at this point. Assigning three and adding three give the same score."
+"eddd9e106f1ab7e4020ca312056b4e5ae09543d8622ce9e0f4d567e20064be85" = "The score is zero at this point. Assigning three and adding three give the same score."

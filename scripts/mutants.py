@@ -385,7 +385,8 @@ def function_shape(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     """Keep the executable structure but ignore the generated function name."""
     normalized = copy.copy(node)
     normalized.name = ""
-    return ast.dump(normalized)
+    # Python versions omit different default fields in the compact dump.
+    return ast.dump(normalized, show_empty=True)
 
 
 def mutation_fingerprint(name: str, before: str, after: str) -> str:

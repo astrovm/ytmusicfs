@@ -10,6 +10,7 @@ import time
 import unittest
 from concurrent.futures import Future
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, Mock, call, patch
 
@@ -1923,6 +1924,7 @@ class TestFileHandlerStreamInfo(_RealFileHandlerMixin, unittest.TestCase):
         self.cache.is_track_unavailable.return_value = True
 
         self.assertFalse(self.handler.precache("/p.m4a", "vid"))
+        self.cache.is_track_unavailable.assert_called_once_with("vid")
         self.yt_dlp.extract_stream_url_async.assert_not_called()
 
     def test_precache_marks_unavailable_on_extraction_error(self):
@@ -1931,6 +1933,7 @@ class TestFileHandlerStreamInfo(_RealFileHandlerMixin, unittest.TestCase):
         )
 
         self.assertFalse(self.handler.precache("/p.m4a", "vid"))
+        self.yt_dlp.extract_stream_url_async.assert_called_once_with("vid", "brave")
         self.cache.mark_unavailable_track.assert_called_once_with(
             "vid", "/p.m4a", "Video unavailable"
         )
@@ -1959,6 +1962,43 @@ class TestFileHandlerStreamInfo(_RealFileHandlerMixin, unittest.TestCase):
 
         self.assertFalse(self.handler.precache("/p.m4a", "vid"))
         self.handler.downloader.download_file_now.assert_not_called()
+
+    def test_precache_reuses_the_extracted_stream_on_the_next_call(self):
+        path = "/liked_songs/a.m4a"
+        self.yt_dlp.extract_stream_url_async.return_value = self._stream_result(
+            http_headers={"User-Agent": "fixture"},
+            cookies={"PREF": "fixture"},
+        )
+
+        self.assertTrue(self.handler.precache(path, "vid"))
+        self.assertTrue(self.handler.precache(path, "vid"))
+
+        self.yt_dlp.extract_stream_url_async.assert_called_once_with("vid", "brave")
+        requests_sent = self.handler.downloader.download_file_now.call_args_list
+        self.assertEqual(len(requests_sent), 2)
+        first, second = (request.args[0] for request in requests_sent)
+        self.assertEqual(first, second)
+        self.assertEqual(first.video_id, "vid")
+        self.assertEqual(first.path, path)
+        self.assertEqual(first.headers["User-Agent"], "fixture")
+        self.assertEqual(first.cookies, {"PREF": "fixture"})
+
+    def test_stream_normalizes_cookie_objects_without_trusting_malformed_entries(self):
+        self.yt_dlp.extract_stream_url_async.return_value = self._stream_result(
+            cookies=[
+                SimpleNamespace(name="PREF", value="from-object"),
+                SimpleNamespace(name="missing-value"),
+                SimpleNamespace(value="missing-name"),
+                {"key": "VISITOR_INFO1_LIVE", "value": "from-dict"},
+            ],
+        )
+
+        self.assertTrue(self.handler.precache("/p.m4a", "vid"))
+
+        request = self.handler.downloader.download_file_now.call_args.args[0]
+        self.assertEqual(
+            request.cookies, {"PREF": "from-object", "VISITOR_INFO1_LIVE": "from-dict"}
+        )
 
 
 class TestFileHandlerCaches(_RealFileHandlerMixin, unittest.TestCase):
@@ -2156,6 +2196,66 @@ class TestFileHandlerCaches(_RealFileHandlerMixin, unittest.TestCase):
         data = self.handler.read("/liked_songs/a.m4a", 10, 6, fh)
 
         self.assertEqual(data, b"gh")
+
+    def test_range_read_records_the_cached_format_for_a_full_or_eof_read(self):
+        path = "/liked_songs/a.m4a"
+        for format_id, offset, size, known_size, expected in (
+            ("140", 2, 4, None, b"cdef"),
+            (None, 2, 4, None, b"cdef"),
+            (None, 6, 10, 8, b"gh"),
+        ):
+            with self.subTest(format_id=format_id, offset=offset, size=size):
+                fh = self._open(format_id=format_id, stream_url=None)
+                stored_format = format_id or "141"
+                range_dir = self.handler._range_cache_dir("vid", stored_format)
+                range_dir.mkdir(parents=True, exist_ok=True)
+                (range_dir / "0-8.part").write_bytes(b"abcdefgh")
+                if known_size is not None:
+                    self.file_sizes[path] = known_size
+                self.assertEqual(self.handler.read(path, size, offset, fh), expected)
+                self.handler.release(path, fh)
+                self.assertEqual(
+                    self.handler.get_recent_handles()[-1]["format_id"], stored_format
+                )
+                (range_dir / "0-8.part").unlink()
+                self.handler.range_index.clear()
+        self.yt_dlp.extract_stream_url_async.assert_not_called()
+
+    def test_range_cache_does_not_open_an_uncovered_or_truncated_part(self):
+        path = "/liked_songs/a.m4a"
+        fh = self._open(stream_url=None)
+        info = self.handler.open_files[fh]
+        range_dir = self.handler._range_cache_dir("vid", "141")
+        range_dir.mkdir(parents=True)
+        future = range_dir / "2-12.part"
+        future.write_bytes(b"cdefghijkl")
+        self.file_sizes[path] = 12
+        with patch.object(Path, "open") as open_part:
+            self.assertIsNone(self.handler._read_cached_range(path, info, 0, 4))
+        open_part.assert_not_called()
+
+        future.unlink()
+        (range_dir / "0-6.part").write_bytes(b"abcd")
+        self.handler.range_index.clear()
+        self.assertIsNone(self.handler._read_cached_range(path, info, 0, 7))
+
+        (range_dir / "0-12.part").write_bytes(b"abcdef")
+        self.handler.range_index.clear()
+        self.assertIsNone(self.handler._read_cached_range(path, info, 0, 10))
+
+    def test_range_part_removal_after_an_index_invalidation_is_a_cache_miss(self):
+        fh = self._open(stream_url=None)
+        info = self.handler.open_files[fh]
+        range_dir = self.handler._range_cache_dir("vid", "141")
+        range_dir.mkdir(parents=True)
+        (range_dir / "0-8.part").write_bytes(b"abcdefgh")
+
+        def remove_index(_mode):
+            self.handler.range_index.pop(range_dir)
+            raise FileNotFoundError("range cache was cleared")
+
+        with patch.object(Path, "open", side_effect=remove_index):
+            self.assertIsNone(self.handler._read_cached_range("/p.m4a", info, 0, 4))
 
     def test_cached_ranges_ignore_malformed_part_names(self):
         range_dir = self.handler._range_cache_dir("vid", "141")

@@ -50,6 +50,7 @@ class TestEnsureHeadersAndCookies:
         headers = {
             "Authorization": "SAPISIDHASH 1111111111_deadbeef",
             "Cookie": "SAPISID=fresh_cookie",
+            "X-Request": "fixture",
         }
         cookies = {"SAPISID": "fresh_cookie"}
 
@@ -65,6 +66,7 @@ class TestEnsureHeadersAndCookies:
         expected_auth = f"SAPISIDHASH {fixed_timestamp}_{expected_digest}"
 
         assert merged_headers["Authorization"] == expected_auth
+        assert tuple(merged_headers)[:2] == ("Authorization", "X-Request")
         assert merged_cookies == {"SAPISID": "fresh_cookie"}
 
     def test_replaces_lowercase_sapisidhash_header_with_canonical_key(self):
@@ -134,6 +136,23 @@ class TestEnsureHeadersAndCookies:
         assert headers["aUtHoRiZaTiOn"] == "Bearer fixture"
         assert "Authorization" not in headers
         assert headers["Accept-Encoding"] == "identity"
+
+    def test_preserves_every_explicit_default_header_without_adding_case_duplicates(
+        self,
+    ):
+        source = {
+            "oRiGiN": "https://example.test",
+            "REFERER": "https://example.test/saved",
+            "user-agent": "Player",
+            "accept": "audio/mp4",
+            "ACCEPT-LANGUAGE": "es",
+            "accept-encoding": "gzip",
+        }
+        headers, cookies = ensure_headers_and_cookies(source, {})
+
+        assert headers == source
+        assert headers is not source
+        assert cookies is None
 
 
 class TestSanitizeHeaders:
