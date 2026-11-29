@@ -327,15 +327,20 @@ class TestThreadManager:
         borrowed = manager.get_pool("api")
         original_shutdown = first.shutdown
         task = Mock()
+        rejected = []
 
         def close_first(*, wait):
-            with pytest.raises(RuntimeError, match=r"(?i)\bshut down\b"):
+            try:
                 borrowed.submit(task)
+            except RuntimeError as error:
+                rejected.append(str(error))
             original_shutdown(wait=wait)
 
         with patch.object(first, "shutdown", side_effect=close_first):
             assert manager.shutdown(timeout=0) is True
 
+        assert len(rejected) == 1
+        assert rejected[0].lower().split()[-2:] == ["shut", "down"]
         task.assert_not_called()
 
     def test_shutdown_rejects_new_work_after_observing_an_idle_pool(self, manager):
