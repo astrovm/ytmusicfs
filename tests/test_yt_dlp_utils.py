@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 from ytmusicfs.yt_dlp_utils import (
+    BROWSER_COOKIEFILE_TTL,
     MAX_UNPRODUCTIVE_QUALITY_RETRIES,
     YTDLPUtils,
     _detect_js_runtimes,
@@ -32,15 +33,23 @@ class TestYTDLPUtils(unittest.TestCase):
         return ydl
 
     def test_detect_js_runtimes_uses_only_executables_on_path(self):
-        binaries = {"node": "/fixture/node", "qjs": "/fixture/qjs"}
+        binaries = {name: f"/fixture/{name}" for name in ("deno", "node", "bun", "qjs")}
 
         with patch("ytmusicfs.yt_dlp_utils.shutil.which", side_effect=binaries.get):
             runtimes = _detect_js_runtimes()
 
         self.assertEqual(
             runtimes,
-            {"node": {"path": "/fixture/node"}, "quickjs": {"path": "/fixture/qjs"}},
+            {
+                "deno": {"path": "/fixture/deno"},
+                "node": {"path": "/fixture/node"},
+                "bun": {"path": "/fixture/bun"},
+                "quickjs": {"path": "/fixture/qjs"},
+            },
         )
+
+        with patch("ytmusicfs.yt_dlp_utils.shutil.which", return_value=None):
+            self.assertEqual(_detect_js_runtimes(), {})
 
     @patch("ytmusicfs.yt_dlp_utils.YoutubeDL")
     def test_playlist_extraction_retries_known_partial_results(self, mock_youtube_dl):
@@ -116,14 +125,16 @@ class TestYTDLPUtils(unittest.TestCase):
             "format_id": "141",
         }
 
-        mock_youtube_dl.return_value.__enter__.side_effect = [
-            self._ydl(),
-            self._ydl(info),
-        ]
+        stream = self._ydl(info)
+        mock_youtube_dl.return_value.__enter__.side_effect = [self._ydl(), stream]
 
         result = self._utils().extract_stream_url("abc123", browser="brave")
 
         self.assertEqual(result["stream_url"], "https://example.com/audio.m4a")
+        self.assertEqual(result["http_headers"], {"User-Agent": "UnitTest"})
+        stream.extract_info.assert_called_once_with(
+            "https://music.youtube.com/watch?v=abc123", download=False
+        )
         opts = mock_youtube_dl.call_args.args[0]
         self.assertEqual(opts["format"], "141/140/bestaudio[ext=m4a]")
         self.assertNotIn("cookiesfrombrowser", opts)
@@ -383,6 +394,48 @@ class TestYTDLPUtils(unittest.TestCase):
         self.assertEqual(second, first)
         self.assertEqual(mock_youtube_dl.call_count, 2)
 
+    @patch("ytmusicfs.yt_dlp_utils.YoutubeDL")
+    def test_cookie_file_refreshes_at_the_ttl_boundary(self, mock_ydl):
+        ydl = self._ydl()
+        ydl.cookiejar = Mock(wraps=ydl.cookiejar)
+        mock_ydl.return_value.__enter__.return_value = ydl
+        utils = self._utils()
+
+        with patch("ytmusicfs.yt_dlp_utils.time.time", return_value=1000):
+            file = Path(utils.ensure_browser_cookiefile("brave"))
+        self.assertTrue(file.is_file())
+        self.assertTrue(file.name.startswith("ytmusicfs-brave-"))
+        self.assertEqual(file.suffix, ".cookies")
+        mock_ydl.assert_called_once_with(
+            {"quiet": True, "no_warnings": True, "cookiesfrombrowser": ("brave",)}
+        )
+        ydl.cookiejar.save.assert_called_once_with(
+            str(file), ignore_discard=True, ignore_expires=True
+        )
+
+        with patch(
+            "ytmusicfs.yt_dlp_utils.time.time",
+            return_value=1000 + BROWSER_COOKIEFILE_TTL,
+        ):
+            self.assertEqual(utils.ensure_browser_cookiefile("brave"), str(file))
+        self.assertEqual(ydl.cookiejar.save.call_count, 2)
+
+    def test_save_cookiejar_rejects_missing_or_unwritable_adapter(self):
+        utils = self._utils()
+        file = utils._new_cookie_file("brave")
+        self.addCleanup(Path(file).unlink, missing_ok=True)
+        for adapter in (SimpleNamespace(), SimpleNamespace(cookiejar=object())):
+            with self.subTest(adapter=adapter):
+                self.assertFalse(utils._save_cookiejar("brave", adapter, file))
+
+    def test_cookie_file_with_only_apisid_is_not_reusable(self):
+        utils = self._utils()
+        file = Path(utils._new_cookie_file("brave"))
+        self.addCleanup(file.unlink, missing_ok=True)
+        file.write_text("APISID=fixture\n")
+
+        self.assertFalse(utils._has_auth_cookies(str(file)))
+
     def test_ensure_browser_cookiefile_requires_browser(self):
         with self.assertRaisesRegex(ValueError, "Browser auth is required"):
             self._utils().ensure_browser_cookiefile("")
@@ -481,6 +534,31 @@ class TestYTDLPUtils(unittest.TestCase):
         )
         playlist_ydl.extract_info.assert_called_once_with(
             "https://music.youtube.com/playlist?list=OLAK5uy_abc-1", download=False
+        )
+        _, redirect_opts, playlist_opts = (
+            call.args[0] for call in mock_youtube_dl.call_args_list
+        )
+        self.assertEqual(
+            redirect_opts,
+            {
+                "quiet": True,
+                "skip_download": True,
+                "extract_flat": True,
+                "ignoreerrors": True,
+                "cookiefile": playlist_opts["cookiefile"],
+            },
+        )
+        self.assertEqual(
+            playlist_opts,
+            {
+                "quiet": True,
+                "extract_flat": True,
+                "no_warnings": True,
+                "ignoreerrors": True,
+                "playlist_items": "1-10",
+                "extractor_args": {"youtubetab": {"skip": ["authcheck"]}},
+                "cookiefile": redirect_opts["cookiefile"],
+            },
         )
 
     @patch("ytmusicfs.yt_dlp_utils.YoutubeDL")
@@ -624,6 +702,11 @@ class TestYTDLPUtils(unittest.TestCase):
                 {"url": "u", "http_headers": None, "format_id": None, "duration": None},
                 {"stream_url": "u", "http_headers": {}},
             ),
+            (
+                "unparseable duration type",
+                {"url": "u", "duration": {}, "http_headers": {"User-Agent": "fixture"}},
+                {"stream_url": "u", "http_headers": {"User-Agent": "fixture"}},
+            ),
         ]
 
         for label, info, expected in cases:
@@ -653,6 +736,7 @@ class TestYTDLPUtils(unittest.TestCase):
             utils._extract_stream_url_worker("v", "brave"),
             {"status": "success", "stream_url": "u"},
         )
+        utils.extract_stream_url.assert_called_once_with("v", "brave")
 
     def test_extract_stream_url_worker_reports_errors(self):
         utils = self._utils()

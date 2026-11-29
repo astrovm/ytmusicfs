@@ -31,22 +31,39 @@ class TestMetadataManager(unittest.TestCase):
             self.metadata.get_video_id("/playlists/Mix")
 
         self.assertEqual(context.exception.errno, errno.EINVAL)
+        self.assertEqual(context.exception.strerror, "Not a music file")
+
+    def test_get_video_id_accepts_an_explicit_file_without_an_extension(self):
+        path = "/playlists/Mix/Track"
+        self.cache.get_entry_type.return_value = "file"
+        self.cache.get.return_value = "stored"
+
+        self.assertEqual(self.metadata.get_video_id(path), "stored")
+        self.cache.get_entry_type.assert_called_once_with(path)
+        self.cache.mark_valid.assert_not_called()
 
     def test_get_video_id_scans_processed_tracks_once(self):
         path = "/playlists/Mix/Artist - Song.m4a"
         self.cache.get_entry_type.return_value = "file"
         self.cache.get_file_attrs_from_parent_dir.return_value = None
-        self.cache.get.side_effect = [
-            None,
-            [{"filename": "Artist - Song.m4a", "videoId": "video123"}],
-        ]
+        self.cache.get.side_effect = {
+            f"video_id:{path}": "",
+            "/playlists/Mix_processed": [
+                "a malformed track",
+                {"filename": "Other.m4a", "videoId": "other"},
+                {"filename": "Artist - Song.m4a", "videoId": "video123"},
+            ],
+        }.get
         content_fetcher = Mock()
         content_fetcher.get_playlist_entry_from_path.return_value = {"id": "mix"}
-        self.metadata.set_content_fetcher(content_fetcher)
+        metadata = MetadataManager(
+            self.cache, self.logger, self.thread_manager, content_fetcher
+        )
 
-        result = self.metadata.get_video_id(path)
+        result = metadata.get_video_id(path)
 
         self.assertEqual(result, "video123")
+        self.assertIs(metadata.thread_manager, self.thread_manager)
         self.assertEqual(self.cache.get.call_count, 2)
         self.cache.set.assert_called_once_with(f"video_id:{path}", "video123")
 
@@ -87,6 +104,10 @@ class TestMetadataManager(unittest.TestCase):
             self.metadata.get_video_id("/liked_songs/Artist - Song.m4a")
 
         self.assertEqual(context.exception.errno, errno.ENOENT)
+        self.assertEqual(
+            context.exception.strerror,
+            "Video ID not found, no content fetcher available",
+        )
 
     def test_get_video_id_does_not_mark_unknown_track_as_valid(self):
         self.cache.get_entry_type.return_value = None
@@ -113,6 +134,7 @@ class TestMetadataManager(unittest.TestCase):
             self.metadata.get_video_id("/playlists/Gone/Artist - Song.m4a")
 
         self.assertEqual(context.exception.errno, errno.ENOENT)
+        self.assertEqual(context.exception.strerror, "Video ID not found")
         content_fetcher.get_playlist_entry_from_path.assert_called_once_with(
             "/playlists/Gone"
         )

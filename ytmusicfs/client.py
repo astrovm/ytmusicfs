@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from ytmusicfs.auth_adapter import YTMusicAuthAdapter
 
 _API_ATTEMPTS = 3
+_API_RETRY_DELAY_SECONDS = 1.0
 T = TypeVar("T")
 
 
@@ -196,7 +197,7 @@ class YouTubeMusicClient:
     def _call_with_json_retry(
         self, operation: str, func: Callable[..., T], *args: Any, **kwargs: Any
     ) -> T:
-        for attempt in RetryPolicy(_API_ATTEMPTS):
+        for attempt in RetryPolicy(_API_ATTEMPTS, _API_RETRY_DELAY_SECONDS):
             try:
                 return func(*args, **kwargs)
             except JSONDecodeError:

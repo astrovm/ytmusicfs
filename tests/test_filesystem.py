@@ -651,15 +651,29 @@ class TestYouTubeMusicFS(YouTubeMusicFSTestCase):
         with (
             patch("ytmusicfs.filesystem.FUSE") as mock_fuse,
             patch("ytmusicfs.filesystem.YouTubeMusicFS") as mock_fs_class,
+            patch("ytmusicfs.filesystem.os.getuid", return_value=1234),
+            patch("ytmusicfs.filesystem.os.getgid", return_value=2345),
+            patch.object(logging.getLogger("fuse"), "setLevel") as set_fuse_log_level,
         ):
-            mount_ytmusicfs("/tmp/ytmusic", cache_dir="/tmp/cache", browser="brave")
+            mount_ytmusicfs(
+                "/tmp/ytmusic", cache_dir="/tmp/cache", browser="brave", foreground=True
+            )
 
         mock_fs_class.assert_called_once_with(cache_dir="/tmp/cache", browser="brave")
-        kwargs = mock_fuse.call_args.kwargs
-        self.assertEqual(kwargs["attr_timeout"], attr_timeout)
-        self.assertEqual(kwargs["entry_timeout"], entry_timeout)
-        self.assertEqual(kwargs["negative_timeout"], negative_timeout)
-        self.assertTrue(kwargs["raw_fi"])
+        mock_fuse.assert_called_once_with(
+            mock_fs_class.return_value,
+            "/tmp/ytmusic",
+            raw_fi=True,
+            foreground=True,
+            nothreads=False,
+            fsname="ytmusicfs",
+            uid=1234,
+            gid=2345,
+            attr_timeout=attr_timeout,
+            entry_timeout=entry_timeout,
+            negative_timeout=negative_timeout,
+        )
+        set_fuse_log_level.assert_called_once_with(logging.WARNING)
 
 
 class TestYouTubeMusicFSUnlistedPaths(YouTubeMusicFSTestCase):

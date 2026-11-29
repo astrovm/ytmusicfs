@@ -253,10 +253,13 @@ class TestPathRouterRegistration(unittest.TestCase):
     def test_set_fetcher_adopts_fetcher_cache(self):
         router = PathRouter()
         cache = Mock()
+        fetcher = SimpleNamespace(cache=cache)
+        self.assertIsNone(router.fetcher)
 
-        router.set_fetcher(SimpleNamespace(cache=cache))
+        router.set_fetcher(fetcher)
 
         self.assertIs(router.cache, cache)
+        self.assertIs(router.fetcher, fetcher)
 
     def test_set_fetcher_without_cache_attribute_leaves_cache_unset(self):
         router = PathRouter()
@@ -273,6 +276,7 @@ class TestPathRouterRegistration(unittest.TestCase):
         router.register("/playlists", Mock())
         router.register_subpath("/albums/", Mock())
         router.register_dynamic("/liked_songs/*", Mock())
+        router.register_dynamic("/mix/*/song_*.m4a", Mock())
         router.register_dynamic("*", Mock())
 
         self.assertEqual(
@@ -281,6 +285,7 @@ class TestPathRouterRegistration(unittest.TestCase):
                 call("/playlists", is_directory=True),
                 call("/albums/", is_directory=True),
                 call("/liked_songs", is_directory=True),
+                call("/mix", is_directory=True),
             ],
         )
 

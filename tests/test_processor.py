@@ -26,6 +26,21 @@ class TestTrackProcessor:
         assert result[0]["filename"] == "Artist - Same Song [video-one].m4a"
         assert result[1]["filename"] == "Artist - Same Song [video-two].m4a"
 
+    def test_process_tracks_does_not_suffix_unique_names_or_split_internal_dots(self):
+        result = TrackProcessor().process_tracks(
+            [
+                {"title": "Unique", "artist": "Artist"},
+                {"title": "Song.No.2", "artist": "Artist", "videoId": "a"},
+                {"title": "Song.No.2", "artist": "Artist", "videoId": "b"},
+            ]
+        )
+
+        assert [track["filename"] for track in result] == [
+            "Artist - Unique.m4a",
+            "Artist - Song.No.2 [a].m4a",
+            "Artist - Song.No.2 [b].m4a",
+        ]
+
     def test_process_tracks_uses_index_suffix_for_duplicates_without_video_id(self):
         processor = TrackProcessor()
         tracks = [
@@ -68,6 +83,7 @@ class TestTrackProcessor:
         result = processor.process_tracks([{"title": "A", "videoId": "a"}])
 
         cache.set_durations_batch.assert_not_called()
+        cache.get_duration.assert_called_once_with("a")
         assert result[0]["duration_seconds"] == 200
         assert result[0]["duration_formatted"] == "3:20"
 
@@ -79,6 +95,44 @@ class TestTrackProcessor:
         )
 
         assert result["artist"] == "Unknown Artist"
+
+    def test_extract_track_info_uses_yt_dlp_uploader_and_declared_track_number(self):
+        processor = TrackProcessor()
+        result = processor.extract_track_info(
+            {
+                "title": "Recording",
+                "videoId": "v",
+                "uploader": "Band - Topic",
+                "album": "Live",
+                "trackNumber": 7,
+                "index": 2,
+                "genre": "Jazz",
+                "year": 0,
+            }
+        )
+
+        assert processor.logger.name == "TrackProcessor"
+        assert result["artist"] == result["album_artist"] == "Band"
+        assert result["track_number"] == 7
+        assert result["year"] == 0
+        assert result["genre"] == "Jazz"
+
+    def test_extract_track_info_uses_position_and_fills_missing_metadata(self):
+        processor = TrackProcessor()
+        result = processor.extract_track_info(
+            {"index": 6, "album": {"year": 1984}, "year": None}
+        )
+
+        assert result["title"] == "Unknown Title"
+        assert result["artist"] == "Unknown Artist"
+        assert result["genre"] == "Unknown Genre"
+        assert result["year"] == 1984
+        assert result["track_number"] == 6
+        assert processor.extract_track_info({})["track_number"] == 0
+
+    @pytest.mark.parametrize("char", list("/\\:*?<>|"))
+    def test_sanitize_filename_replaces_each_reserved_character(self, char):
+        assert TrackProcessor().sanitize_filename(f"one{char}two.m4a") == "one-two.m4a"
 
     def test_extract_track_info_parses_duration_text_without_cache(self):
         processor = TrackProcessor()

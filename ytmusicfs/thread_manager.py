@@ -168,16 +168,21 @@ class ThreadManager:
             f"Shutting down ThreadManager (wait={wait}, timeout={timeout})"
         )
 
+        wait_for_pools = wait
         if wait and timeout is not None:
-            start_time = time.time()
-            while self._active_tasks > 0 and (time.time() - start_time) < timeout:
-                time.sleep(0.1)
+            deadline = time.monotonic() + timeout
+            while self.get_active_tasks():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    wait_for_pools = False
+                    break
+                time.sleep(min(0.1, remaining))
 
         with self._pools_lock:
             for pool_name, pool in self._pools.items():
                 self.logger.debug(f"Shutting down '{pool_name}' thread pool")
                 try:
-                    pool.shutdown(wait=wait)
+                    pool.shutdown(wait=wait_for_pools)
                 except Exception as e:
                     self.logger.error(f"Error shutting down '{pool_name}' pool: {e}")
 

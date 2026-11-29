@@ -631,7 +631,7 @@ class LogsCommandHandler:
             print(str(LOG_FILE))
             return 0
 
-        lines = LOG_FILE.read_bytes().decode(errors="replace").splitlines()
+        lines = LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
         for line in lines[-self.args.tail :]:
             print(line)
         return 0
@@ -664,7 +664,7 @@ class ServiceCommandHandler:
 
         executable = shutil.which("ytmusicfs") or sys.argv[0]
         SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
-        SYSTEMD_SERVICE_FILE.write_bytes(
+        SYSTEMD_SERVICE_FILE.write_text(
             "\n".join(
                 [
                     "[Unit]",
@@ -680,7 +680,8 @@ class ServiceCommandHandler:
                     "WantedBy=default.target",
                     "",
                 ]
-            ).encode()
+            ),
+            encoding="utf-8",
         )
         print(f"Installed {SYSTEMD_SERVICE_FILE}")
         if self.run_systemctl("daemon-reload") != 0:

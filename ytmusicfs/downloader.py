@@ -12,7 +12,6 @@ from ytmusicfs.retry import RetryPolicy
 
 # Retry backoff is slept in slices so a stop or unmount is noticed promptly.
 RETRY_WAIT_SLICE_SECONDS = 0.1
-_FORMAT_QUALITY = {"141": 3, "140": 2, "139": 1}
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -164,10 +163,7 @@ class Downloader:
                     downloaded,
                 )
                 self._validate_download(audio_path, expected_size)
-                self._mark_complete(request, status_path)
-                self.logger.info(
-                    "Download completed for %s (%s bytes)", request.video_id, downloaded
-                )
+                self._mark_complete(request, status_path, downloaded)
                 return True
             except Exception as error:
                 self.logger.warning(
@@ -273,7 +269,7 @@ class Downloader:
         if downloaded and response.status_code == 200:
             audio_path.unlink(missing_ok=True)
             downloaded = 0
-            del request_headers["Range"]
+            request_headers.pop("Range", None)
 
         expected_size = int(response.headers.get("content-length", 0)) + downloaded
         self.update_file_size_callback(request.path, expected_size)
@@ -331,10 +327,15 @@ class Downloader:
             audio_path.unlink(missing_ok=True)
             raise OSError(errno.EIO, "Invalid file format")
 
-    def _mark_complete(self, request: DownloadRequest, status_path: Path) -> None:
+    def _mark_complete(
+        self, request: DownloadRequest, status_path: Path, downloaded: int
+    ) -> None:
         status_path.write_text(f"complete:{request.format_id}")
         with self.lock:
             self.active_downloads[request.video_id]["status"] = DownloadStatus.COMPLETE
+        self.logger.info(
+            "Download completed for %s (%s bytes)", request.video_id, downloaded
+        )
 
     def _mark_failed(self, request: DownloadRequest, status_path: Path) -> None:
         with self.lock:
@@ -367,7 +368,7 @@ class Downloader:
 
     @staticmethod
     def _format_quality(format_id: str) -> int:
-        return _FORMAT_QUALITY.get(format_id, 0)
+        return {"141": 3, "140": 2, "139": 1}.get(format_id, 0)
 
     def _is_download_complete(self, video_id: str, format_id: str) -> bool:
         """Check if download is already complete with a valid file.

@@ -22,6 +22,35 @@ class TestThreadManager:
         assert manager.get_pool("io")._max_workers == 8
         assert manager.get_pool("processing")._max_workers == 2
 
+    @pytest.mark.parametrize(
+        ("name", "worker_limit", "prefix"),
+        [
+            ("io", 8, "io_pool"),
+            ("api", 4, "api_pool"),
+            ("extraction", 4, "extract_pool"),
+            ("processing", 2, "process_pool"),
+        ],
+    )
+    def test_submitted_job_uses_its_configured_pool(
+        self, manager, name, worker_limit, prefix
+    ):
+        def callback():
+            return threading.current_thread().name
+
+        assert manager.get_pool(name)._max_workers == worker_limit
+        assert (
+            manager.submit_task(name, callback)
+            .result(timeout=5)
+            .startswith(f"{prefix}_")
+        )
+
+    def test_default_logger_can_be_configured_by_name(self):
+        manager = ThreadManager()
+        try:
+            assert manager.logger.name == "ThreadManager"
+        finally:
+            manager.shutdown()
+
     def test_get_pool_returns_same_pool_for_same_name(self, manager):
         assert manager.get_pool("api") is manager.get_pool("api")
 
@@ -85,18 +114,43 @@ class TestThreadManager:
 
     def test_shutdown_waits_for_active_tasks_to_finish(self, manager):
         release = threading.Event()
+        completed = threading.Event()
         future = manager.submit_task("io", release.wait, 5)
+        future.add_done_callback(lambda _: completed.set())
 
         def fake_sleep(_seconds):
             # Finish the task during the wait instead of racing a real timer.
             release.set()
-            future.result(timeout=5)
+            assert completed.wait(5)
 
         with patch("ytmusicfs.thread_manager.time.sleep", side_effect=fake_sleep):
             clean = manager.shutdown(wait=True, timeout=1.0)
 
         assert clean is True
         assert manager.get_active_tasks() == 0
+
+    def test_shutdown_deadline_never_blocks_on_a_pool_with_active_work(self, manager):
+        manager._active_tasks = 1
+        io = manager.get_pool("io")
+
+        with (
+            patch.object(io, "shutdown", wraps=io.shutdown) as shutdown,
+            patch("ytmusicfs.thread_manager.time.monotonic", side_effect=[100, 101]),
+            patch(
+                "ytmusicfs.thread_manager.time.sleep",
+                side_effect=AssertionError("slept past deadline"),
+            ),
+        ):
+            assert manager.shutdown(timeout=1.0) is False
+
+        shutdown.assert_called_once_with(wait=False)
+
+    def test_shutdown_waits_by_default_without_a_deadline(self, manager):
+        io = manager.get_pool("io")
+        with patch.object(io, "shutdown", wraps=io.shutdown) as shutdown:
+            assert manager.shutdown() is True
+
+        shutdown.assert_called_once_with(wait=True)
 
     def test_submit_task_rejected_by_pool_is_not_counted(self, manager):
         rejecting_pool = Mock()

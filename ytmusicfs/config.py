@@ -58,7 +58,7 @@ class ConfigManager:
             return {}
 
         try:
-            data = json.loads(path.read_bytes().decode())
+            data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
             self.logger.warning("Ignoring unreadable config file %s: %s", path, error)
             return {}
@@ -71,5 +71,7 @@ class ConfigManager:
 
     def _save_json(self, path: Path, values: dict[str, Any]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        text = json.dumps(values, indent=2, sort_keys=True) + "\n"
-        path.write_bytes(text.encode())
+        path.write_text(
+            json.dumps(values, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )

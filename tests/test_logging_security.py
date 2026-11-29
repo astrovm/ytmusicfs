@@ -1,6 +1,7 @@
 import argparse
 import io
 import logging
+import sys
 import threading
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -177,6 +178,7 @@ def test_cookie_cleanup_error_logs_no_cookie_file(tmp_path):
         utils.cleanup()
 
     _assert_no_secrets(output.getvalue())
+    assert "<redacted-cookie-file>" in output.getvalue()
 
 
 def test_exception_traceback_and_stack_info_are_redacted():
@@ -193,6 +195,30 @@ def test_exception_traceback_and_stack_info_are_redacted():
     assert "Stack" in logged
     assert "<redacted>" in logged
     _assert_no_secrets(logged)
+
+
+def test_redacted_record_can_be_reused_by_a_structured_handler():
+    logger, output = _capturing_logger("security-structured-record")
+    YTDLPUtils(logger=logger)
+    try:
+        raise _secret_error("fixture")
+    except RuntimeError:
+        record = logger.makeRecord(
+            logger.name,
+            logging.ERROR,
+            __file__,
+            0,
+            "request failed for %s",
+            ("fixture",),
+            sys.exc_info(),
+        )
+        logger.handle(record)
+
+    assert record.getMessage() == "request failed for fixture"
+    assert record.args == ()
+    assert record.exc_info is None
+    assert "request failed for fixture" in output.getvalue()
+    _assert_no_secrets(output.getvalue())
 
 
 def test_main_read_and_download_logs_exclude_secrets(tmp_path):

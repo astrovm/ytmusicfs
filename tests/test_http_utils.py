@@ -99,8 +99,14 @@ class TestEnsureHeadersAndCookies:
     def test_leaves_authorization_unset_without_cookies(self):
         merged_headers, merged_cookies = ensure_headers_and_cookies(None, None)
 
-        assert "Authorization" not in merged_headers
-        assert merged_headers["Referer"] == "https://music.youtube.com/"
+        assert merged_headers == {
+            "Origin": "https://music.youtube.com",
+            "Referer": "https://music.youtube.com/",
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "*/*",
+            "Accept-Language": "en-US,en;q=0.5",
+            "Accept-Encoding": "identity",
+        }
         assert merged_cookies is None
 
     def test_leaves_authorization_unset_without_sapisid_cookie(self):
@@ -110,6 +116,24 @@ class TestEnsureHeadersAndCookies:
 
         assert "Authorization" not in merged_headers
         assert merged_cookies == {"PREF": "1"}
+
+    def test_keeps_cookie_values_with_equals_and_uses_secure_sid_fallback(self):
+        headers, cookies = ensure_headers_and_cookies(
+            {"Cookie": "PREF=opaque==; __Secure-3PSID=fixture"}, None
+        )
+
+        assert cookies == {"PREF": "opaque==", "__Secure-3PSID": "fixture"}
+        assert headers["Authorization"].startswith("SAPISIDHASH ")
+
+    def test_preserves_a_mixed_case_oauth_header_and_fills_later_defaults(self):
+        headers, _ = ensure_headers_and_cookies(
+            {"Origin": "https://example.test", "aUtHoRiZaTiOn": "Bearer fixture"},
+            {"SAPISID": "unused"},
+        )
+
+        assert headers["aUtHoRiZaTiOn"] == "Bearer fixture"
+        assert "Authorization" not in headers
+        assert headers["Accept-Encoding"] == "identity"
 
 
 class TestSanitizeHeaders:
@@ -148,6 +172,20 @@ class TestHttpSession:
         session = http_session()
 
         assert session.cookies.get_policy().allowed_domains() == ()
+
+    def test_http_and_https_share_the_same_bounded_pool(self):
+        session = http_session()
+        adapter = session.get_adapter("https://example.test")
+        assert session.get_adapter("http://example.test") is adapter
+
+        pools = adapter.poolmanager
+        first = pools.connection_from_url("https://host0.example.test")
+        assert first.pool.maxsize == 4
+        for index in range(1, 5):
+            pools.connection_from_url(f"https://host{index}.example.test")
+
+        assert len(pools.pools) == 4
+        assert pools.connection_from_url("https://host0.example.test") is not first
 
 
 class TestHttpGet:

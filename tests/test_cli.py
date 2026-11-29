@@ -1,6 +1,7 @@
 import argparse
 import configparser
 import logging
+import os
 import runpy
 import sqlite3
 import subprocess
@@ -30,6 +31,7 @@ from ytmusicfs.cli import (
     setup_logging,
 )
 from ytmusicfs.config import ConfigManager
+from ytmusicfs.dependencies import RepairDependencies
 from ytmusicfs.repair import LikedSongRepair
 
 
@@ -166,12 +168,15 @@ class TestMountFilesystem:
 
 
 class TestMountCommandHandler:
+    @pytest.mark.parametrize("exists", [True, False])
     @patch("ytmusicfs.cli.MountInspector.find_active_mount_point", return_value=None)
     @patch("ytmusicfs.cli.mount_filesystem")
     def test_mount_saves_last_settings_and_active_state(
-        self, mock_mount, mock_active_mount, tmp_path
+        self, mock_mount, mock_active_mount, tmp_path, exists
     ):
-        mount_point = tmp_path / "music"
+        mount_point = tmp_path / "nested" / "music"
+        if exists:
+            mount_point.mkdir(parents=True)
         args = make_mount_args(tmp_path, mount_point=str(mount_point), browser="brave")
 
         result = MountCommandHandler(args, logging.getLogger("test")).execute()
@@ -182,7 +187,12 @@ class TestMountCommandHandler:
             mount_point.resolve()
         )
         assert config.load_user_config()["last_browser"] == "brave"
-        assert config.load_mount_state()["mount_point"] == str(mount_point.resolve())
+        assert mount_point.is_dir()
+        assert config.load_mount_state() == {
+            "mount_point": str(mount_point.resolve()),
+            "browser": "brave",
+            "pid": os.getpid(),
+        }
         mock_mount.assert_called_once_with(
             mount_point=str(mount_point.resolve()),
             cache_dir=str(tmp_path / "cache"),
@@ -205,7 +215,11 @@ class TestMountCommandHandler:
         config = ConfigManager(cache_dir=str(tmp_path / "cache"))
         assert result == 1
         mock_mount.assert_not_called()
-        assert config.load_mount_state()["mount_point"] == str(active_mount)
+        assert config.load_mount_state() == {
+            "mount_point": str(active_mount),
+            "browser": "brave",
+            "pid": os.getpid(),
+        }
 
     @patch("ytmusicfs.cli.MountInspector.find_active_mount_point", return_value=None)
     @patch("ytmusicfs.cli.mount_filesystem")
@@ -450,16 +464,20 @@ class TestUnmountCommandHandler:
 class TestMountInspector:
     @patch(
         "pathlib.Path.read_text",
+        autospec=True,
         return_value=(
             "39 31 0:35 / /tmp/other rw,nosuid,nodev - fuse.other other rw\n"
             "40 31 0:36 / /home/astro/Music/ytmusic rw,nosuid,nodev "
-            "- fuse.ytmusicfs ytmusicfs rw\n"
+            "- fuse.ytmusicfs unrelated-source rw\n"
         ),
     )
     def test_find_active_mount_point_parses_ytmusicfs_entry(self, mock_read_text):
         result = MountInspector.find_active_mount_point()
 
         assert result == Path("/home/astro/Music/ytmusic")
+        mock_read_text.assert_called_once_with(
+            Path("/proc/self/mountinfo"), encoding="utf-8"
+        )
 
     @patch(
         "pathlib.Path.read_text",
@@ -745,11 +763,15 @@ class TestRepairCommandHandler:
         with (
             patch(
                 "ytmusicfs.thread_manager.ThreadManager", return_value=thread_manager
-            ),
-            patch("ytmusicfs.cache.CacheManager", return_value=cache),
-            patch("ytmusicfs.yt_dlp_utils.YTDLPUtils"),
+            ) as make_thread_manager,
+            patch("ytmusicfs.cache.CacheManager", return_value=cache) as make_cache,
+            patch("ytmusicfs.yt_dlp_utils.YTDLPUtils") as make_yt_dlp,
             patch("ytmusicfs.auth_adapter.YTMusicAuthAdapter") as mock_auth,
-            patch("ytmusicfs.repair.LikedSongsRepairer", return_value=repairer),
+            patch("ytmusicfs.client.YouTubeMusicClient") as make_client,
+            patch("ytmusicfs.processor.TrackProcessor") as make_processor,
+            patch(
+                "ytmusicfs.repair.LikedSongsRepairer", return_value=repairer
+            ) as make_repairer,
         ):
             yield {
                 "args": make_command_args(tmp_path),
@@ -757,6 +779,12 @@ class TestRepairCommandHandler:
                 "cache": cache,
                 "thread_manager": thread_manager,
                 "auth": mock_auth,
+                "make_thread_manager": make_thread_manager,
+                "make_cache": make_cache,
+                "make_yt_dlp": make_yt_dlp,
+                "make_client": make_client,
+                "make_processor": make_processor,
+                "make_repairer": make_repairer,
             }
 
     @staticmethod
@@ -783,31 +811,67 @@ class TestRepairCommandHandler:
         assert result == 1
 
     def test_repair_with_nothing_to_fix_reports_summary(self, repair_env, capsys):
-        repair_env["repairer"].plan_repairs.return_value = ([], [], self._stats())
+        stats = self._stats()
+        del stats["removed"]
+        repair_env["repairer"].plan_repairs.return_value = ([], [], stats)
+        arguments = repair_env["args"]
+        logger = logging.getLogger("test.repair")
 
-        result = RepairCommandHandler(
-            repair_env["args"], logging.getLogger("test")
-        ).execute()
+        result = RepairCommandHandler(arguments, logger).execute()
 
         assert result == 0
-        assert "checked 2, repaired 0" in capsys.readouterr().out
+        assert "checked 2, repaired 0, removed 0" in capsys.readouterr().out
         repair_env["repairer"].apply_repairs.assert_not_called()
         repair_env["cache"].close.assert_called_once()
-        repair_env["thread_manager"].shutdown.assert_called_once()
-        assert repair_env["auth"].call_args.kwargs["browser"] == "brave"
+        repair_env["thread_manager"].shutdown.assert_called_once_with(
+            wait=True, timeout=10.0
+        )
+        repair_env["make_thread_manager"].assert_called_once_with(logger=logger)
+        repair_env["make_cache"].assert_called_once_with(
+            thread_manager=repair_env["thread_manager"],
+            cache_dir=arguments.cache_dir,
+            logger=logger,
+        )
+        repair_env["make_yt_dlp"].assert_called_once_with(
+            thread_manager=repair_env["thread_manager"], logger=logger
+        )
+        yt_dlp_utils = repair_env["make_yt_dlp"].return_value
+        repair_env["auth"].assert_called_once_with(
+            browser="brave", yt_dlp_utils=yt_dlp_utils, logger=logger
+        )
+        repair_env["make_client"].assert_called_once_with(
+            repair_env["auth"].return_value, logger=logger
+        )
+        repair_env["make_processor"].assert_called_once_with(
+            cache_manager=repair_env["cache"], logger=logger
+        )
+        repair_env["make_repairer"].assert_called_once_with(
+            RepairDependencies(
+                client=repair_env["make_client"].return_value,
+                cache=repair_env["cache"],
+                processor=repair_env["make_processor"].return_value,
+                yt_dlp=yt_dlp_utils,
+                browser="brave",
+                sync_account=True,
+                logger=logger,
+            )
+        )
 
+    @pytest.mark.parametrize("answer", ["y", "  YES  "])
     def test_repair_applies_changes_when_confirmed(
-        self, repair_env, monkeypatch, capsys
+        self, repair_env, monkeypatch, capsys, answer
     ):
         repairer = repair_env["repairer"]
+        repairs = [self._repair()]
+        removals = [("dead-id", "/liked_songs/Dead.m4a")]
         repairer.plan_repairs.return_value = (
-            [self._repair()],
-            [("dead-id", "/liked_songs/Dead.m4a")],
+            repairs,
+            removals,
             self._stats(),
         )
         repairer.apply_repairs.return_value = 1
         repairer.apply_removals.return_value = 1
-        monkeypatch.setattr("builtins.input", lambda prompt: "yes")
+        monkeypatch.setattr("builtins.input", lambda prompt: answer)
 
         result = RepairCommandHandler(
             repair_env["args"], logging.getLogger("test")
@@ -819,12 +883,18 @@ class TestRepairCommandHandler:
         assert "like:   new-id (New Song)" in out
         assert "unlike: dead-id" in out
         assert "repaired 1, removed 1" in out
+        repairer.apply_repairs.assert_called_once_with(repairs)
+        repairer.apply_removals.assert_called_once_with(removals)
 
     def test_repair_cancelled_skips_account_changes(
         self, repair_env, monkeypatch, capsys
     ):
         repairer = repair_env["repairer"]
-        repairer.plan_repairs.return_value = ([self._repair()], [], self._stats())
+        repairer.plan_repairs.return_value = (
+            [self._repair()],
+            [],
+            self._stats(skipped=2),
+        )
         monkeypatch.setattr("builtins.input", lambda prompt: "n")
 
         result = RepairCommandHandler(
@@ -834,7 +904,7 @@ class TestRepairCommandHandler:
         out = capsys.readouterr().out
         assert result == 0
         assert "Repair cancelled" in out
-        assert "skipped 1" in out
+        assert "skipped 3" in out
         repairer.apply_repairs.assert_not_called()
 
     def test_repair_returns_failure_when_checks_failed(self, repair_env, monkeypatch):
