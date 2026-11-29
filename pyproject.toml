@@ -142,11 +142,31 @@ pytest_add_cli_args = [
 # _validate_client: first sentence of the terminal diagnostic is lowercase.
 "3a4d73806fbccb332b4a04a0770a61804e5a80ff01b909b077c780fabdaef784" = "Changes the diagnostic's case without changing the exception or retry count."
 
+[tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/cli.py"]
+# install: lowercase the diagnostic around the command without changing the command.
+"70ab6418e71052dd7f0b88fc287058ab4e8bec620bab08179249c94bca6c2e09" = "The suggested recovery command and the failure exit status stay the same."
+# run_systemctl: pad the missing-executable diagnostic.
+"37e879899b87bb10eab6096f77aa86efe2846a98ecf6ac13cb9be1fb73a1824e" = "Only the diagnostic text changes after a missing systemctl. The command still exits with failure."
+# main: change the missing-handler diagnostic argument while retaining parser.error().
+"3bf132bb19349846e7545211b11b43e9e5795a81de1162c6e520a865cda1bc1a" = "Only the missing-handler error text changes. Argparse still reports failure with exit code 2."
+"25fd31f09ea7082a72413e8235c5934a0c1e99fad18a0c023ed1e833fd228223" = "Only the missing-handler error text changes. Argparse still reports failure with exit code 2."
+"c3555e522e6a6fe7e86b243f72d98440e2cf7b1c2b71daf3dde15941dc8dcd23" = "Only the missing-handler error text changes. Argparse still reports failure with exit code 2."
+"603b749ddc2e7a4b51e3d892d68efcfcb68e40d96919f094acbc7f9bf8282756" = "Only the missing-handler error text changes. Argparse still reports failure with exit code 2."
+
 [tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/content_fetcher.py"]
 # _refresh_tracks: uppercase, padded, and lowercase versions of "No content".
 "8c047279ff831f52209165c4a63cd6f68e95e28eda92af6679d6164368c1d76e" = "Only the warning's capitalization changes. The stale status and cached tracks are unchanged."
 "8d6ebd46f3a1b2cba7158e6b898ec1c38f02330e248cf6195692aa61761e3667" = "Only the warning text gains padding. The stale status and cached tracks are unchanged."
 "08ff82f75efabf6f1afc278dafd62c0db320a995f679f49a002a158400c580e1" = "Only the warning's capitalization changes. The stale status and cached tracks are unchanged."
+# fetch_playlist_content: use an empty string instead of None for the initial count.
+"e6b838b39a458d0f1b465a05ab3a076bd5d8313627283c652da2031f0db56285" = "A successful album fetch sets the count before refresh reads it. Playlist refresh uses its own count."
+
+[tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/downloader.py"]
+# _run_download: replace the absent status marker with another non-marker string.
+"ba7f077e854ea784a9e2dada8c3a7c904adcdab7019fa9e6897d9432706c72ed" = "Neither string is an interrupted or complete marker. Both take the same download path."
+# _is_download_complete: substitute > 1 or >= 0 for > 0 in the unmarked-file debug check.
+"794847239674098674e8d987c7d04ff62f056461051bd35c2f49dafe5dd6e489" = "The M4A check rejects files below 100 bytes. This guard only controls a debug message."
+"32f838bf4b3b7ea11754507e56aad6f6ddb5c754a8b177474651e3c6a9c23525" = "The M4A check rejects files below 100 bytes. This guard only controls a debug message."
 
 [tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/file_handler.py"]
 # _read_local_audio: pass None for cache_path only in the existing-FD branch.

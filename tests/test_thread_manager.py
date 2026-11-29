@@ -165,6 +165,15 @@ class TestThreadManager:
 
         shutdown.assert_called_once_with(wait=True)
 
+    def test_shutdown_with_a_deadline_never_sleeps_when_pools_are_idle(self, manager):
+        with patch(
+            "ytmusicfs.thread_manager.time.sleep",
+            side_effect=AssertionError("idle shutdown must not wait"),
+        ) as sleep:
+            assert manager.shutdown(wait=True, timeout=1.0) is True
+
+        sleep.assert_not_called()
+
     def test_submit_task_rejected_by_pool_is_not_counted(self, manager):
         rejecting_pool = Mock()
         rejecting_pool.submit.side_effect = RuntimeError("pool shut down")

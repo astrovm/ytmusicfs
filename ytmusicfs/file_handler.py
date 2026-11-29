@@ -9,7 +9,7 @@ from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from functools import partial
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import requests
 
@@ -576,7 +576,7 @@ class FileHandler:
                 del self.futures[video_id]
         if not isinstance(result, dict):
             raise OSError(errno.EIO, "Invalid stream extraction result")
-        return cast("dict[str, Any]", result)
+        return result
 
     def _apply_stream_info(
         self, file_info: FileHandleState, result: dict[str, Any]

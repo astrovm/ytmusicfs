@@ -11,7 +11,7 @@ import time
 from contextlib import suppress
 from http.cookiejar import MozillaCookieJar
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from yt_dlp import YoutubeDL
 
@@ -509,11 +509,8 @@ class YTDLPUtils:
         if not self.thread_manager:
             raise RuntimeError("ThreadManager not set in YTDLPUtils")
 
-        return cast(
-            "Future[object]",
-            self.thread_manager.submit_task(
-                "extraction", self._extract_stream_url_worker, video_id, browser
-            ),
+        return self.thread_manager.submit_task(
+            "extraction", self._extract_stream_url_worker, video_id, browser
         )
 
     def _extract_stream_url_worker(self, video_id: str, browser: str) -> dict[str, Any]:

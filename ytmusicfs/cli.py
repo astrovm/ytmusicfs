@@ -657,7 +657,7 @@ class ServiceCommandHandler:
             "last_browser"
         ):
             print_error(
-                "Missing saved mount settings. Run: ytmusicfs mount "  # pragma: no mutate; diagnostic copy
+                "Missing saved mount settings. Run: ytmusicfs mount "
                 "--mount-point ~/Music/ytmusic --browser brave"
             )
             return 1
@@ -696,8 +696,7 @@ class ServiceCommandHandler:
         try:
             subprocess.run(command, check=True, capture_output=True, text=True)
         except FileNotFoundError:
-            # This message explains why systemctl cannot run.
-            print_error("Missing systemctl in PATH.")  # pragma: no mutate
+            print_error("Missing systemctl in PATH.")
             return 1
         except subprocess.CalledProcessError as error:
             stderr = error.stderr.strip()
@@ -872,8 +871,7 @@ def main() -> int:
     args = parser.parse_args()
     handler = getattr(args, "func", None)
     if not callable(handler):
-        # Argparse's exit status is tested separately from this developer diagnostic.
-        parser.error("No command handler configured")  # pragma: no mutate
+        parser.error("No command handler configured")
     result = handler(args)
     return result if isinstance(result, int) else 1
 

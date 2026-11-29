@@ -720,6 +720,21 @@ class TestDoctorCommandHandler:
 
 class TestCacheCommandHandler:
     @patch("ytmusicfs.cli.MountInspector.find_active_mount_point", return_value=None)
+    def test_cache_clear_removes_an_audio_dir_without_a_ranges_dir(
+        self, mock_active_mount, tmp_path, capsys
+    ):
+        cache_dir = tmp_path / "cache"
+        audio_dir = cache_dir / "audio"
+        audio_dir.mkdir(parents=True)
+        (audio_dir / "song.m4a").write_bytes(b"cache")
+        args = make_command_args(tmp_path, cache_action="clear")
+
+        assert CacheCommandHandler(args, logging.getLogger("test")).execute() == 0
+
+        assert not audio_dir.exists()
+        assert "removed 1 file" in capsys.readouterr().out
+
+    @patch("ytmusicfs.cli.MountInspector.find_active_mount_point", return_value=None)
     def test_cache_clear_removes_sqlite_files(
         self, mock_active_mount, tmp_path, capsys
     ):

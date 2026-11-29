@@ -11,7 +11,7 @@ import time
 import traceback
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from cachetools import LRUCache
 
@@ -864,9 +864,7 @@ class CacheManager:
     def _as_directory_listing(
         value: object,
     ) -> dict[str, dict[str, Any]] | None:
-        if not isinstance(value, dict):
-            return None
-        return cast("dict[str, dict[str, Any]]", value)
+        return value if isinstance(value, dict) else None
 
     def set_directory_listing_with_attrs(
         self, path: str, listing_with_attrs: dict[str, dict[str, Any]]

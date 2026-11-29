@@ -420,7 +420,8 @@ class TestDownloader(unittest.TestCase):
         head.return_value = self._head(200, len(self.VALID_M4A))
         get.return_value = self._get(200, [self.VALID_M4A])
 
-        self.assertTrue(self.downloader.download_file_now(request))
+        with self.assertLogs(self.logger, "INFO") as logs:
+            self.assertTrue(self.downloader.download_file_now(request))
 
         self.assertEqual(self.audio_path.read_bytes(), self.VALID_M4A)
         head.assert_called_once()
@@ -430,6 +431,34 @@ class TestDownloader(unittest.TestCase):
         self.assertIs(get.call_args.kwargs["stream"], True)
         response = get.return_value.__enter__.return_value
         response.iter_content.assert_called_once_with(chunk_size=65_536)
+        self.assertTrue(
+            any(
+                f"{request.video_id} ({self.audio_path.stat().st_size} bytes)"
+                in record.getMessage()
+                for record in logs.records
+            )
+        )
+
+    @patch("ytmusicfs.downloader.http_get")
+    @patch("ytmusicfs.downloader.http_head")
+    def test_full_download_restarts_when_transport_already_consumed_range(
+        self, head, get
+    ):
+        partial = self.VALID_M4A[:8]
+        self.audio_path.write_bytes(partial)
+        self.status_path.write_text("partial:141")
+        request = self._request()
+
+        def ignore_range(_url, **kwargs):
+            self.assertEqual(kwargs["headers"].pop("Range"), f"bytes={len(partial)}-")
+            return self._head(200, len(self.VALID_M4A))
+
+        head.side_effect = ignore_range
+        get.return_value = self._get(200, [self.VALID_M4A])
+
+        self.assertTrue(self.downloader.download_file_now(request))
+        self.assertEqual(self.audio_path.read_bytes(), self.VALID_M4A)
+        self.assertNotIn("Range", get.call_args.kwargs["headers"])
 
     @patch("ytmusicfs.downloader.http_get")
     def test_write_stream_reports_http_failure_without_writing(self, get):

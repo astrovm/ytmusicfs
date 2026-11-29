@@ -488,19 +488,35 @@ class TestCacheManager(unittest.TestCase):
         self.cache.set_directory_listing_with_attrs(
             "/playlists/Mix", {"a.m4a": FILE_ATTRS, "Sub": DIR_ATTRS}
         )
+        before = dict(self.cache.stats)
         self.assertTrue(self.cache.is_valid_path("/playlists/Mix/a.m4a"))
         self.assertTrue(self.cache.is_valid_path("/playlists/Mix/Sub"))
         self.assertEqual(self.cache.path_types["/playlists/Mix/a.m4a"], "file")
         self.assertEqual(self.cache.path_types["/playlists/Mix/Sub"], "directory")
+        self.assertEqual(self.cache.stats["hits"] - before["hits"], 2)
+        self.assertEqual(self.cache.stats["db_hits"], before["db_hits"])
 
     def test_is_valid_path_finds_child_in_persisted_listing(self):
         self.cache.set_directory_listing_with_attrs(
-            "/playlists/Mix", {"a.m4a": FILE_ATTRS}
+            "/playlists/Mix", {"a.m4a": FILE_ATTRS, "Sub": DIR_ATTRS}
         )
         self._forget_memory()
 
         self.assertTrue(self.cache.is_valid_path("/playlists/Mix/a.m4a"))
+        self.assertTrue(self.cache.is_valid_path("/playlists/Mix/Sub"))
+        self.assertEqual(self.cache.path_types["/playlists/Mix/a.m4a"], "file")
+        self.assertEqual(self.cache.path_types["/playlists/Mix/Sub"], "directory")
         self.assertGreaterEqual(self.cache.stats["db_hits"], 1)
+
+    def test_validity_never_uses_a_memory_listing_at_its_expiry_boundary(self):
+        directory = "/albums/Expired"
+        now = time.time()
+        self.cache.directory_listings_cache[directory] = {
+            "data": {"a.m4a": FILE_ATTRS},
+            "time": now - self.cache.cache_timeout,
+        }
+        with patch("ytmusicfs.cache.time.time", return_value=now):
+            self.assertFalse(self.cache.is_valid_path(f"{directory}/a.m4a"))
 
     def test_is_valid_path_falls_back_to_valid_files_when_listing_lacks_child(self):
         self.cache.set_directory_listing_with_attrs(
@@ -532,6 +548,19 @@ class TestCacheManager(unittest.TestCase):
 
         self.assertFalse(self.cache.is_valid_path("/nope/file"))
         self.assertEqual(self.cache.stats["hits"], hits + 1)
+
+    def test_negative_lookup_expires_after_sixty_seconds(self):
+        path = "/liked_songs/New.m4a"
+        start = 1000
+        with patch("ytmusicfs.cache.time.time", return_value=start):
+            self.assertFalse(self.cache.is_valid_path(path))
+            self._insert_raw(
+                f"exact_path:{path}", json.dumps({"data": True, "path": path})
+            )
+        with patch("ytmusicfs.cache.time.time", return_value=start + 59):
+            self.assertFalse(self.cache.is_valid_path(path))
+        with patch("ytmusicfs.cache.time.time", return_value=start + 60):
+            self.assertTrue(self.cache.is_valid_path(path))
 
     def test_is_valid_path_rejects_relative_path(self):
         self.assertFalse(self.cache.is_valid_path("relative"))
@@ -636,12 +665,18 @@ class TestCacheManager(unittest.TestCase):
 
     def test_get_directory_listing_returns_none_for_non_dict_data(self):
         self.cache.set("/odd_listing_with_attrs", [1, 2])
-        self.assertIsNone(self.cache.get_directory_listing_with_attrs("/odd"))
+        before = self.cache.stats["db_misses"]
+        for _ in range(2):
+            self.assertIsNone(self.cache.get_directory_listing_with_attrs("/odd"))
         self.assertNotIn("/odd", self.cache.directory_listings_cache)
+        self.assertEqual(self.cache.stats["db_misses"] - before, 2)
 
     def test_get_directory_listing_returns_none_when_database_errors(self):
+        before = self.cache.stats["db_misses"]
         with self._broken_db():
             self.assertIsNone(self.cache.get_directory_listing_with_attrs("/d"))
+            self.assertIsNone(self.cache.get_directory_listing_with_attrs("/e"))
+        self.assertEqual(self.cache.stats["db_misses"] - before, 2)
 
     # --- file attributes -----------------------------------------------------
 
@@ -1196,23 +1231,51 @@ class TestCacheManager(unittest.TestCase):
             "..": DIR_ATTRS,
             "track.m4a": FILE_ATTRS,
             "Disc": DIR_ATTRS,
+            "untyped.m4a": {"st_size": 1},
         }
-        start = 1000
+        start = 2 * self.cache.cache_timeout
         with patch("ytmusicfs.cache.time.time", return_value=start):
             self.cache.set_directory_listing_with_attrs(path, listing)
             self.assertEqual(self.cache.get_directory_listing_with_attrs(path), listing)
+            self.assertEqual(self.cache.get_directory_listing_with_attrs(path), listing)
+            self.assertEqual(self.cache.stats["hits"], 2)
             row = self.cache.conn.execute(
                 "SELECT metadata FROM cache_entries WHERE key = ?",
                 (self.cache.path_to_key(f"{path}_listing_with_attrs"),),
             ).fetchone()
             self.assertEqual(
                 json.loads(row[0]),
-                {"entries_count": 4, "cached_at": start, "path_length": len(path)},
+                {"entries_count": 5, "cached_at": start, "path_length": len(path)},
             )
-            for prefix, child in (("valid_dir:", "Disc"), ("exact_path:", "track.m4a")):
-                self.assertIs(self.cache.get(f"{prefix}{path}/{child}")["data"], True)
             self.assertEqual(
-                set(self.cache.attrs_cache), {f"{path}/Disc", f"{path}/track.m4a"}
+                self.cache.get(f"valid_dir:{path}"),
+                {
+                    "data": True,
+                    "time": start,
+                    "path": path,
+                },
+            )
+            for prefix, child in (
+                ("valid_dir:", "Disc"),
+                ("exact_path:", "track.m4a"),
+                ("exact_path:", "untyped.m4a"),
+            ):
+                child_path = f"{path}/{child}"
+                self.assertEqual(
+                    self.cache.get(f"{prefix}{child_path}"),
+                    {
+                        "data": True,
+                        "time": start,
+                        "path": child_path,
+                    },
+                )
+            self.assertEqual(
+                dict(self.cache.attrs_cache),
+                {
+                    f"{path}/{entry}": attrs
+                    for entry, attrs in listing.items()
+                    if entry not in {".", ".."}
+                },
             )
 
         self.cache.directory_listings_cache.clear()
@@ -1221,6 +1284,10 @@ class TestCacheManager(unittest.TestCase):
             return_value=start + self.cache.cache_timeout - 1,
         ):
             self.assertEqual(self.cache.get_directory_listing_with_attrs(path), listing)
+            self.assertEqual(self.cache.get_directory_listing_with_attrs(path), listing)
+            self.cache.directory_listings_cache.clear()
+            self.assertEqual(self.cache.get_directory_listing_with_attrs(path), listing)
+            self.assertEqual(self.cache.stats["db_hits"], 2)
         with patch(
             "ytmusicfs.cache.time.time", return_value=start + self.cache.cache_timeout
         ):

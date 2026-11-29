@@ -326,8 +326,7 @@ class ContentFetcher:
             self.logger.error("Missing playlist ID for %s", path)
             return []
 
-        # A successful album fetch assigns the count before refresh reads it.
-        expected_total: int | None = None  # pragma: no mutate
+        expected_total: int | None = None
 
         def fetch_tracks(lim: int) -> list[dict[str, Any]]:
             nonlocal expected_total

@@ -1518,6 +1518,9 @@ class TestFileHandler(unittest.TestCase):
 
         self.assertEqual(data, b"repaired_audio")
         callback.assert_called_once_with(video_id, path)
+        self.cache.mark_unavailable_track.assert_called_once_with(
+            video_id, path, "ERROR: [youtube] dead123: Video unavailable"
+        )
         self.assertEqual(
             self.yt_dlp_utils.extract_stream_url_async.call_args_list,
             [call(video_id, "brave"), call(new_video_id, "brave")],
@@ -1600,6 +1603,10 @@ class TestFileHandler(unittest.TestCase):
             self.file_handler.read(path, size=1024, offset=0, fh=fh)
 
         self.assertEqual(context.exception.errno, errno.ENOENT)
+        self.assertEqual(
+            context.exception.__cause__.strerror,
+            "ERROR: [youtube] new456: Video unavailable",
+        )
 
 
 class _RealFileHandlerMixin:
@@ -1772,7 +1779,94 @@ class TestFileHandlerStreamInfo(_RealFileHandlerMixin, unittest.TestCase):
             self.handler._get_stream_info("vid")
 
         self.assertEqual(context.exception.errno, errno.EIO)
+        self.assertEqual(context.exception.strerror, "Invalid stream extraction result")
         self.record_stat.assert_called_with("stream_extractions")
+
+    def test_failed_extraction_retains_diagnostic_but_allows_a_new_handle_to_retry(
+        self,
+    ):
+        path = "/liked_songs/Track.m4a"
+        first = self.handler.open(path, "vid")
+        failed = Future()
+        failed.set_exception(OSError(errno.EIO, "extractor offline"))
+        self.yt_dlp.extract_stream_url_async.side_effect = [
+            failed,
+            self._stream_result(),
+        ]
+
+        for _ in range(2):
+            with self.assertRaises(OSError) as error:
+                self.handler.read(path, 4, 0, first)
+            self.assertEqual(
+                (error.exception.errno, error.exception.strerror),
+                (errno.EIO, "extractor offline"),
+            )
+        self.yt_dlp.extract_stream_url_async.assert_called_once_with("vid", "brave")
+        self.assertNotIn("vid", self.handler.futures)
+
+        reopened = self.handler.open(path, "vid")
+        with patch.object(self.handler, "_stream_content", return_value=b"song"):
+            self.assertEqual(self.handler.read(path, 4, 0, reopened), b"song")
+
+    def test_extraction_preserves_a_specific_non_http_error_number(self):
+        path = "/liked_songs/Track.m4a"
+        handle = self.handler.open(path, "vid")
+        failed = Future()
+        failed.set_exception(PermissionError(errno.EACCES, "profile unavailable"))
+        self.yt_dlp.extract_stream_url_async.return_value = failed
+
+        with self.assertRaises(OSError) as error:
+            self.handler.read(path, 4, 0, handle)
+
+        self.assertEqual(error.exception.errno, errno.EACCES)
+        self.assertNotIn("vid", self.handler.futures)
+
+    def test_extraction_with_no_error_details_provides_an_eio_message(self):
+        self.yt_dlp.extract_stream_url_async.return_value = self._stream_result(
+            status="error"
+        )
+        with self.assertRaises(OSError) as error:
+            self.handler._extract_and_apply_stream("vid", {"video_id": "vid"})
+
+        self.assertEqual(
+            (error.exception.errno, error.exception.strerror),
+            (errno.EIO, "Stream extraction failed"),
+        )
+
+    def test_stream_cookie_diagnostics_report_the_header_without_leaking_values(
+        self,
+    ):
+        for name, value, has_cookie_header in (
+            ("Cookie", "SAPISID=fixture-secret", True),
+            ("cookie", "SAPISID=fixture-secret", True),
+            ("Cookie", "", True),
+            ("X-Other", "value", False),
+        ):
+            with self.subTest(name=name, has_cookie_header=has_cookie_header):
+                info = {"video_id": "fixture-video"}
+                result = {
+                    "stream_url": "https://example.com/a",
+                    "format_id": "140",
+                    "http_headers": {name: value},
+                }
+                with (
+                    self.assertLogs("test", level="DEBUG") as logs,
+                    patch.object(
+                        self.handler,
+                        "_summarize_auth",
+                        wraps=self.handler._summarize_auth,
+                    ) as summarize,
+                ):
+                    self.handler._apply_stream_info(info, result)
+
+                summarize.assert_called_once_with(info["headers"], info["cookies"])
+                messages = [record.getMessage() for record in logs.records]
+                self.assertTrue(
+                    any("140 for fixture-video" in line for line in messages)
+                )
+                previews = [line for line in messages if "cookie: <redacted>" in line]
+                self.assertEqual(len(previews), int(has_cookie_header))
+                self.assertNotIn("fixture-secret", "\n".join(messages))
 
     def test_apply_stream_info_refuses_fallback_after_preferred_format(self):
         file_info = {"video_id": "vid", "format_id": "141"}
@@ -1783,6 +1877,8 @@ class TestFileHandlerStreamInfo(_RealFileHandlerMixin, unittest.TestCase):
             )
 
         self.assertEqual(context.exception.errno, errno.EIO)
+        self.assertIn("140", context.exception.strerror)
+        self.assertIn("cached preferred ranges", context.exception.strerror)
         self.assertEqual(file_info["format_id"], "141")
 
     def test_extract_stream_stores_integer_duration(self):
@@ -1795,6 +1891,7 @@ class TestFileHandlerStreamInfo(_RealFileHandlerMixin, unittest.TestCase):
 
         self.cache.set_durations_batch.assert_called_once_with({"vid": 215})
         self.assertEqual(file_info["stream_url"], "https://example.com/new.m4a")
+        self.assertIs(file_info["stream_extracted"], True)
 
     def test_expired_stream_info_is_discarded(self):
         self.handler.stream_info_cache["vid"] = {
