@@ -115,13 +115,12 @@ class TestThreadManager:
         def fail():
             raise ValueError("task broke")
 
+        pool = manager.get_pool("io")
         future = manager.submit_task("io", fail)
 
         with pytest.raises(ValueError, match="task broke"):
             future.result(timeout=1)
-        deadline = time.monotonic() + 1
-        while manager.get_active_tasks() and time.monotonic() < deadline:
-            time.sleep(0.001)
+        pool.shutdown(wait=True)
         manager.logger.error.assert_called_once()
         assert "task broke" in manager.logger.error.call_args.args[0]
 
@@ -211,6 +210,133 @@ class TestThreadManager:
             assert manager.shutdown(wait=True, timeout=1.0) is True
 
         sleep.assert_not_called()
+
+    @pytest.mark.parametrize("release_before_deadline", [False, True])
+    def test_finite_shutdown_waits_for_directly_submitted_work(
+        self, manager, release_before_deadline
+    ):
+        pool = manager.get_pool("io")
+        started = threading.Event()
+        release = threading.Event()
+        completed = threading.Event()
+
+        def work():
+            started.set()
+            return release.wait(5)
+
+        future = pool.submit(work)
+        future.add_done_callback(lambda _: completed.set())
+        now = 100.0
+        timeout = 0.03125
+
+        def advance_clock(seconds):
+            nonlocal now
+            assert 0 < seconds <= timeout
+            if release_before_deadline:
+                release.set()
+                assert future.result(timeout=5)
+                assert completed.wait(5)
+                now += seconds / 2
+            else:
+                now += seconds
+
+        try:
+            assert started.wait(5)
+            with (
+                patch(
+                    "ytmusicfs.thread_manager.time.monotonic", side_effect=lambda: now
+                ),
+                patch(
+                    "ytmusicfs.thread_manager.time.sleep", side_effect=advance_clock
+                ) as sleep,
+            ):
+                assert (
+                    manager.shutdown(wait=True, timeout=timeout)
+                    is release_before_deadline
+                )
+
+            sleep.assert_called_once_with(timeout)
+            if not release_before_deadline:
+                assert not future.done()
+                assert manager.shutdown(timeout=0) is False
+        finally:
+            release.set()
+            future.result(timeout=5)
+            assert completed.wait(5)
+
+        assert manager.shutdown(timeout=0) is True
+
+    def test_finite_shutdown_waits_for_work_in_a_replaced_pool(self, manager):
+        original = manager.get_pool("io")
+        release = threading.Event()
+        completed = threading.Event()
+        future = original.submit(release.wait, 5)
+        future.add_done_callback(lambda _: completed.set())
+
+        try:
+            original.shutdown(wait=False)
+            assert manager.get_pool("io") is not original
+            assert manager.shutdown(timeout=0) is False
+        finally:
+            release.set()
+            assert future.result(timeout=5)
+            assert completed.wait(5)
+
+        assert manager.shutdown(timeout=0) is True
+
+    def test_cancelling_queued_work_leaves_only_the_running_task(self, manager, caplog):
+        pool = manager.get_pool("single", max_workers=1)
+        started = threading.Event()
+        release = threading.Event()
+
+        def hold_worker():
+            started.set()
+            return release.wait(5)
+
+        running = pool.submit(hold_worker)
+        queued_job = Mock()
+        try:
+            assert started.wait(5)
+            queued = manager.submit_task("single", queued_job)
+            assert manager.get_active_tasks() == 2
+            pool.shutdown(wait=False, cancel_futures=True)
+            assert queued.cancelled()
+            assert manager.get_active_tasks() == 1
+            assert manager.shutdown(timeout=0) is False
+            queued_job.assert_not_called()
+            assert not caplog.records
+        finally:
+            release.set()
+            assert running.result(timeout=5)
+            pool.shutdown()
+
+        assert manager.shutdown(timeout=0) is True
+
+    def test_rejected_direct_submission_does_not_leave_active_work(self, manager):
+        pool = manager.get_pool("io")
+        pool.shutdown()
+
+        with pytest.raises(RuntimeError):
+            pool.submit(lambda: None)
+
+        assert manager.get_active_tasks() == 0
+        assert manager.shutdown(timeout=0) is True
+
+    def test_shutdown_stops_admission_on_already_borrowed_executors(self, manager):
+        first = manager.get_pool("io")
+        borrowed = manager.get_pool("api")
+        original_shutdown = first.shutdown
+        task = Mock()
+
+        def close_first(*, wait):
+            with pytest.raises(RuntimeError, match=r"(?i)\bshut down\b"):
+                borrowed.submit(task)
+            original_shutdown(wait=wait)
+
+        with patch.object(first, "shutdown", side_effect=close_first):
+            assert manager.shutdown(timeout=0) is True
+
+        task.assert_not_called()
 
     def test_shutdown_rejects_new_work_after_observing_an_idle_pool(self, manager):
         pool = manager.get_pool("io")

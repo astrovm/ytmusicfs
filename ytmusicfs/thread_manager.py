@@ -13,6 +13,47 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
+class _PoolWork:
+    """Admission and task count shared by all of a manager's executors."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.closed = False
+        self.count = 0
+
+    def reserve(self) -> None:
+        with self.lock:
+            if self.closed:
+                raise RuntimeError("ThreadManager is shut down")
+            self.count += 1
+
+    def release(self, _finished: Future[Any] | None) -> None:
+        with self.lock:
+            self.count -= 1
+
+
+class _TrackedExecutor(ThreadPoolExecutor):
+    def __init__(
+        self, work: _PoolWork, max_workers: int, thread_name_prefix: str
+    ) -> None:
+        super().__init__(max_workers=max_workers, thread_name_prefix=thread_name_prefix)
+        self._work = work
+
+    def submit[**P, T](
+        self, fn: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
+    ) -> Future[T]:
+        # Reserve before submitting. Do not hold our lock while calling the
+        # executor: cancelling queued futures can run callbacks under its lock.
+        self._work.reserve()
+        try:
+            future = super().submit(fn, *args, **kwargs)
+        except BaseException:
+            self._work.release(None)
+            raise
+        future.add_done_callback(self._work.release)
+        return future
+
+
 class ThreadManager:
     """
     Centralized manager for thread pools and thread synchronization.
@@ -40,9 +81,7 @@ class ThreadManager:
         }
 
         self._pools_lock = threading.RLock()
-        self._shutdown = False
-        self._active_tasks = 0
-        self._active_tasks_lock = threading.RLock()
+        self._work = _PoolWork()
 
         for pool_name, (max_workers, prefix) in self._default_configs.items():
             self.get_pool(
@@ -71,7 +110,7 @@ class ThreadManager:
             The requested ThreadPoolExecutor instance.
         """
         with self._pools_lock:
-            if self._shutdown:
+            if self.is_shutdown():
                 raise RuntimeError("ThreadManager is shut down")
             if pool_name in self._pools and not self._pools[pool_name]._shutdown:
                 return self._pools[pool_name]
@@ -85,10 +124,7 @@ class ThreadManager:
             self.logger.debug(
                 "Creating thread pool '%s' with %d workers", pool_name, worker_count
             )
-            pool = ThreadPoolExecutor(
-                max_workers=worker_count,
-                thread_name_prefix=prefix,
-            )
+            pool = _TrackedExecutor(self._work, worker_count, prefix)
             self._pools[pool_name] = pool
             return pool
 
@@ -107,19 +143,7 @@ class ThreadManager:
         Returns:
             Future object representing the submitted task.
         """
-        with self._pools_lock:
-            pool = self.get_pool(pool_name)
-            with self._active_tasks_lock:
-                self._active_tasks += 1
-
-            try:
-                future = pool.submit(fn, *args, **kwargs)
-            except BaseException:
-                # A rejected task must not count as active.
-                with self._active_tasks_lock:
-                    self._active_tasks -= 1
-                raise
-
+        future = self.get_pool(pool_name).submit(fn, *args, **kwargs)
         future.add_done_callback(self._task_done_callback)
         return future
 
@@ -130,11 +154,8 @@ class ThreadManager:
         Args:
             future: The completed Future object.
         """
-        with self._active_tasks_lock:
-            self._active_tasks -= 1
-
-        if future.exception():
-            self.logger.error(f"Task failed with exception: {future.exception()}")
+        if not future.cancelled() and (error := future.exception()):
+            self.logger.error(f"Task failed with exception: {error}")
 
     def create_lock(self) -> threading.RLock:
         """
@@ -147,7 +168,7 @@ class ThreadManager:
 
     def is_shutdown(self) -> bool:
         """Return whether shutdown has started."""
-        return self._shutdown
+        return self._work.closed
 
     def shutdown(self, wait: bool = True, timeout: float | None = None) -> bool:
         """
@@ -161,10 +182,8 @@ class ThreadManager:
         Returns:
             True if shutdown was clean, False if there were still active tasks.
         """
-        with self._pools_lock:
-            if self._shutdown:
-                return True
-            self._shutdown = True
+        with self._pools_lock, self._work.lock:
+            self._work.closed = True
             pools = tuple(self._pools.items())
 
         self.logger.info(
@@ -182,18 +201,18 @@ class ThreadManager:
             except Exception as e:
                 self.logger.error(f"Error shutting down '{pool_name}' pool: {e}")
 
+        active_tasks = self.get_active_tasks()
         if deadline is not None:
-            while self.get_active_tasks():
+            while active_tasks:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
                 time.sleep(min(0.1, remaining))
+                active_tasks = self.get_active_tasks()
 
-        clean_shutdown = self.get_active_tasks() == 0
+        clean_shutdown = active_tasks == 0
         if not clean_shutdown:
-            self.logger.warning(
-                f"Shutdown with {self._active_tasks} tasks still active"
-            )
+            self.logger.warning(f"Shutdown with {active_tasks} tasks still active")
         else:
             self.logger.info("All thread pools shut down cleanly")
 
@@ -206,13 +225,13 @@ class ThreadManager:
         Returns:
             The number of active tasks.
         """
-        with self._active_tasks_lock:
-            return self._active_tasks
+        with self._work.lock:
+            return self._work.count
 
     def __del__(self) -> None:
         """
         Ensure thread pools are shut down when the manager is deleted.
         """
-        if not self._shutdown:
-            with suppress(Exception):
+        with suppress(Exception):
+            if not self.is_shutdown():
                 self.shutdown(wait=False)
