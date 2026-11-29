@@ -1010,13 +1010,14 @@ class TestServiceCommandHandler:
             }
         )
 
+    @pytest.mark.usefixtures("ascii_default_text_files")
     @pytest.mark.parametrize("on_path", [True, False])
     def test_service_install_writes_user_unit(
         self, tmp_path, service_file, monkeypatch, capsys, on_path
     ):
         self._save_mount_settings(tmp_path)
         args = argparse.Namespace(service_action="install", debug=False)
-        executable = "/usr/bin/ytmusicfs" if on_path else "/custom/bin/ytmusicfs"
+        executable = "/usr/bin/ytmusicfs" if on_path else "/custom/música/ytmusicfs"
         monkeypatch.setattr(sys, "argv", [executable, "service", "install"])
         if not on_path:
             service_file.parent.mkdir(parents=True)
@@ -1167,6 +1168,7 @@ class TestMain:
             (["repair"], "RepairCommandHandler", {}),
             (["cache", "stats"], "CacheCommandHandler", {"cache_action": "stats"}),
             (["cache", "clear"], "CacheCommandHandler", {"cache_action": "clear"}),
+            (["cache", "refresh"], "CacheCommandHandler", {"cache_action": "refresh"}),
             (["logs"], "LogsCommandHandler", {"tail": 50, "skip_log_file": True}),
             *[
                 (
@@ -1199,6 +1201,75 @@ class TestMain:
         setup.assert_called_once_with(args)
         handler.return_value.execute.assert_called_once_with()
 
+    @pytest.mark.parametrize(
+        "command", ["mount", "unmount", "status", "config", "doctor", "repair", "cache"]
+    )
+    @pytest.mark.parametrize(
+        ("cache_flag", "debug_flag"), [("-c", "-d"), ("--cache-dir", "--debug")]
+    )
+    def test_shared_parser_flags_reach_the_command(
+        self, command, cache_flag, debug_flag
+    ):
+        nested = {"config": ["show"], "cache": ["stats"]}.get(command, [])
+        parser = cli.build_parser()
+        default = parser.parse_args([command, *nested])
+        assert default.cache_dir is None
+        assert default.debug is False
+
+        parsed = parser.parse_args(
+            [command, cache_flag, "/cache path", debug_flag, *nested]
+        )
+        assert parsed.cache_dir == "/cache path"
+        assert parsed.debug is True
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            ["config", "show"],
+            ["config", "set", "browser", "brave"],
+            ["cache", "stats"],
+            ["cache", "refresh"],
+            ["cache", "clear"],
+        ],
+    )
+    def test_nested_parser_can_override_parent_flags(self, command):
+        parent, subcommand, *positionals = command
+        parsed = cli.build_parser().parse_args(
+            [
+                parent,
+                "-c",
+                "/parent-cache",
+                subcommand,
+                "-c",
+                "/child-cache",
+                "-d",
+                *positionals,
+            ]
+        )
+
+        assert parsed.cache_dir == "/child-cache"
+        assert parsed.debug is True
+
+    @pytest.mark.parametrize("command", ["--debug", "-d"])
+    def test_service_inherits_parent_debug_option(self, command):
+        parsed = cli.build_parser().parse_args(["service", command, "start"])
+        assert parsed.debug is True
+
+    def test_mount_accepts_long_option_names(self):
+        parsed = cli.build_parser().parse_args(
+            [
+                "mount",
+                "--mount-point",
+                "/my music",
+                "--browser",
+                "brave",
+                "-f",
+            ]
+        )
+        assert parsed.mount_point == "/my music"
+        assert parsed.browser == "brave"
+        assert parsed.foreground is True
+
     @pytest.mark.parametrize("command", [[], ["config"], ["cache"], ["service"]])
     def test_parser_requires_command_at_each_level(self, command, capsys):
         with pytest.raises(SystemExit) as error:
@@ -1225,7 +1296,7 @@ class TestMain:
         assert capsys.readouterr().out.strip() == f"YTMusicFS {__version__}"
 
     def test_logs_replaces_damaged_utf8_without_losing_recent_lines(
-        self, tmp_path, monkeypatch, capsys
+        self, tmp_path, monkeypatch, capsys, ascii_default_text_files
     ):
         log_file = tmp_path / "damaged.log"
         log_file.write_bytes(b"old\ntrend \xc3\xa9\npartial\xff\n")

@@ -604,13 +604,16 @@ class TestCacheManager(unittest.TestCase):
 
     def test_get_file_attrs_from_parent_dir_prefers_attrs_cache(self):
         self.cache.attrs_cache["/a/b"] = {"st_size": 5}
-        self.assertEqual(
-            self.cache.get_file_attrs_from_parent_dir("/a/b"), {"st_size": 5}
-        )
+        for _ in range(2):
+            self.assertEqual(
+                self.cache.get_file_attrs_from_parent_dir("/a/b"), {"st_size": 5}
+            )
+        self.assertEqual(self.cache.get_cache_stats()["hits"], 2)
 
     def test_get_file_attrs_from_parent_dir_returns_none_without_parent(self):
         self.assertIsNone(self.cache.get_file_attrs_from_parent_dir("song.m4a"))
         self.assertIsNone(self.cache.get_file_attrs_from_parent_dir("/"))
+        self.assertEqual(self.cache.get_cache_stats()["misses"], 2)
 
     def test_get_file_attrs_from_parent_dir_returns_none_for_file_without_listing(self):
         path = "/liked_songs/song.m4a"
@@ -618,9 +621,23 @@ class TestCacheManager(unittest.TestCase):
         self.assertIsNone(self.cache.get_file_attrs_from_parent_dir(path))
 
     def test_get_file_attrs_from_parent_dir_builds_registry_directory_attrs(self):
-        self.cache.mark_valid("/playlists/Mix", is_directory=True)
-        attrs = self.cache.get_file_attrs_from_parent_dir("/playlists/Mix")
-        self.assertTrue(stat.S_ISDIR(attrs["st_mode"]))
+        for folder in ("/playlists/Mix", "/albums/Record"):
+            with self.subTest(folder=folder):
+                self.cache.mark_valid(folder, is_directory=True)
+                with patch("ytmusicfs.cache.time.time", return_value=1234):
+                    attrs = self.cache.get_file_attrs_from_parent_dir(folder)
+                self.assertEqual(
+                    attrs,
+                    {
+                        "st_mode": stat.S_IFDIR | 0o555,
+                        "st_nlink": 2,
+                        "st_size": 4096,
+                        "st_ctime": 1234,
+                        "st_mtime": 1234,
+                        "st_atime": 1234,
+                    },
+                )
+                self.assertEqual(self.cache.attrs_cache[folder], attrs)
 
     def test_get_file_attrs_from_parent_dir_rejects_unknown_registry_entry(self):
         self.assertIsNone(self.cache.get_file_attrs_from_parent_dir("/albums/Ghost"))
@@ -629,9 +646,22 @@ class TestCacheManager(unittest.TestCase):
         self.cache.set_directory_listing_with_attrs("/playlists", {"Mix": DIR_ATTRS})
         self.cache.mark_valid("/playlists/Mix/song.m4a", is_directory=False)
 
-        attrs = self.cache.get_file_attrs_from_parent_dir("/playlists/Mix/song.m4a")
+        path = "/playlists/Mix/song.m4a"
+        with patch("ytmusicfs.cache.time.time", return_value=1234):
+            attrs = self.cache.get_file_attrs_from_parent_dir(path)
 
-        self.assertTrue(stat.S_ISREG(attrs["st_mode"]))
+        self.assertEqual(
+            attrs,
+            {
+                "st_mode": stat.S_IFREG | 0o444,
+                "st_nlink": 1,
+                "st_size": 0,
+                "st_ctime": 1234,
+                "st_mtime": 1234,
+                "st_atime": 1234,
+            },
+        )
+        self.assertEqual(self.cache.attrs_cache[path], attrs)
 
     def test_get_file_attrs_from_parent_dir_infers_directory_from_grandparent(self):
         self.cache.set_directory_listing_with_attrs("/playlists", {"Mix": DIR_ATTRS})
@@ -909,11 +939,12 @@ class TestCacheManager(unittest.TestCase):
 
     def test_record_repair_trigger_writes_json_file(self):
         repairs = [{"old_video_id": "old1", "path": "/liked_songs/a.m4a"}]
-        self.cache.record_repair_trigger(repairs)
+        with patch("ytmusicfs.cache.time.time", return_value=1729):
+            self.cache.record_repair_trigger(repairs)
         data = json.loads(
             (self.cache_dir / ".repair_trigger").read_text(encoding="utf-8")
         )
-        self.assertEqual(data["repairs"], repairs)
+        self.assertEqual(data, {"timestamp": 1729, "repairs": repairs})
 
     def test_record_repair_trigger_ignores_empty_repairs(self):
         self.cache.record_repair_trigger([])
@@ -969,11 +1000,14 @@ class TestCacheManager(unittest.TestCase):
         self.cache.set_directory_listing_with_attrs(parent, {"song.m4a": FILE_ATTRS})
         self.cache.mark_unavailable_track("old1", path, "gone")
         self.cache.mark_valid(path, is_directory=False)
+        self.cache.set_directory_listing_with_attrs(parent, {"song.m4a": FILE_ATTRS})
         self.cache.set(f"video_id:{path}", "old1")
         self.cache.set(f"{parent}_listing", ["song.m4a"])
         self.cache.hotcache[f"hotcache:{parent}_processed"] = {"data": []}
 
-        self.cache.invalidate_repaired_paths([{"old_video_id": "old1", "path": path}])
+        self.cache.invalidate_repaired_paths(
+            [{}, {"old_video_id": "old1", "path": path}]
+        )
 
         self.assertNotIn("old1", self.cache.unavailable_video_ids)
         self.assertNotIn(path, self.cache.unavailable_paths)
@@ -1248,11 +1282,26 @@ class TestCacheManagerHotPaths(unittest.TestCase):
         attrs = self.cache.get_file_attrs_from_parent_dir("/liked_songs/a.m4a")
         self.assertEqual(attrs["st_size"], 999)
         self.assertEqual(attrs["videoId"], "vid_a")
+        self.assertEqual(
+            self.cache.get_directory_listing_with_attrs("/liked_songs")["a.m4a"], attrs
+        )
         self.cache.directory_listings_cache.clear()
         self.cache.hotcache.clear()
         persisted = self.cache.get_directory_listing_with_attrs("/liked_songs")
         self.assertEqual(persisted["a.m4a"]["st_size"], 999)
         self.assertEqual(persisted["a.m4a"]["videoId"], "vid_a")
+
+    def test_updating_a_file_not_yet_in_a_cached_listing_adds_it(self):
+        parent = "/liked_songs"
+        self.cache.set_directory_listing_with_attrs(parent, {"first.m4a": FILE_ATTRS})
+        path = f"{parent}/new.m4a"
+        self.cache.update_file_attrs_in_parent_dir(path, FILE_ATTRS)
+
+        self.assertEqual(self.cache.get_file_attrs_from_parent_dir(path), FILE_ATTRS)
+        self.assertEqual(
+            self.cache.get_directory_listing_with_attrs(parent),
+            {"first.m4a": FILE_ATTRS, "new.m4a": FILE_ATTRS},
+        )
 
 
 if __name__ == "__main__":

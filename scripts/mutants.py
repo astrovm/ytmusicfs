@@ -13,7 +13,7 @@ of the source a change is on. So this script:
 3. works out each mutant's source line by diffing its function against the unchanged
    copy mutmut writes next to it in mutants/;
 4. keeps only the mutants on the picked lines, and lists what lived by file and line.
-   CLI help copy does not count, but changes to parser behavior do.
+   CLI help copy and case changes to unquoted SQLite statements do not count.
 
 Only what the coverage gate counts (``[tool.coverage.run]`` in pyproject.toml) is
 changed, and mutmut only changes code inside functions and methods. --out also writes
@@ -88,6 +88,7 @@ class Located:
     old: str
     new: str
     cli_help_only: bool = False
+    sqlite_case_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -315,7 +316,44 @@ def _cli_help_free_shape(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     return ast.dump(WithoutCliHelp().visit(normalized))
 
 
-def locate(source: str, mutated: str, *, is_cli: bool = False) -> dict[str, Located]:
+class NormalizeSQLiteCase(ast.NodeTransformer):
+    """Normalize literal cache SQL without changing quoted values or parameters."""
+
+    def visit_Call(self, node: ast.Call) -> ast.Call:
+        self.generic_visit(node)
+        func = node.func
+        if not isinstance(func, ast.Attribute) or func.attr not in {
+            "execute",
+            "executemany",
+        }:
+            return node
+        if ast.unparse(func.value) not in {"self.conn", "cursor"} or not node.args:
+            return node
+        sql = node.args[0]
+        if (
+            isinstance(sql, ast.Constant)
+            and isinstance(sql.value, str)
+            and sql.value.isascii()
+            # Quotes can hold values, and named parameters are case-sensitive.
+            and all(
+                mark not in sql.value
+                for mark in ("'", '"', "`", "[", "]", ":", "@", "$")
+            )
+            and "as" not in sql.value.lower().split()
+        ):
+            sql.value = sql.value.lower()
+        return node
+
+
+def _sqlite_case_free_shape(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    normalized = copy.deepcopy(node)
+    normalized.name = ""
+    return ast.dump(NormalizeSQLiteCase().visit(normalized))
+
+
+def locate(
+    source: str, mutated: str, *, is_cli: bool = False, is_sqlite_cache: bool = False
+) -> dict[str, Located]:
     """For each mutant function in `mutated` (the file mutmut wrote), the lines of
     `source` it changed. The unchanged copy mutmut keeps next to each mutant is the
     original function verbatim, so diffing the two shows the change."""
@@ -333,12 +371,18 @@ def locate(source: str, mutated: str, *, is_cli: bool = False) -> dict[str, Loca
         size = (origin.end_lineno or origin.lineno) - origin.lineno + 1
         before_lines, after_lines = _lines_of(lines, original), _lines_of(lines, node)
         change = _where(origin.lineno, before_lines, after_lines, size)
-        if is_cli and before_lines != after_lines:
+        if (is_cli or is_sqlite_cache) and before_lines != after_lines:
+            shape = _cli_help_free_shape if is_cli else _sqlite_case_free_shape
             if base not in original_shapes:
-                original_shapes[base] = _cli_help_free_shape(original)
-            if _cli_help_free_shape(node) == original_shapes[base]:
+                original_shapes[base] = shape(original)
+            if shape(node) == original_shapes[base]:
                 change = Located(
-                    change.first, change.last, change.old, change.new, True
+                    change.first,
+                    change.last,
+                    change.old,
+                    change.new,
+                    cli_help_only=is_cli,
+                    sqlite_case_only=is_sqlite_cache,
                 )
         found[name] = change
     return found
@@ -349,7 +393,10 @@ def collect(root: Path, file: str) -> list[Mutant]:
     meta = json.loads((root / MUTANTS_DIR / f"{file}.meta").read_text("utf-8"))
     mutated = (root / MUTANTS_DIR / file).read_text("utf-8")
     where = locate(
-        (root / file).read_text("utf-8"), mutated, is_cli=file == "ytmusicfs/cli.py"
+        (root / file).read_text("utf-8"),
+        mutated,
+        is_cli=file == "ytmusicfs/cli.py",
+        is_sqlite_cache=file == "ytmusicfs/cache.py",
     )
     return [
         Mutant(file, key, code, where[key.rpartition(".")[2]])
@@ -380,7 +427,11 @@ def lived(mutants: Sequence[Mutant]) -> tuple[list[str], int]:
     """What no test caught, "ytmusicfs/a.py:12  survived: x < 3 -> x <= 3", by file
     and line, and how many mutants there were (skipped ones don't count)."""
     counted = [
-        m for m in mutants if m.code not in SKIPPED_CODES and not m.where.cli_help_only
+        m
+        for m in mutants
+        if m.code not in SKIPPED_CODES
+        and not m.where.cli_help_only
+        and not m.where.sqlite_case_only
     ]
     left = sorted(
         (m for m in counted if m.code not in CAUGHT_CODES),

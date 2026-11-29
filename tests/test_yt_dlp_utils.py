@@ -199,10 +199,12 @@ class TestYTDLPUtils(unittest.TestCase):
             "format_id": "141",
         }
 
+        initial_stream = self._ydl(first_info)
+        retry_stream = self._ydl(second_info)
         mock_youtube_dl.return_value.__enter__.side_effect = [
             self._ydl(),
-            self._ydl(first_info),
-            self._ydl(second_info),
+            initial_stream,
+            retry_stream,
         ]
 
         utils = self._utils()
@@ -211,6 +213,13 @@ class TestYTDLPUtils(unittest.TestCase):
         self.assertEqual(result["stream_url"], "https://example.com/high.m4a")
         self.assertEqual(result["format_id"], "141")
         self.assertEqual(mock_youtube_dl.call_count, 3)
+        initial_stream.extract_info.assert_called_once_with(
+            "https://music.youtube.com/watch?v=abc123", download=False
+        )
+        retry_stream.extract_info.assert_called_once_with(
+            "https://music.youtube.com/watch?v=abc123", download=False
+        )
+        self.assertIs(utils._preferred_format_seen, True)
 
         first_opts = mock_youtube_dl.call_args_list[1].args[0]
         retry_opts = mock_youtube_dl.call_args_list[2].args[0]
@@ -654,6 +663,47 @@ class TestYTDLPUtils(unittest.TestCase):
 
         utils._browser_cookie_files["brave"] = "/nonexistent/cookies.txt"
         self.assertIsNone(utils._retry_stream_url_with_cached_cookies("v", "brave"))
+        self.assertFalse(
+            utils._should_retry_with_cookiefile({"format_id": "140"}, "brave")
+        )
+
+    @patch("ytmusicfs.yt_dlp_utils.YoutubeDL")
+    def test_equal_partial_playlist_results_keep_first_selection_and_its_count(
+        self, mock_youtube_dl
+    ):
+        entries = [
+            self._ydl({"entries": [{"id": value}], "playlist_count": count})
+            for value, count in [
+                ("first", 10),
+                ("later", 20),
+                ("again", 30),
+                ("last", 40),
+            ]
+        ]
+        mock_youtube_dl.return_value.__enter__.side_effect = [self._ydl(), *entries]
+        utils = self._utils()
+
+        self.assertEqual(
+            utils.extract_playlist_content("PLpartial", 50, "brave"), [{"id": "first"}]
+        )
+        self.assertEqual(utils.get_last_playlist_total_count("PLpartial"), 10)
+        for result in entries:
+            result.extract_info.assert_called_once_with(
+                "https://music.youtube.com/playlist?list=PLpartial", download=False
+            )
+
+    @patch("ytmusicfs.yt_dlp_utils.YoutubeDL")
+    def test_album_returns_after_reaching_ninety_five_percent(self, mock_youtube_dl):
+        tracks = [{"id": str(i)} for i in range(19)]
+        mock_youtube_dl.return_value.__enter__.side_effect = [
+            self._ydl(),
+            self._ydl({}),
+            self._ydl({"entries": tracks, "playlist_count": 20}),
+        ]
+        self.assertEqual(
+            self._utils().extract_playlist_content("MPREb_album", 30, "brave"), tracks
+        )
+        self.assertEqual(mock_youtube_dl.call_count, 3)
 
     def test_stream_result_from_info_normalizes_fields(self):
         utils = self._utils()

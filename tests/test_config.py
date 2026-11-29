@@ -92,7 +92,7 @@ class TestConfigManager:
         assert config.load_mount_state() == {}
         config.logger.warning.assert_called_once()
 
-    def test_load_reads_unescaped_utf8_paths(self, config):
+    def test_load_reads_unescaped_utf8_paths(self, config, ascii_default_text_files):
         config.mount_state_file.write_bytes('{"mount_point": "/música"}'.encode())
 
         assert config.load_mount_state() == {"mount_point": "/música"}

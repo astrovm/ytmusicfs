@@ -156,24 +156,28 @@ class TestSanitizeCookies:
 
 
 class TestHttpSession:
-    def test_http_session_is_reused_within_a_thread(self):
+    def test_http_session_is_reused_within_a_thread(self, monkeypatch):
+        monkeypatch.setattr(http_utils, "_session_local", threading.local())
         assert http_session() is http_session()
 
     def test_http_session_is_separate_per_thread(self):
         other = []
         thread = threading.Thread(target=lambda: other.append(http_session()))
         thread.start()
-        thread.join()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
 
         assert other[0] is not http_session()
         other[0].close()
 
-    def test_http_session_rejects_response_cookies(self):
+    def test_http_session_rejects_response_cookies(self, monkeypatch):
+        monkeypatch.setattr(http_utils, "_session_local", threading.local())
         session = http_session()
 
         assert session.cookies.get_policy().allowed_domains() == ()
 
-    def test_http_and_https_share_the_same_bounded_pool(self):
+    def test_http_and_https_share_the_same_bounded_pool(self, monkeypatch):
+        monkeypatch.setattr(http_utils, "_session_local", threading.local())
         session = http_session()
         adapter = session.get_adapter("https://example.test")
         assert session.get_adapter("http://example.test") is adapter

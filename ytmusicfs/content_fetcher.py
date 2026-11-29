@@ -3,7 +3,7 @@
 import time
 import traceback
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeIs
 
 from ytmusicfs.dependencies import ContentFetcherDependencies, RepairDependencies
 from ytmusicfs.logging_utils import add_secret_redaction
@@ -184,15 +184,13 @@ class ContentFetcher:
         cached_data = self.cache.get(self.PLAYLIST_REGISTRY_CACHE_KEY)
         if not isinstance(cached_data, list):
             return self._registry_from_cached_root_listings()
-        return [
-            cast("RegistryEntry", entry)
-            for entry in cached_data
-            if isinstance(entry, dict)
-            and all(
-                isinstance(entry.get(key), str)
-                for key in ("name", "id", "type", "path")
-            )
-        ]
+        return [entry for entry in cached_data if self._is_registry_entry(entry)]
+
+    @staticmethod
+    def _is_registry_entry(entry: object) -> TypeIs[RegistryEntry]:
+        return isinstance(entry, dict) and all(
+            isinstance(entry.get(key), str) for key in ("name", "id", "type", "path")
+        )
 
     def _load_cached_playlist_registry(self) -> bool:
         """Use the saved registry when it has more than the built-in liked songs."""
@@ -320,9 +318,7 @@ class ContentFetcher:
                 return self.fetch_playlist_content(
                     playlist_entry["id"], path, limit, force_refresh
                 )
-            existing_tracks = self.cache.get(cache_key)
-            if not isinstance(existing_tracks, list):
-                existing_tracks = []
+            existing_tracks = self._cached_tracks(cache_key)
             if existing_tracks:
                 self.logger.warning("Missing playlist ID for %s, using cache", path)
                 self._cache_directory_listing_with_attrs(path, existing_tracks)
@@ -330,7 +326,8 @@ class ContentFetcher:
             self.logger.error("Missing playlist ID for %s", path)
             return []
 
-        expected_total: int | None = None
+        # A successful album fetch assigns the count before refresh reads it.
+        expected_total: int | None = None  # pragma: no mutate
 
         def fetch_tracks(lim: int) -> list[dict[str, Any]]:
             nonlocal expected_total
@@ -615,12 +612,9 @@ class ContentFetcher:
 
         if durations:
             self.cache.set_durations_batch(durations)
-        result_tracks = (
-            self._merge_tracks(new_tracks, existing_tracks)
-            if existing_tracks and is_partial
-            else new_tracks
-        )
+        result_tracks = new_tracks
         if existing_tracks and is_partial:
+            result_tracks = self._merge_tracks(new_tracks, existing_tracks)
             self.logger.info(
                 "Merged %d fetched tracks with %d cached tracks for %s",
                 len(new_tracks),
