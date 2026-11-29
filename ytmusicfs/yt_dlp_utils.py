@@ -193,7 +193,8 @@ class YTDLPUtils:
         for cookie in cookiejar:
             domain = getattr(cookie, "domain", "") or ""
             value = getattr(cookie, "value", None)
-            if "youtube.com" not in domain or value is None:
+            is_youtube = domain == "youtube.com" or domain.endswith(".youtube.com")
+            if not is_youtube or value is None:
                 continue
             cookies[str(cookie.name)] = str(value)
         return cookies
@@ -220,7 +221,7 @@ class YTDLPUtils:
 
         best_tracks: list[dict[str, Any]] = []
         best_playlist_count: int | None = None
-        for attempt in RetryPolicy(PARTIAL_PLAYLIST_RETRY_ATTEMPTS, base_delay=0):
+        for attempt in RetryPolicy(PARTIAL_PLAYLIST_RETRY_ATTEMPTS):
             try:
                 result = self._extract_playlist_result(url, ydl_opts, browser)
             except Exception as error:
@@ -355,7 +356,7 @@ class YTDLPUtils:
         ydl_opts = self._stream_extraction_options(browser)
 
         info = None
-        for attempt in RetryPolicy(STREAM_EXTRACTION_ATTEMPTS, base_delay=0):
+        for attempt in RetryPolicy(STREAM_EXTRACTION_ATTEMPTS):
             try:
                 with YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(url, download=False)

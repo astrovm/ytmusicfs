@@ -274,6 +274,31 @@ class TestYTDLPUtils(unittest.TestCase):
         self.assertEqual(mock_youtube_dl.call_count, 3)
 
     @patch("ytmusicfs.yt_dlp_utils.YoutubeDL")
+    def test_quality_retry_replaces_browser_options_with_the_cached_file(
+        self, ydl_class
+    ):
+        utils = self._utils()
+        cookie_file = utils._new_cookie_file("brave")
+        utils._browser_cookie_files["brave"] = cookie_file
+        ydl_class.return_value.__enter__.return_value = self._ydl(
+            {"url": "https://example.com/high.m4a", "format_id": "141"}
+        )
+        original_options = {
+            "cookiesfrombrowser": ("brave",),
+            "cookiefile": "different.cookies",
+            "format": "bestaudio",
+        }
+        with patch.object(
+            utils, "_stream_extraction_options", return_value=original_options
+        ):
+            result = utils._retry_stream_url_with_cached_cookies("vid", "brave")
+
+        self.assertEqual(result["format_id"], "141")
+        ydl_class.assert_called_once_with(
+            {"cookiefile": cookie_file, "format": "bestaudio"}
+        )
+
+    @patch("ytmusicfs.yt_dlp_utils.YoutubeDL")
     def test_does_not_retry_unavailable_stream(self, mock_youtube_dl):
         ydl = self._ydl()
         ydl.extract_info.side_effect = RuntimeError("Video unavailable")
@@ -340,7 +365,7 @@ class TestYTDLPUtils(unittest.TestCase):
 
     @patch("ytmusicfs.yt_dlp_utils.YoutubeDL")
     def test_stream_extraction_requires_browser_auth(self, mock_youtube_dl):
-        with self.assertRaisesRegex(ValueError, "Browser auth is required"):
+        with self.assertRaisesRegex(ValueError, "^Browser auth is required$"):
             self._utils().extract_stream_url("abc123", browser="")
 
         mock_youtube_dl.assert_not_called()
@@ -353,13 +378,25 @@ class TestYTDLPUtils(unittest.TestCase):
                 SimpleNamespace(name="SID", value="sid", domain=".music.youtube.com"),
                 SimpleNamespace(name="OTHER", value="nope", domain="example.com"),
                 SimpleNamespace(name="EMPTY", value=None, domain=".youtube.com"),
+                SimpleNamespace(
+                    name="SUFFIX", value="unrelated", domain=".notyoutube.com"
+                ),
+                SimpleNamespace(
+                    name="PREFIX", value="unrelated", domain=".youtube.com.invalid"
+                ),
+                SimpleNamespace(name="PREF", value="last", domain="youtube.com"),
+                SimpleNamespace(
+                    name="UPPER", value="case", domain=".Music.YouTube.COM"
+                ),
             ]
         )
         mock_youtube_dl.return_value.__enter__.return_value = ydl
 
         cookies = self._utils().extract_browser_cookies("brave")
 
-        self.assertEqual(cookies, {"SAPISID": "abc", "SID": "sid"})
+        self.assertEqual(
+            cookies, {"SAPISID": "abc", "SID": "sid", "PREF": "last", "UPPER": "case"}
+        )
         opts = mock_youtube_dl.call_args.args[0]
         self.assertEqual(opts["cookiesfrombrowser"], ("brave",))
 
@@ -399,7 +436,7 @@ class TestYTDLPUtils(unittest.TestCase):
 
     @patch("ytmusicfs.yt_dlp_utils.YoutubeDL")
     def test_extract_browser_cookies_requires_browser_auth(self, mock_youtube_dl):
-        with self.assertRaisesRegex(ValueError, "Browser auth is required"):
+        with self.assertRaisesRegex(ValueError, "^Browser auth is required$"):
             self._utils().extract_browser_cookies("")
 
         mock_youtube_dl.assert_not_called()
@@ -464,6 +501,32 @@ class TestYTDLPUtils(unittest.TestCase):
             self.assertEqual(utils.ensure_browser_cookiefile("brave"), str(file))
         self.assertEqual(ydl.cookiejar.save.call_count, 2)
 
+    @patch("ytmusicfs.yt_dlp_utils.YoutubeDL")
+    def test_cookie_file_with_no_saved_timestamp_uses_zero_as_its_age_origin(
+        self, ydl_class
+    ):
+        ydl_class.return_value.__enter__.return_value = self._ydl()
+        utils = self._utils()
+        file = utils.ensure_browser_cookiefile("brave")
+        del utils._browser_cookie_file_times["brave"]
+
+        with patch(
+            "ytmusicfs.yt_dlp_utils.time.time", return_value=BROWSER_COOKIEFILE_TTL
+        ):
+            self.assertEqual(utils.ensure_browser_cookiefile("brave"), file)
+
+        self.assertEqual(ydl_class.call_count, 2)
+
+    def test_cookiejar_save_writes_the_file_and_reports_success(self):
+        utils = self._utils()
+        file = utils._new_cookie_file("brave")
+        self.addCleanup(Path(file).unlink, missing_ok=True)
+        with patch("ytmusicfs.yt_dlp_utils.time.time", return_value=1337):
+            self.assertIs(utils._save_cookiejar("brave", self._ydl(), file), True)
+
+        self.assertTrue(utils._has_auth_cookies(file))
+        self.assertEqual(utils._browser_cookie_file_times["brave"], 1337)
+
     def test_save_cookiejar_rejects_missing_or_unwritable_adapter(self):
         utils = self._utils()
         file = utils._new_cookie_file("brave")
@@ -481,7 +544,7 @@ class TestYTDLPUtils(unittest.TestCase):
         self.assertFalse(utils._has_auth_cookies(str(file)))
 
     def test_ensure_browser_cookiefile_requires_browser(self):
-        with self.assertRaisesRegex(ValueError, "Browser auth is required"):
+        with self.assertRaisesRegex(ValueError, "^Browser auth is required$"):
             self._utils().ensure_browser_cookiefile("")
 
     def test_has_auth_cookies_false_for_missing_file(self):
@@ -492,6 +555,17 @@ class TestYTDLPUtils(unittest.TestCase):
         utils._browser_cookie_files["brave"] = "/tmp/does-not-matter.cookies"
 
         with patch.object(Path, "unlink", side_effect=OSError("busy")):
+            utils.cleanup()
+
+        self.assertEqual(utils._browser_cookie_files, {})
+
+    def test_cleanup_silently_tolerates_a_cookie_file_already_removed(self):
+        utils = self._utils()
+        file = Path(utils._new_cookie_file("brave"))
+        file.unlink()
+        utils._browser_cookie_files["brave"] = str(file)
+
+        with self.assertNoLogs("YTDLPUtils", level="DEBUG"):
             utils.cleanup()
 
         self.assertEqual(utils._browser_cookie_files, {})
@@ -799,7 +873,9 @@ class TestYTDLPUtils(unittest.TestCase):
                 self.assertEqual(utils._stream_result_from_info(info), expected)
 
     def test_extract_stream_url_async_requires_thread_manager(self):
-        with self.assertRaisesRegex(RuntimeError, "ThreadManager not set"):
+        with self.assertRaisesRegex(
+            RuntimeError, "^ThreadManager not set in YTDLPUtils$"
+        ):
             self._utils().extract_stream_url_async("v", "brave")
 
     def test_extract_stream_url_async_submits_worker(self):
