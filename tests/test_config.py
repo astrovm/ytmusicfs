@@ -28,15 +28,18 @@ class TestConfigManager:
         assert config.cache_timeout == ConfigManager.DEFAULT_CACHE_TIMEOUT
 
     def test_init_uses_default_directories_when_not_given(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(ConfigManager, "DEFAULT_CACHE_DIR", tmp_path / "dc")
-        monkeypatch.setattr(ConfigManager, "DEFAULT_CONFIG_DIR", tmp_path / "dconf")
+        cache_dir = tmp_path / "defaults" / "cache" / "music"
+        config_dir = tmp_path / "defaults" / "config" / "music"
+        monkeypatch.setattr(ConfigManager, "DEFAULT_CACHE_DIR", cache_dir)
+        monkeypatch.setattr(ConfigManager, "DEFAULT_CONFIG_DIR", config_dir)
 
         config = ConfigManager()
 
-        assert config.cache_dir == tmp_path / "dc"
-        assert config.config_dir == tmp_path / "dconf"
+        assert config.cache_dir == cache_dir
+        assert config.config_dir == config_dir
         assert config.cache_dir.is_dir()
         assert config.config_dir.is_dir()
+        assert config.logger.name == "ytmusicfs.config"
 
     def test_load_user_config_returns_empty_dict_when_missing(self, config):
         assert config.load_user_config() == {}
@@ -48,9 +51,15 @@ class TestConfigManager:
         text = config.config_file.read_text(encoding="utf-8")
         assert text.endswith("\n")
         assert text.index('"a"') < text.index('"last_browser"')
+        assert text.splitlines()[1:-1] == ['  "a": 1,', '  "last_browser": "brave"']
 
-    def test_save_mount_state_recreates_missing_parent_directory(self, config):
+    def test_save_mount_state_recreates_missing_parent_directory(self, tmp_path):
+        config = ConfigManager(
+            cache_dir=str(tmp_path / "parent" / "cache"),
+            config_dir=str(tmp_path / "config"),
+        )
         config.cache_dir.rmdir()
+        config.cache_dir.parent.rmdir()
 
         config.save_mount_state({"mount_point": "/mnt/music"})
 
@@ -82,3 +91,8 @@ class TestConfigManager:
 
         assert config.load_mount_state() == {}
         config.logger.warning.assert_called_once()
+
+    def test_load_reads_unescaped_utf8_paths(self, config):
+        config.mount_state_file.write_bytes('{"mount_point": "/música"}'.encode())
+
+        assert config.load_mount_state() == {"mount_point": "/música"}

@@ -12,6 +12,10 @@ from ytmusicfs.retry import RetryPolicy
 
 # Retry backoff is slept in slices so a stop or unmount is noticed promptly.
 RETRY_WAIT_SLICE_SECONDS = 0.1
+_FORMAT_QUALITY = {"141": 3, "140": 2, "139": 1}
+_M4A_FILE_TYPE = b"ftyp"
+_M4A_HEADER_SIZE = 8
+_M4A_SCAN_SIZE = 4096
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -22,6 +26,9 @@ if TYPE_CHECKING:
 
 class Downloader:
     """Manages downloading of audio files with resumability and progress tracking."""
+
+    PROBE_TIMEOUT_SECONDS = 10
+    STREAM_TIMEOUT_SECONDS = 30
 
     def __init__(self, dependencies: DownloaderDependencies) -> None:
         self.cache_dir = dependencies.cache_dir
@@ -156,7 +163,10 @@ class Downloader:
                     downloaded,
                 )
                 self._validate_download(audio_path, expected_size)
-                self._mark_complete(request, status_path, downloaded)
+                self._mark_complete(request, status_path)
+                self.logger.info(
+                    "Download completed for %s (%s bytes)", request.video_id, downloaded
+                )
                 return True
             except Exception as error:
                 self.logger.warning(
@@ -252,7 +262,7 @@ class Downloader:
             request.stream_url,
             headers=request_headers,
             cookies=cookies,
-            timeout=10,
+            timeout=self.PROBE_TIMEOUT_SECONDS,
         )
         if response.status_code not in (200, 206):
             raise OSError(
@@ -262,7 +272,7 @@ class Downloader:
         if downloaded and response.status_code == 200:
             audio_path.unlink(missing_ok=True)
             downloaded = 0
-            request_headers.pop("Range", None)
+            del request_headers["Range"]
 
         expected_size = int(response.headers.get("content-length", 0)) + downloaded
         self.update_file_size_callback(request.path, expected_size)
@@ -288,7 +298,7 @@ class Downloader:
             headers=request_headers,
             cookies=cookies,
             stream=True,
-            timeout=30,
+            timeout=self.STREAM_TIMEOUT_SECONDS,
         ) as response:
             if response.status_code not in (200, 206):
                 raise OSError(errno.EIO, f"HTTP {response.status_code}")
@@ -320,15 +330,10 @@ class Downloader:
             audio_path.unlink(missing_ok=True)
             raise OSError(errno.EIO, "Invalid file format")
 
-    def _mark_complete(
-        self, request: DownloadRequest, status_path: Path, downloaded: int
-    ) -> None:
+    def _mark_complete(self, request: DownloadRequest, status_path: Path) -> None:
         status_path.write_text(f"complete:{request.format_id}")
         with self.lock:
             self.active_downloads[request.video_id]["status"] = DownloadStatus.COMPLETE
-        self.logger.info(
-            "Download completed for %s (%s bytes)", request.video_id, downloaded
-        )
 
     def _mark_failed(self, request: DownloadRequest, status_path: Path) -> None:
         with self.lock:
@@ -361,7 +366,7 @@ class Downloader:
 
     @staticmethod
     def _format_quality(format_id: str) -> int:
-        return {"141": 3, "140": 2, "139": 1}.get(format_id, 0)
+        return _FORMAT_QUALITY.get(format_id, 0)
 
     def _is_download_complete(self, video_id: str, format_id: str) -> bool:
         """Check if download is already complete with a valid file.
@@ -394,17 +399,6 @@ class Downloader:
             except Exception as e:
                 self.logger.warning(f"Error checking status for {video_id}: {e}")
 
-        if (
-            audio_path.exists()
-            and audio_path.stat().st_size > 0
-            and self._validate_file_format(audio_path)
-        ):
-            self.logger.debug(
-                "Ignoring unmarked cached audio for %s while checking format %s",
-                video_id,
-                format_id,
-            )
-
         return False
 
     def _validate_file_format(self, file_path: Path) -> bool:
@@ -421,17 +415,13 @@ class Downloader:
                 return False
 
             with open(file_path, "rb") as f:
-                header = f.read(12)
-                if len(header) >= 8 and header[4:8] == b"ftyp":
+                header = f.read(_M4A_HEADER_SIZE)
+                if header[4:] == _M4A_FILE_TYPE:
                     return True
 
                 # Some M4A files place metadata before the ftyp box.
-                f.seek(0)
-                larger_chunk = f.read(4096)
-                if b"ftyp" in larger_chunk:
-                    return True
-
-            return False
+                remaining = f.read(_M4A_SCAN_SIZE - len(header))
+                return _M4A_FILE_TYPE in header + remaining
         except Exception as e:
             self.logger.warning(f"File validation error: {e}")
             return False

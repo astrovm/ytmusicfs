@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import errno
 import logging
 import shutil
 import tempfile
@@ -85,11 +86,14 @@ class TestDownloader(unittest.TestCase):
         )
 
         get_kwargs = mock_get.call_args.kwargs
+        self.assertEqual(mock_get.call_args.args, (stream_url,))
+        self.assertIs(get_kwargs["stream"], True)
         self.assertNotIn("Cookie", get_kwargs["headers"])
         self.assertEqual(
             get_kwargs["cookies"],
             {"SID": "mappingSid", "HSID": "headerHsid", "CONSENT": "YES+"},
         )
+        get_response.iter_content.assert_called_once_with(chunk_size=len(chunk))
 
         audio_path = self.cache_dir / "audio" / f"{video_id}.m4a"
         self.assertTrue(audio_path.exists())
@@ -395,6 +399,108 @@ class TestDownloader(unittest.TestCase):
         values.update(overrides)
         return DownloadRequest(**values)
 
+    @patch("ytmusicfs.downloader.http_get")
+    def test_write_stream_reports_http_failure_without_writing(self, get):
+        request = self._request()
+        get.return_value = self._get(503, [])
+        self.downloader.STREAM_TIMEOUT_SECONDS = 17
+        headers, cookies = {"Range": "bytes=12-"}, {"SID": "fixture"}
+
+        with self.assertRaises(OSError) as failed:
+            self.downloader._write_stream(request, headers, cookies, 12)
+
+        self.assertEqual(failed.exception.errno, errno.EIO)
+        self.assertEqual(failed.exception.strerror, "HTTP 503")
+        get.assert_called_once_with(
+            request.stream_url,
+            headers=headers,
+            cookies=cookies,
+            stream=True,
+            timeout=17,
+        )
+        self.assertFalse(self.audio_path.exists())
+
+    @patch("ytmusicfs.downloader.http_get")
+    def test_write_stream_reports_cancellation_before_writing(self, get):
+        request = self._request()
+        get.return_value = self._get(200, [self.VALID_M4A])
+        self.thread_manager.is_shutdown.return_value = True
+
+        with self.assertRaises(OSError) as stopped:
+            self.downloader._write_stream(request, {}, None, 0)
+
+        self.assertEqual(stopped.exception.errno, errno.ECANCELED)
+        self.assertEqual(stopped.exception.strerror, "Download stopped by request")
+        self.assertEqual(self.audio_path.read_bytes(), b"")
+
+    @patch("ytmusicfs.downloader.http_head")
+    def test_probe_reports_http_failure_with_configured_timeout(self, head):
+        request = self._request()
+        head.return_value = self._head(403)
+        self.downloader.PROBE_TIMEOUT_SECONDS = 23
+
+        with self.assertRaises(OSError) as failed:
+            self.downloader._probe_stream(request, self.audio_path, {}, None, 0)
+
+        self.assertEqual(failed.exception.errno, errno.EIO)
+        self.assertEqual(failed.exception.strerror, "Stream URL check failed: HTTP 403")
+        head.assert_called_once_with(
+            request.stream_url, headers={}, cookies=None, timeout=23
+        )
+        self.update_callback.assert_not_called()
+
+    def test_validate_download_reports_incomplete_size_and_keeps_bytes(self):
+        self.audio_path.write_bytes(b"partial")
+
+        with self.assertRaises(OSError) as failed:
+            self.downloader._validate_download(self.audio_path, 20)
+
+        self.assertEqual(failed.exception.errno, errno.EIO)
+        self.assertEqual(
+            failed.exception.strerror, "Incomplete download: got 7 bytes, expected 20"
+        )
+        self.assertEqual(self.audio_path.read_bytes(), b"partial")
+
+    def test_validate_download_reports_invalid_format_if_file_vanishes(self):
+        self.audio_path.write_bytes(b"invalid")
+
+        def remove_audio(path):
+            path.unlink()
+            return False
+
+        with (
+            patch.object(
+                self.downloader, "_validate_file_format", side_effect=remove_audio
+            ),
+            self.assertRaises(OSError) as failed,
+        ):
+            self.downloader._validate_download(self.audio_path, 7)
+
+        self.assertEqual(failed.exception.errno, errno.EIO)
+        self.assertEqual(failed.exception.strerror, "Invalid file format")
+
+    @patch("ytmusicfs.downloader.time.sleep")
+    @patch("ytmusicfs.downloader.http_get")
+    @patch("ytmusicfs.downloader.http_head")
+    def test_retry_stops_when_cancelled_during_first_wait_slice(self, head, get, sleep):
+        head.return_value = self._head(503)
+        sleep.side_effect = lambda _: self.downloader.stop_download("abc123")
+
+        self.assertFalse(self.downloader.download_file_now(self._request(retries=2)))
+
+        sleep.assert_called_once_with(0.1)
+        head.assert_called_once()
+        get.assert_not_called()
+
+    @patch("ytmusicfs.downloader.time.sleep")
+    def test_retry_checks_for_cancellation_at_end_of_short_wait(self, sleep):
+        self.downloader.active_downloads["abc123"] = {"status": DownloadStatus.STARTING}
+        sleep.side_effect = lambda _: self.downloader.stop_download("abc123")
+
+        self.assertFalse(self.downloader._wait_before_retry("abc123", 0.05))
+
+        sleep.assert_called_once_with(0.05)
+
     def test_download_file_skips_complete_download(self):
         self.audio_path.write_bytes(self.VALID_M4A)
         self.status_path.write_text("complete:141")
@@ -636,24 +742,47 @@ class TestDownloader(unittest.TestCase):
     @patch("ytmusicfs.downloader.http_get")
     @patch("ytmusicfs.downloader.http_head")
     def test_download_task_tracks_progress_across_chunks(self, mock_head, mock_get):
-        chunk_size = 2
-        data = self.VALID_M4A + b"\x00" * (chunk_size * 50 - len(self.VALID_M4A))
-        chunks = [data[i : i + chunk_size] for i in range(0, len(data), chunk_size)]
-        mock_head.return_value = self._head(200, len(data))
-        mock_get.return_value = self._get(200, chunks)
+        chunk_size = 3
+        checkpoint = chunk_size * 50
+        prefix = self.VALID_M4A + b"\x00" * (checkpoint - len(self.VALID_M4A))
+        tail = b"end"
+        data = prefix + tail
+        progress = []
+        checkpoints = []
+        write_text = Path.write_text
 
+        def save_checkpoint(path, text):
+            if path == self.status_path and text == "downloading:141":
+                checkpoints.append(self.audio_path.exists())
+            return write_text(path, text)
+
+        def chunks():
+            for offset in range(0, len(data), chunk_size):
+                yield data[offset : offset + chunk_size]
+                progress.append(self.downloader.get_progress("abc123").copy())
+
+        def head(*args, **kwargs):
+            self.assertEqual(
+                self.downloader.get_progress("abc123"),
+                {"status": DownloadStatus.STARTING, "progress": 0, "total": 0},
+            )
+            return self._head(200)
+
+        mock_head.side_effect = head
+        mock_get.return_value = self._get(200, chunks())
+
+        with patch.object(Path, "write_text", save_checkpoint):
+            self.assertTrue(
+                self.downloader._download_task(self._request(chunk_size=chunk_size))
+            )
+
+        self.update_callback.assert_called_once_with(self._request().path, 0)
+        self.assertEqual(checkpoints, [False, True])
+        self.assertEqual([p["progress"] for p in progress], list(range(3, 154, 3)))
         self.assertTrue(
-            self.downloader._download_task(self._request(chunk_size=chunk_size))
+            all(p["status"] == DownloadStatus.DOWNLOADING for p in progress)
         )
-
-        self.assertEqual(
-            self.downloader.get_progress("abc123"),
-            {
-                "status": DownloadStatus.COMPLETE,
-                "progress": len(data),
-                "total": len(data),
-            },
-        )
+        self.assertEqual(self.audio_path.read_bytes(), data)
 
     def test_download_task_keeps_same_format_complete_download(self):
         self.audio_path.write_bytes(self.VALID_M4A)
@@ -665,6 +794,14 @@ class TestDownloader(unittest.TestCase):
             )
 
         mock_head.assert_not_called()
+        self.assertEqual(
+            self.downloader.get_progress("abc123"),
+            {
+                "status": DownloadStatus.COMPLETE,
+                "progress": len(self.VALID_M4A),
+                "total": len(self.VALID_M4A),
+            },
+        )
 
     @patch("ytmusicfs.downloader.http_get")
     @patch("ytmusicfs.downloader.http_head")
@@ -722,6 +859,9 @@ class TestDownloader(unittest.TestCase):
 
     def test_validate_file_format_checks_size_and_ftyp_box(self):
         self.assertFalse(self.downloader._validate_file_format(self.audio_path))
+
+        self.audio_path.write_bytes(self.VALID_M4A[:100])
+        self.assertTrue(self.downloader._validate_file_format(self.audio_path))
 
         self.audio_path.write_bytes(self.VALID_M4A[:50])
         self.assertFalse(self.downloader._validate_file_format(self.audio_path))
