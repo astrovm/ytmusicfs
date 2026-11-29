@@ -1257,6 +1257,17 @@ class TestFileHandler(unittest.TestCase):
         mock_sleep.assert_not_called()
 
     @patch("ytmusicfs.file_handler.http_get")
+    def test_range_request_converts_the_http_status_to_a_structured_io_error(self, get):
+        get.return_value = self._stream_response(503)
+        request = StreamRequest("https://example.com/stream.m4a", 0, 4)
+
+        with self.assertRaises(OSError) as context:
+            self.file_handler._request_stream_range(request, {}, None)
+
+        self.assertEqual(context.exception.errno, errno.EIO)
+        self.assertEqual(context.exception.strerror, "Stream failed: HTTP 503")
+
+    @patch("ytmusicfs.file_handler.http_get")
     @patch("ytmusicfs.file_handler.time.sleep")
     def test_read_wraps_file_size_callback_permission_error_as_eio(self, sleep, get):
         get.return_value = self._stream_response(206, [b"audio"])
@@ -1962,8 +1973,13 @@ class TestFileHandlerStreamInfo(_RealFileHandlerMixin, unittest.TestCase):
             stream_url="https://example.test/expired", status="error", error="old"
         )
         self.handler.on_stream_unavailable = Mock(return_value="new")
+        self.handler.futures["old"] = self._stream_result(
+            stream_url="https://example.test/expired"
+        )
 
         def extract(video_id, browser):
+            if video_id == "old":
+                return self._stream_result(stream_url="https://example.test/fresh")
             self.assertEqual((video_id, browser), ("new", "brave"))
             self.assertEqual(info["status"], "ready")
             self.assertFalse(info["stream_url"])
@@ -1975,6 +1991,9 @@ class TestFileHandlerStreamInfo(_RealFileHandlerMixin, unittest.TestCase):
         self.assertIs(self.handler._attempt_auto_repair(path, info, "old"), True)
         self.handler.on_stream_unavailable.assert_called_once_with("old", path)
         self.assertEqual(info["stream_url"], "https://example.com/new.m4a")
+        self.assertTrue(self.handler.precache(path, "old"))
+        request = self.handler.downloader.download_file_now.call_args.args[0]
+        self.assertEqual(request.stream_url, "https://example.test/fresh")
 
     def test_mark_unavailable_ignores_transient_errors(self):
         self.handler._mark_unavailable_if_needed("vid", "/p.m4a", "HTTP Error 500")
@@ -2025,6 +2044,8 @@ class TestFileHandlerStreamInfo(_RealFileHandlerMixin, unittest.TestCase):
         request = self.handler.downloader.download_file_now.call_args.args[0]
         self.assertEqual(request.stream_url, "https://example.com/cached.m4a")
         self.assertEqual(request.format_id, "140")
+        self.assertIsNone(request.headers)
+        self.assertIsNone(request.cookies)
 
     def test_precache_returns_false_without_format(self):
         self.handler.stream_info_cache["vid"] = {

@@ -251,9 +251,9 @@ class TestThreadManager:
         manager.shutdown()
 
         for name in ("io", "new"):
-            with pytest.raises(RuntimeError):
+            with pytest.raises(RuntimeError, match=r"(?i)\bshut down\b"):
                 manager.get_pool(name)
-            with pytest.raises(RuntimeError):
+            with pytest.raises(RuntimeError, match=r"(?i)\bshut down\b"):
                 manager.submit_task(name, lambda: None)
 
         assert manager.get_active_tasks() == 0
@@ -296,7 +296,8 @@ class TestThreadManager:
 
         assert manager.get_active_tasks() == 0
 
-    def test_shutdown_without_wait_reports_active_tasks(self, manager):
+    @pytest.mark.parametrize("timeout", [None, 1.0])
+    def test_shutdown_without_wait_reports_active_tasks(self, manager, timeout):
         release = threading.Event()
         started = threading.Event()
 
@@ -308,7 +309,11 @@ class TestThreadManager:
         started.wait(1)
 
         try:
-            assert manager.shutdown(wait=False) is False
+            with patch(
+                "ytmusicfs.thread_manager.time.sleep",
+                side_effect=AssertionError("nonblocking shutdown must not sleep"),
+            ):
+                assert manager.shutdown(wait=False, timeout=timeout) is False
             manager.logger.warning.assert_called_once()
         finally:
             release.set()

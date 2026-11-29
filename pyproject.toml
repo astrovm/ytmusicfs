@@ -394,6 +394,9 @@ pytest_add_cli_args = [
 "c59173e086018d45bb8cfebf0f0cf97c1209329d6501bcb04e6ccc6beec493ed" = "A None or empty-string cookie fallback is false, so the result omits cookies either way."
 
 [tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/thread_manager.py"]
+# get_pool
+"1b70f05df7e4b49f5dcf731f46c735721db1c967b07dbc304dc3f9a304696e16" = "Only the case of the shutdown diagnostic changes. The same RuntimeError still rejects the submission."
+"0c0e45144663734b769cbd43917e3b85308b15a6166d6b9b8adcb1533633fa5b" = "Only the case of the shutdown diagnostic changes. The same RuntimeError still rejects the submission."
 # __init__
 "988809d5036624f9ee4a223648f0a3202e2784cb8a9e083a962cbc1c81631d5e" = "The configured pool defaults supply the same worker count and thread name when the argument is omitted or None."
 "4be95e50988356a9f2d573a2df198f3359af2005292d12297bc37017d5b8bfcd" = "The configured pool defaults supply the same worker count and thread name when the argument is omitted or None."

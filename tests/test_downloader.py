@@ -425,6 +425,7 @@ class TestDownloader(unittest.TestCase):
 
         self.assertEqual(self.audio_path.read_bytes(), self.VALID_M4A)
         head.assert_called_once()
+        self.assertEqual(head.call_args.args, (request.stream_url,))
         self.assertEqual(head.call_args.kwargs["timeout"], 10)
         get.assert_called_once()
         self.assertEqual(get.call_args.kwargs["timeout"], 30)

@@ -2094,7 +2094,7 @@ class TestYouTubeMusicFSBackgroundWork(YouTubeMusicFSTestCase):
         self.assertEqual(state["last_started"], 100)
         self.assertEqual(state["last_finished"], 100)
         self.assertEqual(state["backoffs"], 0)
-        self.assertFalse(state["running"])
+        self.assertIs(state["running"], False)
 
     def test_automatic_refresh_stops_when_cancelled_before_start(self):
         with patch.object(self.fs, "_sleep_refresh_delay", return_value=False):
