@@ -201,6 +201,32 @@ class TestThreadManager:
 
         sleep.assert_not_called()
 
+    def test_shutdown_at_exact_deadline_does_not_sleep_even_with_active_work(
+        self, manager
+    ):
+        release = threading.Event()
+        pending = manager.submit_task("io", release.wait, 5)
+        pool = manager.get_pool("io")
+        close = pool.shutdown
+
+        try:
+            with (
+                patch("ytmusicfs.thread_manager.time.time", return_value=100),
+                patch("ytmusicfs.thread_manager.time.monotonic", return_value=100),
+                patch.object(
+                    pool, "shutdown", side_effect=lambda wait: close(wait=False)
+                ),
+                patch(
+                    "ytmusicfs.thread_manager.time.sleep",
+                    side_effect=AssertionError("deadline expired"),
+                ) as sleep,
+            ):
+                assert manager.shutdown(timeout=0) is False
+            sleep.assert_not_called()
+        finally:
+            release.set()
+            pending.result(timeout=5)
+
     def test_submit_task_rejected_by_pool_is_not_counted(self, manager):
         rejecting_pool = Mock()
         rejecting_pool.submit.side_effect = RuntimeError("pool shut down")

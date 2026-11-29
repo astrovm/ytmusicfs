@@ -274,6 +274,7 @@ class TestCacheManager(unittest.TestCase):
         self.cache.flush()
         for i in range(self.cache.WRITE_COMMIT_INTERVAL - 1):
             self.cache.set(f"key{i}", i)
+            self.assertEqual(self.cache._pending_writes, i + 1)
         self.assertTrue(self.cache.conn.in_transaction)
 
         self.cache.set("last", 0)
@@ -292,6 +293,32 @@ class TestCacheManager(unittest.TestCase):
                 self.cache.set(key, ["a.m4a"])
                 self.assertFalse(self.cache.conn.in_transaction)
                 self.assertEqual(self.cache._pending_writes, 0)
+
+    def test_new_cache_preloads_only_directory_rows_in_one_pending_batch(self):
+        rows = dict(
+            self.cache.conn.execute("SELECT key, entry_type FROM cache_entries")
+        )
+        self.assertEqual(
+            rows,
+            {
+                self.cache.path_to_key(f"valid_dir:{path}"): "directory"
+                for path in ("/playlists", "/albums", "/liked_songs")
+            },
+        )
+        self.assertEqual(self.cache._pending_writes, 3)
+        self.assertTrue(self.cache.conn.in_transaction)
+
+    def test_worker_thread_can_read_and_commit_the_shared_database(self):
+        self._insert_raw("from-db", json.dumps({"data": 9, "time": time.time()}))
+
+        def worker():
+            self.cache.set("worker-write", self.cache.get("from-db"))
+            self.cache.flush()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(worker).result(timeout=5)
+
+        self.assertEqual(self._new_cache().get("worker-write"), 9)
 
     def test_flush_makes_pending_write_visible_to_new_connection(self):
         self.cache.set("pending-key", {"value": 1})
@@ -327,6 +354,14 @@ class TestCacheManager(unittest.TestCase):
             self.cache.key_to_path("_albums_O''Connor"), "/albums/O'Connor"
         )
 
+    def test_key_to_path_does_not_treat_an_ordinary_long_key_as_a_hash(self):
+        ordinary = "a" * 30 + "_name"
+        earlier_underscore = "a" * 29 + "_" + "b" * 32
+        self.assertEqual(self.cache.key_to_path(ordinary), "a" * 30 + "/name")
+        self.assertEqual(
+            self.cache.key_to_path(earlier_underscore), "a" * 29 + "/" + "b" * 32
+        )
+
     def test_cache_key_preserves_short_paths_and_hashes_overlong_paths(self):
         path = "/albums/A B/O'Connor"
         self.assertEqual(self.cache.path_to_key(path), "_albums_A_B_O''Connor")
@@ -360,7 +395,9 @@ class TestCacheManager(unittest.TestCase):
                 self.cache.hotcache["hotcache:duration:v2"], {"data": 200, "time": now}
             )
         self.cache.hotcache.clear()
-        self.assertEqual(self.cache.get_duration("v1"), 100)
+        with self.assertLogs(self.logger, level="DEBUG") as logs:
+            self.assertEqual(self.cache.get_duration("v1"), 100)
+        self.assertTrue(any("v1: 100s" in message for message in logs.output))
         self.assertEqual(self.cache.get_duration("v2"), 200)
         self.assertIsNone(self.cache.get_duration("v3"))
 
@@ -605,6 +642,32 @@ class TestCacheManager(unittest.TestCase):
 
         self.assertEqual(self.cache.stats["hits"], hits + 2)
 
+    def test_separate_missing_paths_increment_the_miss_counter_once_each(self):
+        before = self.cache.get_cache_stats()["misses"]
+        self.assertFalse(self.cache.is_valid_path("/never-existed"))
+        self.assertFalse(self.cache.is_valid_path("/also-missing"))
+        self.assertEqual(self.cache.get_cache_stats()["misses"], before + 2)
+
+    def test_file_validation_can_load_from_its_persisted_parent_listing(self):
+        parent = "/albums/Test"
+        path = f"{parent}/Existing.m4a"
+        self.cache.mark_valid(parent, is_directory=True)
+        self.cache.set_directory_listing_with_attrs(
+            parent, {"Existing.m4a": FILE_ATTRS}
+        )
+        self.cache.delete(f"exact_path:{path}")
+        self.cache.directory_listings_cache.clear()
+
+        self.assertTrue(self.cache.is_valid_path(path))
+        self.assertEqual(self.cache.get_entry_type(path), "file")
+
+    def test_validation_restores_a_directory_that_has_only_a_legacy_key(self):
+        path = "/legacy-root"
+        self._insert_raw(f"valid_dir:{path}", json.dumps({"data": True}))
+
+        self.assertTrue(self.cache.is_valid_path(path))
+        self.assertEqual(self.cache.get_entry_type(path), "directory")
+
     def test_validation_ignores_a_memory_record_without_an_expiry(self):
         path = "/not-a-directory"
         self.cache.path_validation_cache[path] = {"valid": True}
@@ -632,11 +695,20 @@ class TestCacheManager(unittest.TestCase):
         self.assertEqual(self.cache.get_entry_type("/albums/X"), "directory")
         self.assertEqual(self.cache.path_types["/albums/X"], "directory")
 
+    def test_get_entry_type_reads_a_file_without_parent_listing(self):
+        path = "/older/Track.m4a"
+        self.cache.mark_valid(path, is_directory=False)
+        self.cache.path_types.clear()
+
+        self.assertEqual(self.cache.get_entry_type(path), "file")
+        self.assertEqual(self.cache.path_types[path], "file")
+
     def test_get_entry_type_infers_type_from_parent_listing(self):
         self.cache.set_directory_listing_with_attrs(
             "/liked_songs", {"a.m4a": FILE_ATTRS, "Dir": DIR_ATTRS}
         )
         self.assertEqual(self.cache.get_entry_type("/liked_songs/a.m4a"), "file")
+        self.assertEqual(self.cache.path_types["/liked_songs/a.m4a"], "file")
         self.assertEqual(self.cache.get_entry_type("/liked_songs/Dir"), "directory")
 
     def test_get_entry_type_returns_none_for_unknown_path(self):
@@ -754,6 +826,8 @@ class TestCacheManager(unittest.TestCase):
     def test_get_directory_listing_returns_none_for_missing_listing(self):
         self.assertIsNone(self.cache.get_directory_listing_with_attrs("/none"))
         self.assertEqual(self.cache.stats["db_misses"], 1)
+        self.assertIsNone(self.cache.get_directory_listing_with_attrs("/elsewhere"))
+        self.assertEqual(self.cache.stats["db_misses"], 2)
 
     def test_get_directory_listing_returns_none_when_expired(self):
         self.cache.set_directory_listing_with_attrs("/d", {"a": FILE_ATTRS})
@@ -769,10 +843,14 @@ class TestCacheManager(unittest.TestCase):
     def test_get_directory_listing_returns_none_for_non_dict_data(self):
         self.cache.set("/odd_listing_with_attrs", [1, 2])
         before = self.cache.stats["db_misses"]
-        for _ in range(2):
-            self.assertIsNone(self.cache.get_directory_listing_with_attrs("/odd"))
+        with self.assertNoLogs(self.logger, level="WARNING"):
+            for _ in range(2):
+                self.assertIsNone(self.cache.get_directory_listing_with_attrs("/odd"))
         self.assertNotIn("/odd", self.cache.directory_listings_cache)
         self.assertEqual(self.cache.stats["db_misses"] - before, 2)
+        self.assertEqual(
+            set(self.cache.stats), {"hits", "misses", "db_hits", "db_misses"}
+        )
 
     def test_get_directory_listing_returns_none_when_database_errors(self):
         before = self.cache.stats["db_misses"]
@@ -800,16 +878,27 @@ class TestCacheManager(unittest.TestCase):
                 self.cache.get_file_attrs_from_parent_dir("/a/b"), {"st_size": 5}
             )
         self.assertEqual(self.cache.get_cache_stats()["hits"], 2)
+        self.assertEqual(list(self.cache.attrs_cache), ["/a/b"])
 
     def test_get_file_attrs_from_parent_dir_returns_none_without_parent(self):
-        self.assertIsNone(self.cache.get_file_attrs_from_parent_dir("song.m4a"))
-        self.assertIsNone(self.cache.get_file_attrs_from_parent_dir("/"))
+        with (
+            patch.object(self.cache, "get_directory_listing_with_attrs") as listing,
+            self.assertLogs(self.logger, level="DEBUG") as logs,
+        ):
+            self.assertIsNone(self.cache.get_file_attrs_from_parent_dir("song.m4a"))
+            self.assertIsNone(self.cache.get_file_attrs_from_parent_dir("/"))
+        listing.assert_not_called()
+        self.assertIn("No attributes found for song.m4a", logs.records[0].getMessage())
         self.assertEqual(self.cache.get_cache_stats()["misses"], 2)
 
     def test_get_file_attrs_from_parent_dir_returns_none_for_file_without_listing(self):
         path = "/liked_songs/song.m4a"
         self.cache.mark_valid(path, is_directory=False)
-        self.assertIsNone(self.cache.get_file_attrs_from_parent_dir(path))
+        with self.assertLogs(self.logger, level="DEBUG") as logs:
+            self.assertIsNone(self.cache.get_file_attrs_from_parent_dir(path))
+        self.assertTrue(
+            any(f"No attributes found for {path}" in line for line in logs.output)
+        )
 
     def test_get_file_attrs_from_parent_dir_builds_registry_directory_attrs(self):
         for folder in ("/playlists/Mix", "/albums/Record"):
@@ -833,6 +922,19 @@ class TestCacheManager(unittest.TestCase):
     def test_get_file_attrs_from_parent_dir_rejects_unknown_registry_entry(self):
         self.cache.set_directory_listing_with_attrs("/", {"albums": DIR_ATTRS})
         self.assertIsNone(self.cache.get_file_attrs_from_parent_dir("/albums/Ghost"))
+
+    def test_shallow_file_does_not_get_synthetic_attributes_from_the_root_listing(self):
+        path = "/older/Track.m4a"
+        self.cache.set_directory_listing_with_attrs("/", {"older": DIR_ATTRS})
+        self.cache.mark_valid(path, is_directory=False)
+
+        self.assertIsNone(self.cache.get_file_attrs_from_parent_dir(path))
+
+    def test_deep_file_does_not_get_synthetic_attrs_without_a_grandparent_listing(self):
+        path = "/albums/Offline/Track.m4a"
+        self.cache.mark_valid(path, is_directory=False)
+
+        self.assertIsNone(self.cache.get_file_attrs_from_parent_dir(path))
 
     def test_get_file_attrs_from_parent_dir_infers_file_from_grandparent(self):
         self.cache.set_directory_listing_with_attrs("/playlists", {"Mix": DIR_ATTRS})
@@ -886,11 +988,13 @@ class TestCacheManager(unittest.TestCase):
 
     def test_mark_unavailable_track_records_video_id_and_path(self):
         path = "/liked_songs/song.m4a"
-        self.cache.mark_unavailable_track("abc123", path, "Video unavailable")
-        self.cache.hotcache.clear()
+        with patch("ytmusicfs.cache.time.time", return_value=1729):
+            self.cache.mark_unavailable_track("abc123", path, "Video unavailable")
+            self.cache.hotcache.clear()
+            track = self.cache.get_unavailable_track("abc123")
 
-        track = self.cache.get_unavailable_track("abc123")
         self.assertEqual(track["videoId"], "abc123")
+        self.assertEqual(track["timestamp"], 1729)
         self.assertEqual(track["reason"], "Video unavailable")
         self.assertTrue(self.cache.is_track_unavailable("abc123"))
         self.assertTrue(self.cache.is_path_unavailable(path))
@@ -1113,7 +1217,9 @@ class TestCacheManager(unittest.TestCase):
         self.assertTrue(before <= float(trigger.read_text(encoding="utf-8")) <= after)
 
     def test_record_cache_trigger_rejects_unknown_action(self):
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(
+            ValueError, "Invalid cache trigger action: explode"
+        ):
             self.cache.record_cache_trigger("explode")
 
     def test_record_cache_trigger_logs_write_failure(self):
@@ -1206,12 +1312,20 @@ class TestCacheManager(unittest.TestCase):
         self.assertIs(caught.exception, rename_error)
 
     def test_get_pending_repair_trigger_parses_file(self):
+        expected = {
+            "timestamp": 123,
+            "repairs": [{"old_video_id": "old1", "path": "/liked_songs/Música.m4a"}],
+        }
         (self.cache_dir / ".repair_trigger").write_text(
-            json.dumps({"timestamp": 123, "repairs": [{"old_video_id": "old1"}]}),
-            encoding="utf-8",
+            json.dumps(expected, ensure_ascii=False), encoding="utf-8"
         )
-        result = self.cache.get_pending_repair_trigger()
-        self.assertEqual(result["repairs"][0]["old_video_id"], "old1")
+        read_text = Path.read_text
+
+        def read_with_ascii_default(file, encoding=None):
+            return read_text(file, encoding=encoding or "ascii")
+
+        with patch.object(Path, "read_text", read_with_ascii_default):
+            self.assertEqual(self.cache.get_pending_repair_trigger(), expected)
 
     def test_get_pending_repair_trigger_returns_none_for_missing_or_invalid(self):
         self.assertIsNone(self.cache.get_pending_repair_trigger())
@@ -1251,10 +1365,18 @@ class TestCacheManager(unittest.TestCase):
         self.cache.set(f"video_id:{path}", "old1")
         self.cache.set(f"{parent}_listing", ["song.m4a"])
         self.cache.hotcache[f"hotcache:{parent}_processed"] = {"data": []}
+        delete = self.cache.delete
 
-        self.cache.invalidate_repaired_paths(
-            [{}, {"old_video_id": "old1", "path": path}]
-        )
+        def delete_after_evicting_video_key(key):
+            self.assertNotIn(f"hotcache:video_id:{path}", self.cache.hotcache)
+            delete(key)
+
+        with patch.object(
+            self.cache, "delete", side_effect=delete_after_evicting_video_key
+        ):
+            self.cache.invalidate_repaired_paths(
+                [{}, {"old_video_id": "old1", "path": path}]
+            )
 
         self.assertNotIn("old1", self.cache.unavailable_video_ids)
         self.assertNotIn(path, self.cache.unavailable_paths)
@@ -1272,9 +1394,10 @@ class TestCacheManager(unittest.TestCase):
         self.cache.directory_listings_cache["/p"] = {"data": {}, "time": time.time()}
 
         self.cache.invalidate_repaired_paths([])
-        self.cache.invalidate_repaired_paths(
-            [{"old_video_id": "old1"}, {"path": "/p/a"}]
-        )
+        with self.assertNoLogs(self.logger, level="INFO"):
+            self.cache.invalidate_repaired_paths(
+                [{"old_video_id": "old1"}, {"path": "/p/a"}]
+            )
 
         self.assertIn("old1", self.cache.unavailable_video_ids)
         self.assertIn("/p", self.cache.directory_listings_cache)
@@ -1337,6 +1460,11 @@ class TestCacheManager(unittest.TestCase):
         self.cache.close()
         self.cache.close()
         self.assertTrue(self.cache._closed)
+        self.assertEqual(self.cache._pending_writes, 0)
+
+    def test_destructor_does_not_leak_a_close_failure(self):
+        with patch.object(self.cache, "close", side_effect=OSError("closed")):
+            self.cache.__del__()
 
     def test_close_logs_error_and_stays_open_on_failure(self):
         real_conn = self.cache.conn
@@ -1559,6 +1687,8 @@ class TestCacheManagerHotPaths(unittest.TestCase):
 
         set_batch.assert_not_called()
         self.assertEqual(self._row_count(), rows_before)
+        self.assertEqual(self.cache._pending_writes, 0)
+        self.assertEqual(self.cache.attrs_cache["/liked_songs/a.m4a"]["st_size"], 999)
         attrs = self.cache.get_file_attrs_from_parent_dir("/liked_songs/a.m4a")
         self.assertEqual(attrs["st_size"], 999)
         self.assertEqual(attrs["videoId"], "vid_a")

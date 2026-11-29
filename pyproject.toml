@@ -192,6 +192,14 @@ pytest_add_cli_args = [
 "fc9f2da3cf908be40299f9e8a19ffe02e2d320e0ba94c7a94b45ee3897be7cb4" = "The M4A check rejects files below 100 bytes. This guard only controls a debug message."
 
 [tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/file_handler.py"]
+# _attempt_auto_repair
+"91771293ac36116e94d69854b86bfdcbc183bebf2951d9870f1cc7749e6ca667" = "An empty URL and None both mark the old URL absent until replacement extraction sets the URL."
+# _next_readahead_size
+"ccccbe9198f24fe260961f66a05ec07810551c4d1f03f7250dea76941fe8b54f" = "Zero and None select the same initial read-ahead size before any numeric operation."
+"e0613484392cccd32153833b77ba2b10dc1046ae323bffc85fec834ee8412770" = "Zero and None select the same initial read-ahead size before any numeric operation."
+# _cached_ranges
+"9d0c997d6847c44e52ffa5e5c128f35bc72a76cc8fadf413c7b015177152ab04" = "Valid range part names have exactly one separator. Additional separators can only parse a negative end, which cannot satisfy a nonnegative read."
+"7cd24298332b8961967f2f4274266428e72a77c8cf3bc9e068b570fa902b3c8f" = "Valid range part names have exactly one separator. Additional separators can only parse a negative end, which cannot satisfy a nonnegative read."
 # _content_range_total
 "cca1e9750379169bbc53f251fc29f8f18826fe16260551d528a09a0b99242a31" = "Neither wildcard string consists of digits, so the numerical check rejects both."
 # _update_size_from_response
@@ -223,6 +231,24 @@ pytest_add_cli_args = [
 "eddd9e106f1ab7e4020ca312056b4e5ae09543d8622ce9e0f4d567e20064be85" = "The score is zero at this point. Assigning three and adding three give the same score."
 
 [tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/cache.py"]
+# __init__
+"9f992267f396891080317622a5a46fd03e24005bcc96f6fa79d51945a9ec064f" = "SQLite treats None as false for this flag. The resulting connection allows access from a worker thread."
+# _attrs_are_directory
+"2dd8adde8a190596cfea1a90fb20bf36f145a17eafbcbdfd2bdc85bf6299a21f" = "Missing, zero, and one all fail the directory-mode test. None fails its integer guard."
+"4a4bcf298b3ff59552df1480d93aa300bc3fa029bad65381421cee396ed4eab7" = "Missing, zero, and one all fail the directory-mode test. None fails its integer guard."
+"66a26a508c75365b464a180d94c0293f301bd0dd09787722190d74a771c39464" = "Missing, zero, and one all fail the directory-mode test. None fails its integer guard."
+# _attrs_from_grandparent
+"52d51c9d5f6cea61c441952572ebe17591cfcd8e921f346b49834e000d7d61c6" = "A caller-provided dirname of root implies at most three path components, so the second condition still returns early."
+# invalidate_repaired_paths
+"9fad16bd593245b4e19ecaa5a163602e0ee80d91d56121afde22c0eddaeb71d3" = "The initial flag is used only in an if statement. None and False both ignore a notice without valid paths."
+# key_to_path
+"80f20aa4e96ad61911057434f89136bd95adc808bb418d21fbde826d558ca7e3" = "The following underscore and hash-length checks already require at least 63 characters."
+"794f03c4cbe9f2113d407d0f63f012a8e3d0c51beab9408197b7c4d6a78e30d3" = "The following underscore and hash-length checks already require at least 63 characters."
+# get_many
+"4248c8dd0ef9f2ef80f473ded57fd1f9d4d47afd1ae79f1ed65e3e093fdd28f1" = "Only the SQL keywords and unquoted identifiers change case. The dynamically bound key list is unchanged."
+"8b897270dc7143459bb01b241a5eef3e8b0f12c5ec9e45863d97655d3635b61e" = "Only the SQL keywords and unquoted identifiers change case. The dynamically bound key list is unchanged."
+# path_to_key
+"e24a0b683e28618659451863e85d2cf5042f85a06ec76f08ffae4a29fdda2978" = "The UTF-8 codec alias is case-insensitive. The path bytes and its hash stay the same."
 # set_directory_listing_with_attrs
 "86004fbb65435d654b4b1956e095781cdd5cc671db0addf610c7302bf07ef843" = "Both numeric defaults have no directory-mode bit. A listing child with no mode stays a file."
 # _load_valid_paths
@@ -241,6 +267,14 @@ pytest_add_cli_args = [
 "a30c390b630af0acaf53e9fad0f691ab58c8a1d834f2ad53e19c41400eb8edd3" = "If the temporary file is already gone, suppress(OSError) hides the same FileNotFoundError as missing_ok."
 
 [tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/filesystem.py"]
+# _cache_routed_listing
+"22a7707a34c32f10daadafe104d1ac33f03b74660072234d922ad2d0dfc37dc8" = "Public readdir resolves root from the static listing before it calls the routed listing cache."
+# _routed_getattr
+"38863e3686509243c6dec6c93b606ad45081a0dba44b6eea7e4920bf1ffb0a6e" = "FuseOSError always has the inherited OSError.errno field; the missing attribute default is unused."
+# _get_profiler_summary
+"ac4d1844efb879a37da673a0a19dd315dee20abc6075d8864405cdfc4f6b171f" = "If the hit counter is absent the numerator is zero. Either denominator reports the same zero rate."
+"9deeb9d94614ffca0046ebeb6c4e39437dd361071a4b7ee96680d256cc396b26" = "If the hit counter is absent the numerator is zero. Either denominator reports the same zero rate."
+"460d3caf970b8e94e34efbcdbcdc999fc640a128b1c021ef338150f68c0fe035" = "If the hit counter is absent the numerator is zero. Either denominator reports the same zero rate."
 # _check_repair_notifications
 "45beda1acdbbc9c9980f8f4f5d0a2320494fa66ba552fb5c3a14229d164b8a6d" = "Both empty-list and None defaults skip invalidation and clear the same notification file."
 "0b292ce6335651de8df8280b989eb2ccbdd4df217cf9aa2a1d9eb2d20e507807" = "Both empty-list and omitted defaults skip invalidation and clear the same notification file."
@@ -287,6 +321,12 @@ pytest_add_cli_args = [
 "bf828f97b403fc080bd51cde0d0123c5a70360c086db0a697f4d154680504061" = "Only the placeholder gains padding. The input cookie filename is still removed."
 
 [tool.ytmusicfs-mutations.exact-exclusions."ytmusicfs/yt_dlp_utils.py"]
+# extract_browser_cookies
+"619a380c4f9aff836a3a67a0653e0a03bc3cb5e323a1254fdf7a33eb29b02b70" = "A missing or empty domain is not a YouTube domain with either fallback."
+"015639dd19cb2ae032452153d357ef374a723e6f6bc9a11b699dcf2c8a60d44c" = "The MozillaCookieJar creates Cookie objects, which always have a domain attribute."
+"c568a6fd2290a53b9c01066038b016d25167c306b3f5e1fcc7646958bfe1fd20" = "A missing or empty domain is not a YouTube domain with either fallback."
+"c114163e08420ca93665eabebf29edbb11110e050634e84d7d84be11b566712e" = "A missing or empty domain is not a YouTube domain with either fallback."
+"f39551e447f8078e4d827b448fdf127b405c5ee1bc8adf3e1e7ba8020f6b6565" = "The MozillaCookieJar creates Cookie objects, which always have a value attribute."
 # __init__
 "b6dae87d5bafafb295a1966d969a9d450e632b696ce1694546469e2cd917140e" = "The preferred-format flag is false until set to True. None follows the same truth checks."
 # _playlist_url

@@ -642,9 +642,13 @@ class TestYTDLPUtils(unittest.TestCase):
             playlist_ydl,
         ]
 
-        result = self._utils().extract_playlist_content("MPREb_album", 10, "brave")
+        with self.assertLogs("YTDLPUtils", level="DEBUG") as logs:
+            result = self._utils().extract_playlist_content("MPREb_album", 10, "brave")
 
         self.assertEqual(result, [{"id": "t1"}])
+        self.assertTrue(
+            any("Found 1 tracks from album" in line for line in logs.output)
+        )
         redirect_ydl.extract_info.assert_called_once_with(
             "https://music.youtube.com/browse/MPREb_album",
             download=False,

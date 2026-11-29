@@ -489,7 +489,7 @@ class YouTubeMusicFS(Operations):  # type: ignore[misc]
                         self.precache_queue.clear()
                         self.precache_queued_paths.clear()
                     if not self.precache_queue:
-                        self.precache_worker_running = False
+                        # Keep ownership until finally decides whether to hand off.
                         return
                     path, video_id = self.precache_queue.popleft()
                     self.precache_queued_paths.discard(path)

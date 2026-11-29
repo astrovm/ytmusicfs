@@ -143,6 +143,11 @@ class TestTrackProcessor:
         assert result["track_number"] == 6
         assert processor.extract_track_info({})["track_number"] == 0
 
+    def test_an_explicit_zero_year_is_not_replaced_by_the_album_year(self):
+        track = {"year": 0, "album": {"name": "Live", "year": 1994}}
+
+        assert TrackProcessor().extract_track_info(track)["year"] == 0
+
     @pytest.mark.parametrize("char", list("/\\:*?<>|"))
     def test_sanitize_filename_replaces_each_reserved_character(self, char):
         assert TrackProcessor().sanitize_filename(f"one{char}two.m4a") == "one-two.m4a"

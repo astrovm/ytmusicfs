@@ -231,6 +231,18 @@ class TestMountFilesystem:
 
 
 class TestMountCommandHandler:
+    @pytest.mark.parametrize("missing", ["mount_point", "browser"])
+    def test_mount_needs_both_required_settings(self, tmp_path, missing):
+        args = make_mount_args(
+            tmp_path, mount_point=str(tmp_path / "music"), browser="brave"
+        )
+        setattr(args, missing, None)
+
+        with patch("ytmusicfs.cli.mount_filesystem") as mount:
+            assert MountCommandHandler(args, logging.getLogger("test")).execute() == 1
+
+        mount.assert_not_called()
+
     @pytest.mark.parametrize("exists", [True, False])
     @patch("ytmusicfs.cli.MountInspector.find_active_mount_point", return_value=None)
     @patch("ytmusicfs.cli.mount_filesystem")
@@ -387,7 +399,9 @@ class TestUnmountCommandHandler:
         config.save_mount_state({"mount_point": str(mount_point)})
         args = make_unmount_args(tmp_path)
 
-        result = UnmountCommandHandler(args, logging.getLogger("test")).execute()
+        mock_ismount.side_effect = lambda path: path == mount_point
+        with patch.object(MountInspector, "find_active_mount_point", return_value=None):
+            result = UnmountCommandHandler(args, logging.getLogger("test")).execute()
 
         assert result == 0
         mock_ismount.assert_called_with(mount_point.resolve())
@@ -648,7 +662,7 @@ class TestConfigCommandHandler:
             tmp_path,
             config_action="set",
             key="mount-point",
-            value=str(mount_point),
+            value=str(tmp_path / "old-folder" / ".." / "music"),
         )
 
         assert (
@@ -1079,7 +1093,13 @@ class TestRepairCommandHandler:
         )
         repairer.apply_repairs.return_value = 1
         repairer.apply_removals.return_value = 1
-        monkeypatch.setattr("builtins.input", lambda prompt: answer)
+        prompts = []
+
+        def confirm(prompt):
+            prompts.append(prompt)
+            return answer
+
+        monkeypatch.setattr("builtins.input", confirm)
 
         result = RepairCommandHandler(
             repair_env["args"], logging.getLogger("test")
@@ -1087,8 +1107,13 @@ class TestRepairCommandHandler:
 
         out = capsys.readouterr().out
         assert result == 0
+        assert len(prompts) == 1 and prompts[0].endswith("[y/N] ")
+        assert "Planned liked-song account changes:" in out
+        assert "Planned removals (no replacement found):" in out
         assert "- Old Song" in out
         assert "like:   new-id (New Song)" in out
+        assert "unlike: old-id" in out
+        assert "- /liked_songs/Dead.m4a" in out
         assert "unlike: dead-id" in out
         assert "repaired 1, removed 1" in out
         repairer.apply_repairs.assert_called_once_with(repairs)
@@ -1569,7 +1594,8 @@ class TestMain:
             "debug": True,
         }
 
-    def test_service_debug_works_after_subcommand(self, monkeypatch):
+    @pytest.mark.parametrize("option", ["-d", "--debug"])
+    def test_service_debug_works_after_subcommand(self, monkeypatch, option):
         captured = {}
 
         def fake_execute(self):
@@ -1577,7 +1603,7 @@ class TestMain:
             captured["debug"] = self.args.debug
             return 0
 
-        monkeypatch.setattr(sys, "argv", ["ytmusicfs", "service", "status", "--debug"])
+        monkeypatch.setattr(sys, "argv", ["ytmusicfs", "service", "status", option])
         monkeypatch.setattr(ServiceCommandHandler, "execute", fake_execute)
 
         assert main() == 0

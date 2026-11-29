@@ -1942,6 +1942,40 @@ class TestFileHandlerStreamInfo(_RealFileHandlerMixin, unittest.TestCase):
         self.assertFalse(self.handler._use_cached_stream_info({"video_id": "vid"}))
         self.assertNotIn("vid", self.handler.stream_info_cache)
 
+    def test_expired_stream_lookup_tolerates_a_concurrent_cache_removal(self):
+        self.handler.stream_info_cache["vid"] = {"time": 1, "stream_url": "old"}
+
+        def after_cache_read():
+            self.handler.stream_info_cache.clear()
+            return FileHandler.STREAM_INFO_TTL + 5
+
+        with patch("ytmusicfs.file_handler.time.time", side_effect=after_cache_read):
+            self.assertIs(
+                self.handler._use_cached_stream_info({"video_id": "vid"}), False
+            )
+
+    def test_repair_discards_failed_state_before_asking_for_a_replacement_stream(self):
+        path = "/liked_songs/Track.m4a"
+        handle = self.handler.open(path, "old")
+        info = self.handler.open_files[handle]
+        info.update(
+            stream_url="https://example.test/expired", status="error", error="old"
+        )
+        self.handler.on_stream_unavailable = Mock(return_value="new")
+
+        def extract(video_id, browser):
+            self.assertEqual((video_id, browser), ("new", "brave"))
+            self.assertEqual(info["status"], "ready")
+            self.assertFalse(info["stream_url"])
+            self.assertIsNone(info["error"])
+            return self._stream_result()
+
+        self.yt_dlp.extract_stream_url_async.side_effect = extract
+
+        self.assertIs(self.handler._attempt_auto_repair(path, info, "old"), True)
+        self.handler.on_stream_unavailable.assert_called_once_with("old", path)
+        self.assertEqual(info["stream_url"], "https://example.com/new.m4a")
+
     def test_mark_unavailable_ignores_transient_errors(self):
         self.handler._mark_unavailable_if_needed("vid", "/p.m4a", "HTTP Error 500")
         self.cache.mark_unavailable_track.assert_not_called()
@@ -2276,7 +2310,9 @@ class TestFileHandlerCaches(_RealFileHandlerMixin, unittest.TestCase):
         future.unlink()
         (range_dir / "0-6.part").write_bytes(b"abcd")
         self.handler.range_index.clear()
-        self.assertIsNone(self.handler._read_cached_range(path, info, 0, 7))
+        with patch.object(Path, "open") as open_part:
+            self.assertIsNone(self.handler._read_cached_range(path, info, 0, 7))
+        open_part.assert_not_called()
 
         (range_dir / "0-12.part").write_bytes(b"abcdef")
         self.handler.range_index.clear()
@@ -2300,6 +2336,7 @@ class TestFileHandlerCaches(_RealFileHandlerMixin, unittest.TestCase):
         range_dir = self.handler._range_cache_dir("vid", "141")
         range_dir.mkdir(parents=True)
         (range_dir / "junk.part").write_bytes(b"x")
+        (range_dir / "-2-5.part").write_bytes(b"invalid")
         (range_dir / "0-1.part").write_bytes(b"x")
 
         ranges = self.handler._cached_ranges(range_dir)
@@ -2316,6 +2353,15 @@ class TestFileHandlerCaches(_RealFileHandlerMixin, unittest.TestCase):
         self.assertEqual(part.read_bytes(), b"first")
         self.assertEqual(self.record_stat.call_args_list, [call("range_cache_writes")])
 
+    def test_range_cache_does_not_write_an_empty_or_unidentified_part(self):
+        for format_id, data in (("141", b""), (140, b"audio")):
+            with self.subTest(format_id=format_id, data=data):
+                self.handler._cache_range(
+                    {"video_id": "vid", "format_id": format_id}, 0, data
+                )
+        self.assertFalse((self.cache_dir / "ranges").exists())
+        self.record_stat.assert_not_called()
+
     def test_read_available_audio_cache_edge_cases(self):
         cache_path = self.audio_dir / "vid.m4a"
         self.assertEqual(
@@ -2329,6 +2375,10 @@ class TestFileHandlerCaches(_RealFileHandlerMixin, unittest.TestCase):
         cache_path.write_bytes(b"abc")
         self.assertIsNone(
             FileHandler._read_available_audio_cache(cache_path, "vid", "141", 0, 4)
+        )
+        self.assertEqual(
+            FileHandler._read_available_audio_cache(cache_path, "vid", "141", 0, 3),
+            b"abc",
         )
 
     def test_read_cache_status_returns_none_when_unreadable(self):
@@ -2375,6 +2425,20 @@ class TestFileHandlerCaches(_RealFileHandlerMixin, unittest.TestCase):
         self.assertEqual(file_info["bytes_read"], FileHandler.CACHE_START_BYTES)
         self.handler.downloader.download_file.assert_not_called()
 
+    def test_cache_download_starts_at_the_byte_threshold_from_an_empty_counter(self):
+        path = "/liked_songs/Track.m4a"
+        info = {
+            "video_id": "vid",
+            "stream_url": "https://example.test/audio",
+            "format_id": "141",
+        }
+        limit = FileHandler.CACHE_START_BYTES
+        self.handler._maybe_start_cache_download(path, info, limit - 1)
+        self.handler.downloader.download_file.assert_not_called()
+        self.handler._maybe_start_cache_download(path, info, 1)
+        self.handler.downloader.download_file.assert_called_once()
+        self.assertEqual(info["bytes_read"], limit)
+
     def test_maybe_start_cache_download_requires_format(self):
         fh = self._open(format_id=None)
         file_info = self.handler.open_files[fh]
@@ -2392,6 +2456,21 @@ class TestFileHandlerCaches(_RealFileHandlerMixin, unittest.TestCase):
             FileHandler._record_read_request(file_info, 1, offset)
         self.assertEqual(len(file_info["read_ranges"]), 12)
         self.assertEqual(file_info["read_calls"], 20)
+        self.assertEqual(file_info["requested_bytes"], 20)
+
+    def test_release_reports_extraction_and_background_cache_from_real_read(self):
+        path = "/liked_songs/Track.m4a"
+        handle = self.handler.open(path, "vid")
+        self.yt_dlp.extract_stream_url_async.return_value = self._stream_result()
+        audio = b"x" * FileHandler.CACHE_START_BYTES
+        with patch.object(self.handler, "_stream_content", return_value=audio):
+            self.assertEqual(self.handler.read(path, len(audio), 0, handle), audio)
+        self.handler.downloader.download_file.assert_called_once()
+        self.handler.release(path, handle)
+
+        record = self.handler.get_recent_handles()[-1]
+        self.assertIs(record["stream_extracted"], True)
+        self.assertIs(record["cache_started"], True)
 
     def test_uncached_probe_ignores_small_advertised_size(self):
         self.file_sizes["/a.m4a"] = FileHandler.PROBE_EOF_OFFSET
@@ -2568,6 +2647,18 @@ class TestFileHandlerStreaming(unittest.TestCase):
 
         sizes = [c.args[0].size for c in stream.call_args_list]
         self.assertEqual(sizes, [256 * 1024, 512 * 1024, 256 * 1024])
+
+    def test_sequential_read_without_a_saved_window_uses_the_initial_fetch_size(self):
+        path = "/liked_songs/a.m4a"
+        handle = self._open_streaming(path)
+        self.handler.open_files[handle]["readahead"] = (0, b"abc", False)
+
+        with patch.object(self.handler, "_stream_content", return_value=b"d") as stream:
+            self.assertEqual(self.handler.read(path, 1, 3, handle), b"d")
+
+        self.assertEqual(
+            stream.call_args.args[0].size, FileHandler.READAHEAD_INITIAL_BYTES
+        )
 
     def test_readahead_serves_short_reads_at_eof(self):
         path = "/liked_songs/a.m4a"

@@ -322,6 +322,17 @@ class TestLikedSongsRepairer(unittest.TestCase):
         self.assertEqual(stats["skipped"], 1)
         self.cache.mark_no_replacement.assert_called_once_with("old", path)
 
+    def test_plan_repairs_does_not_use_a_placeholder_id_for_an_unidentified_track(self):
+        path = "/liked_songs/Artist - Song.m4a"
+        self.cache.get_unavailable_tracks.return_value = [{"path": path}]
+        self.cache.is_no_replacement.side_effect = bool
+
+        repairs, removed, stats = self.repairer.plan_repairs()
+
+        self.assertEqual((repairs, removed), ([], []))
+        self.assertEqual(stats["skipped"], 1)
+        self.client.search.assert_not_called()
+
     def test_plan_one_returns_none_for_missing_video_id_or_path(self):
         self.assertIsNone(
             self.repairer._plan_one({"path": "/liked_songs/Artist - Song.m4a"})
