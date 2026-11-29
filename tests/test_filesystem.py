@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import errno
+import json
 import logging
 import os
 import shutil
@@ -16,6 +17,12 @@ from unittest.mock import Mock, call, patch
 
 from fuse import FuseOSError
 
+from ytmusicfs import __version__
+from ytmusicfs.dependencies import (
+    ContentFetcherDependencies,
+    FileHandlerDependencies,
+    RepairDependencies,
+)
 from ytmusicfs.filesystem import HotPath, YouTubeMusicFS, mount_ytmusicfs
 
 
@@ -28,9 +35,9 @@ class YouTubeMusicFSTestCase(unittest.TestCase):
         with (
             patch("ytmusicfs.filesystem.ThreadManager") as mock_thread_manager,
             patch("ytmusicfs.filesystem.YTDLPUtils") as mock_yt_dlp_utils,
-            patch("ytmusicfs.filesystem.YTMusicAuthAdapter"),
+            patch("ytmusicfs.filesystem.YTMusicAuthAdapter") as mock_auth,
             patch("ytmusicfs.filesystem.YouTubeMusicClient") as mock_client,
-            patch("ytmusicfs.filesystem.TrackProcessor"),
+            patch("ytmusicfs.filesystem.TrackProcessor") as mock_processor,
             patch("ytmusicfs.filesystem.CacheManager") as mock_cache,
             patch("ytmusicfs.filesystem.ContentFetcher") as mock_fetcher,
             patch("ytmusicfs.filesystem.PathRouter") as mock_router,
@@ -60,8 +67,21 @@ class YouTubeMusicFSTestCase(unittest.TestCase):
             self.mock_file_handler.get_recent_handles.return_value = []
             self.mock_metadata = mock_metadata.return_value
             self.mock_metadata.get_video_id.return_value = "video0"
+            self.factories = {
+                "thread_manager": mock_thread_manager,
+                "yt_dlp": mock_yt_dlp_utils,
+                "auth": mock_auth,
+                "client": mock_client,
+                "processor": mock_processor,
+                "cache": mock_cache,
+                "fetcher": mock_fetcher,
+                "router": mock_router,
+                "file_handler": mock_file_handler,
+                "metadata": mock_metadata,
+            }
 
             self.fs = YouTubeMusicFS(cache_dir=self.temp_dir, browser="brave")
+        self.mount_logger = self.fs.logger
         self.fs.logger = logging.getLogger("test")
 
     def write_cached_audio(self, video_id, data, status="complete:141"):
@@ -74,6 +94,69 @@ class YouTubeMusicFSTestCase(unittest.TestCase):
 class TestYouTubeMusicFS(YouTubeMusicFSTestCase):
     """Directory listing, attributes and the status file."""
 
+    def test_mount_wires_shared_client_cache_and_worker_dependencies(self):
+        logger = self.mount_logger
+        self.assertEqual(logger.name, "YTMusicFS")
+        self.factories["thread_manager"].assert_called_once_with(logger=logger)
+        self.factories["yt_dlp"].assert_called_once_with(
+            thread_manager=self.mock_thread_manager, logger=logger
+        )
+        self.factories["auth"].assert_called_once_with(
+            browser="brave", yt_dlp_utils=self.mock_yt_dlp_utils, logger=logger
+        )
+        auth = self.factories["auth"].return_value
+        self.factories["client"].assert_called_once_with(
+            auth_adapter=auth, logger=logger
+        )
+        self.assertIs(self.fs.auth_adapter, auth)
+        self.assertIs(self.fs.oauth_adapter, auth)
+        self.factories["cache"].assert_called_once_with(
+            thread_manager=self.mock_thread_manager,
+            cache_dir=self.temp_dir,
+            logger=logger,
+        )
+        self.factories["processor"].assert_called_once_with(
+            logger=logger, cache_manager=self.mock_cache
+        )
+        self.factories["fetcher"].assert_called_once_with(
+            ContentFetcherDependencies(
+                client=self.mock_client,
+                processor=self.factories["processor"].return_value,
+                cache=self.mock_cache,
+                logger=logger,
+                yt_dlp=self.mock_yt_dlp_utils,
+                browser="brave",
+            )
+        )
+        self.assertEqual(
+            self.mock_fetcher.cache_directory_callback,
+            self.fs._cache_directory_listing_with_attrs,
+        )
+        self.mock_router.set_fetcher.assert_called_once_with(self.mock_fetcher)
+        self.mock_router.set_cache.assert_called_once_with(self.mock_cache)
+        self.factories["metadata"].assert_called_once_with(
+            cache=self.mock_cache,
+            logger=logger,
+            thread_manager=self.mock_thread_manager,
+            content_fetcher=self.mock_fetcher,
+        )
+
+    def test_fuse_handler_receives_the_mount_stream_callbacks(self):
+        self.factories["file_handler"].assert_called_once_with(
+            FileHandlerDependencies(
+                thread_manager=self.mock_thread_manager,
+                cache_dir=self.temp_dir,
+                cache=self.mock_cache,
+                logger=self.mount_logger,
+                yt_dlp=self.mock_yt_dlp_utils,
+                browser="brave",
+                update_file_size=self.fs._update_file_size,
+                record_stat=self.fs._record_stat,
+                get_file_size=self.fs._get_advertised_file_size,
+                on_stream_unavailable=self.fs._auto_repair_on_stream_unavailable,
+            )
+        )
+
     def test_readdir_root_lists_library_and_metadata_dirs(self):
         result = self.fs.readdir("/", None)
 
@@ -81,6 +164,63 @@ class TestYouTubeMusicFS(YouTubeMusicFSTestCase):
             sorted(result),
             sorted([".", "..", "playlists", "liked_songs", "albums", ".ytmusicfs"]),
         )
+
+    def test_listing_publishes_only_available_entries_and_preserves_fuse_attributes(
+        self,
+    ):
+        parent = "/playlists/Mix"
+        self.mock_cache.get_unavailable_video_ids.return_value = {"blocked"}
+        self.mock_cache.get_many.return_value = {f"filesize:{parent}/Song.m4a": 1900}
+        tracks = [
+            {
+                "filename": "Disc",
+                "is_directory": True,
+                "browseId": "album",
+                "id": "generic",
+                "playlistId": "playlist",
+                "channelId": "channel",
+            },
+            {
+                "filename": "Song.m4a",
+                "videoId": "song",
+                "duration_seconds": 42,
+                "title": "Song",
+            },
+            {"filename": "Blocked.m4a", "videoId": "blocked"},
+            {"videoId": "nameless"},
+        ]
+
+        with patch("ytmusicfs.filesystem.time.time", return_value=1234):
+            self.fs._cache_directory_listing_with_attrs(parent, tracks)
+
+        times = {"st_atime": 1234, "st_ctime": 1234, "st_mtime": 1234}
+        expected = {
+            "Disc": {
+                **times,
+                "st_mode": stat.S_IFDIR | 0o755,
+                "st_nlink": 2,
+                "st_size": 0,
+                "browseId": "album",
+                "id": "generic",
+                "playlistId": "playlist",
+                "channelId": "channel",
+            },
+            "Song.m4a": {
+                **times,
+                "st_mode": stat.S_IFREG | 0o644,
+                "st_nlink": 1,
+                "st_size": 1900,
+                "videoId": "song",
+            },
+        }
+        self.mock_cache.set_directory_listing_with_attrs.assert_called_once_with(
+            parent, expected
+        )
+        key, names = self.mock_cache.set.call_args.args
+        self.assertEqual(key, f"valid_files:{parent}")
+        self.assertCountEqual(names, ["Disc", "Song.m4a"])
+        self.mock_cache.mark_valid.assert_called_with(parent, is_directory=True)
+        self.assertEqual(self.fs.getattr(f"{parent}/Song.m4a"), expected["Song.m4a"])
 
     def test_hot_readdir_does_not_route_or_call_external_clients(self):
         path = "/playlists/Mix"
@@ -137,6 +277,90 @@ class TestYouTubeMusicFS(YouTubeMusicFSTestCase):
         self.assertIn(b'"refresh"', content)
         self.assertIn(b'"stats"', content)
 
+    def test_first_status_read_exposes_idle_state_and_empty_counters(self):
+        expected_counters = [
+            "open",
+            "read",
+            "getattr",
+            "readdir",
+            "getattr_hot_hits",
+            "getattr_fallbacks",
+            "readdir_hot_hits",
+            "readdir_fallbacks",
+            "video_id_hot_hits",
+            "video_id_fallbacks",
+            "getattr_total_ms",
+            "readdir_total_ms",
+            "read_total_ms",
+            "stream_extractions",
+            "probe_eof_skips",
+            "range_416_eof",
+            "background_downloads",
+            "progressive_cache_writes",
+            "range_cache_hits",
+            "range_cache_writes",
+            "unavailable_cache_hits",
+            "precache_queued",
+            "precache_started",
+            "precache_completed",
+            "precache_skipped",
+            "precache_failed",
+        ]
+        self.mock_file_handler.get_recent_handles.return_value = [
+            {"fh": 7, "path": "/song.m4a"}
+        ]
+        with patch("ytmusicfs.filesystem.time.time", return_value=1234.5):
+            data = self.fs.read("/.ytmusicfs/status.json", 1 << 16, 0, 0)
+
+        self.assertTrue(data.endswith(b"\n"))
+        status = json.loads(data)
+        self.assertEqual(
+            set(status),
+            {
+                "version",
+                "browser",
+                "cache_dir",
+                "generated_at",
+                "stats",
+                "timings",
+                "profiler",
+                "refresh",
+                "recent_handles",
+            },
+        )
+        self.assertEqual(status["version"], __version__)
+        self.assertEqual(status["browser"], "brave")
+        self.assertEqual(status["cache_dir"], self.temp_dir)
+        self.assertEqual(status["generated_at"], 1234)
+        self.assertEqual(status["stats"], dict.fromkeys(expected_counters, 0))
+        self.assertEqual(
+            status["timings"],
+            {
+                "getattr_avg_ms": 0.0,
+                "readdir_avg_ms": 0.0,
+                "read_avg_ms": 0.0,
+            },
+        )
+        self.assertEqual(status["recent_handles"], [{"fh": 7, "path": "/song.m4a"}])
+        self.assertEqual(
+            status["refresh"],
+            {
+                "running": False,
+                "phase": "idle",
+                "last_started": None,
+                "last_finished": None,
+                "last_result": None,
+                "backoffs": 0,
+                "playlist_prefetch": {
+                    "queued": 0,
+                    "completed": 0,
+                    "skipped": 0,
+                    "failed": 0,
+                    "current": None,
+                },
+            },
+        )
+
     def test_status_file_read_honours_offset_and_size(self):
         full = self.fs.read("/.ytmusicfs/status.json", 1 << 16, 0, 0)
 
@@ -162,16 +386,46 @@ class TestYouTubeMusicFS(YouTubeMusicFSTestCase):
                 "getattr_fallbacks": 1,
                 "readdir_hot_hits": 1,
                 "readdir_fallbacks": 1,
-                "video_id_hot_hits": 4,
-                "video_id_fallbacks": 0,
+                "video_id_hot_hits": 2,
+                "video_id_fallbacks": 5,
+                "getattr": 5,
+                "getattr_total_ms": 40,
+                "readdir": 4,
+                "readdir_total_ms": 9,
+                "read": 3,
+                "read_total_ms": 4,
+                "stream_extractions": 2,
+                "probe_eof_skips": 3,
+                "range_416_eof": 7,
             }
         )
+        self.fs.precache_queue.append(("/liked_songs/next.m4a", "v"))
+        self.fs.precache_worker_running = True
 
-        status = self.fs.read("/.ytmusicfs/status.json", 4096, 0, 0)
+        status = json.loads(self.fs.read("/.ytmusicfs/status.json", 4096, 0, 0))
 
-        self.assertIn(b'"getattr_hot_hit_rate": 0.75', status)
-        self.assertIn(b'"readdir_hot_hit_rate": 0.5', status)
-        self.assertIn(b'"video_id_hot_hit_rate": 1.0', status)
+        self.assertEqual(
+            status["timings"],
+            {
+                "getattr_avg_ms": 8.0,
+                "readdir_avg_ms": 2.25,
+                "read_avg_ms": 1.333,
+            },
+        )
+        self.assertEqual(
+            status["profiler"],
+            {
+                "getattr_hot_hit_rate": 0.75,
+                "readdir_hot_hit_rate": 0.5,
+                "video_id_hot_hit_rate": 0.286,
+                "stream_extractions": 2,
+                "probe_eof_skips": 3,
+                "range_416_eof": 7,
+                "precache_queue_depth": 1,
+                "precache_active": True,
+                "slowest_operation": "getattr_avg_ms",
+            },
+        )
 
     def test_status_average_is_zero_without_numeric_count_and_total(self):
         average = YouTubeMusicFS._average_ms
@@ -530,9 +784,25 @@ class TestYouTubeMusicFS(YouTubeMusicFSTestCase):
         )
         self.fs.last_access_results[f"getattr:{file_path}"] = {"st_size": 100}
 
-        self.fs._update_file_size(file_path, 200)
+        with patch("ytmusicfs.filesystem.time.time", return_value=1234):
+            self.fs._update_file_size(file_path, 200)
+            self.fs._update_file_size(file_path, 200)
 
-        self.assertEqual(self.fs.hot_paths[file_path].attrs["st_size"], 200)
+        reported = {
+            "st_mode": stat.S_IFREG | 0o644,
+            "st_nlink": 1,
+            "st_size": 200,
+            "st_atime": 1234,
+            "st_ctime": 1234,
+            "st_mtime": 1234,
+        }
+        self.mock_cache.set.assert_called_once_with(f"filesize:{file_path}", 200)
+        self.mock_cache.update_file_attrs_in_parent_dir.assert_called_once_with(
+            file_path, reported
+        )
+        self.assertEqual(
+            self.fs.hot_paths[file_path].attrs, {**reported, "videoId": "abc123"}
+        )
         self.assertNotIn(f"getattr:{file_path}", self.fs.last_access_results)
 
     def test_cached_listing_uses_duration_estimate(self):
@@ -1267,11 +1537,29 @@ class TestYouTubeMusicFSBackgroundWork(YouTubeMusicFSTestCase):
         self.fs.logger.warning.assert_called_once()
 
     def test_automatic_refresh_prefetches_after_liked_songs(self):
-        self.fs.last_fs_activity = time.time() - 20
+        self.fs.last_fs_activity = 92.75
+
+        def wait_for_quiet(seconds):
+            self.assertEqual(seconds, 15)
+            self.assertEqual(self.refresh_state()["phase"], "scheduled")
+            self.assertEqual(
+                self.refresh_state()["last_result"], "waiting for idle filesystem"
+            )
+            self.assertIs(self.refresh_state()["running"], False)
+            return True
+
+        def begin_prefetch():
+            self.assertEqual(self.refresh_state()["phase"], "liked_songs")
+            self.assertIs(self.refresh_state()["running"], True)
+            self.assertIsNone(self.refresh_state()["last_result"])
+            return True
 
         with (
-            patch.object(self.fs, "_sleep_refresh_delay", return_value=True),
-            patch.object(self.fs, "_prefetch_playlist_album_contents") as mock_prefetch,
+            patch("ytmusicfs.filesystem.time.time", return_value=100.75),
+            patch.object(self.fs, "_sleep_refresh_delay", side_effect=wait_for_quiet),
+            patch.object(
+                self.fs, "_prefetch_playlist_album_contents", side_effect=begin_prefetch
+            ) as mock_prefetch,
         ):
             self.fs._automatic_refresh_after_mount()
 
@@ -1279,6 +1567,10 @@ class TestYouTubeMusicFSBackgroundWork(YouTubeMusicFSTestCase):
         mock_prefetch.assert_called_once_with()
         state = self.refresh_state()
         self.assertEqual(state["last_result"], "ok")
+        self.assertEqual(state["phase"], "idle")
+        self.assertEqual(state["last_started"], 100)
+        self.assertEqual(state["last_finished"], 100)
+        self.assertEqual(state["backoffs"], 0)
         self.assertFalse(state["running"])
 
     def test_automatic_refresh_stops_when_cancelled_before_start(self):
@@ -1287,6 +1579,34 @@ class TestYouTubeMusicFSBackgroundWork(YouTubeMusicFSTestCase):
 
         self.mock_fetcher.refresh_liked_songs_automatic.assert_not_called()
         self.assertEqual(self.refresh_state()["phase"], "scheduled")
+
+    def test_automatic_refresh_does_not_report_success_after_prefetch_is_cancelled(
+        self,
+    ):
+        self.fs.last_fs_activity = 0
+        self.mock_fetcher.PLAYLIST_REGISTRY = [
+            {"type": "album", "id": "MPREb_one", "path": "/albums/One", "name": "One"}
+        ]
+
+        def stop_after_liked_songs():
+            self.mock_thread_manager.is_shutdown.return_value = True
+
+        self.mock_fetcher.refresh_liked_songs_automatic.side_effect = (
+            stop_after_liked_songs
+        )
+        with (
+            patch("ytmusicfs.filesystem.time.time", return_value=100),
+            patch.object(self.fs, "_sleep_refresh_delay", return_value=True),
+        ):
+            self.fs._automatic_refresh_after_mount()
+
+        state = self.refresh_state()
+        self.assertEqual(state["last_result"], "cancelled during shutdown")
+        self.assertEqual(state["phase"], "idle")
+        self.assertEqual(state["last_started"], 100)
+        self.assertEqual(state["last_finished"], 100)
+        self.assertIs(state["running"], False)
+        self.mock_fetcher.fetch_playlist_content.assert_not_called()
 
     def test_automatic_refresh_backs_off_while_active_then_can_be_cancelled(self):
         self.fs.last_fs_activity = time.time() + 60
@@ -1569,13 +1889,25 @@ class TestYouTubeMusicFSBackgroundWork(YouTubeMusicFSTestCase):
         result = self.fs._auto_repair_on_stream_unavailable("old", path)
 
         self.assertEqual(result, "new")
-        mock_repairer_class.assert_called_once()
-        dependencies = mock_repairer_class.call_args.args[0]
-        self.assertFalse(dependencies.sync_account)
+        mock_repairer_class.assert_called_once_with(
+            RepairDependencies(
+                client=self.mock_client,
+                cache=self.mock_cache,
+                processor=self.fs.processor,
+                yt_dlp=self.mock_yt_dlp_utils,
+                browser="brave",
+                sync_account=False,
+                logger=self.fs.logger,
+            )
+        )
+        repairer._plan_one.assert_called_once_with({"videoId": "old", "path": path})
         repairer._replace_cached_liked_track.assert_called_once_with(
             "old", path, repair.old_track, repair.replacement
         )
         self.mock_cache.clear_unavailable_track.assert_called_once_with("old", path)
+        self.mock_cache.record_repair_trigger.assert_called_once_with(
+            [{"old_video_id": "old", "new_video_id": "new", "path": path}]
+        )
         self.assertEqual(self.fs.hot_paths[path].video_id, "new")
         self.assertEqual(self.fs.hot_paths[path].attrs["videoId"], "new")
 

@@ -1163,16 +1163,17 @@ class YouTubeMusicFS(Operations):  # type: ignore[misc]
             )
             return
 
-        self._prefetch_playlist_album_contents()
+        prefetch_finished = self._prefetch_playlist_album_contents()
 
         self._set_refresh_state(
             running=False,
             phase="idle",
             last_finished=int(time.time()),
-            last_result="ok",
+            last_result="ok" if prefetch_finished else "cancelled during shutdown",
         )
 
-    def _prefetch_playlist_album_contents(self) -> None:
+    def _prefetch_playlist_album_contents(self) -> bool:
+        """Prefetch missing library entries and report whether it ran to completion."""
         entries = [
             entry
             for entry in self.fetcher.PLAYLIST_REGISTRY
@@ -1186,16 +1187,16 @@ class YouTubeMusicFS(Operations):  # type: ignore[misc]
             current=None,
         )
         if not entries:
-            return
+            return True
 
         self._set_refresh_state(phase="playlist_prefetch")
         for entry in entries:
             if self.thread_manager.is_shutdown():
                 self._set_playlist_prefetch_state(current=None)
                 self._set_refresh_state(last_result="cancelled during shutdown")
-                return
+                return False
             if not self._wait_for_playlist_prefetch_idle():
-                return
+                return False
 
             path = entry.get("path")
             playlist_id = entry.get("id")
@@ -1217,6 +1218,7 @@ class YouTubeMusicFS(Operations):  # type: ignore[misc]
                 self.logger.warning("Playlist prefetch failed for %s: %s", path, exc)
             finally:
                 self._set_playlist_prefetch_state(current=None)
+        return True
 
     def _wait_for_playlist_prefetch_idle(self) -> bool:
         while time.time() - self.last_fs_activity < self.PLAYLIST_PREFETCH_IDLE_SECONDS:

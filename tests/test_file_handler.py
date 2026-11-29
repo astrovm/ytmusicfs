@@ -729,8 +729,9 @@ class TestFileHandler(unittest.TestCase):
         )
         self.yt_dlp_utils.extract_stream_url_async.return_value = future
 
-        with patch.object(
-            self.file_handler, "_stream_content", return_value=b"payload"
+        with (
+            patch("ytmusicfs.file_handler.time.time", return_value=100),
+            patch.object(self.file_handler, "_stream_content", return_value=b"payload"),
         ):
             self.assertEqual(
                 self.file_handler.read(path, size=1024, offset=0, fh=first_fh),
@@ -741,9 +742,12 @@ class TestFileHandler(unittest.TestCase):
         second_fh = self.file_handler.open(path, video_id)
         self.file_handler.record_stat_callback = Mock()
 
-        with patch.object(
-            self.file_handler, "_stream_content", return_value=b"again"
-        ) as mock_stream:
+        with (
+            patch("ytmusicfs.file_handler.time.time", return_value=100 + 3600),
+            patch.object(
+                self.file_handler, "_stream_content", return_value=b"again"
+            ) as mock_stream,
+        ):
             self.assertEqual(
                 self.file_handler.read(path, size=1024, offset=0, fh=second_fh),
                 b"again",
@@ -753,6 +757,9 @@ class TestFileHandler(unittest.TestCase):
             video_id, "brave"
         )
         file_info = self.file_handler.open_files[second_fh]
+        self.assertEqual(file_info["format_id"], "141")
+        self.assertEqual(file_info["headers"]["User-Agent"], "UnitTest")
+        self.assertEqual(file_info["cookies"], {"CONSENT": "YES+"})
         mock_stream.assert_called_once_with(
             StreamRequest(
                 url="https://example.com/audio.m4a",
@@ -1480,6 +1487,7 @@ class TestFileHandler(unittest.TestCase):
             )
         )
         fh = handler.open(path, video_id)
+        handler.open_files[fh]["error"] = "previous transient read failure"
 
         # First call fails, second succeeds
         error_future = Future()
@@ -1503,12 +1511,45 @@ class TestFileHandler(unittest.TestCase):
             success_future,
         ]
 
-        with patch.object(handler, "_stream_content", return_value=b"repaired_audio"):
+        with patch.object(
+            handler, "_stream_content", return_value=b"repaired_audio"
+        ) as stream:
             data = handler.read(path, size=1024, offset=0, fh=fh)
 
         self.assertEqual(data, b"repaired_audio")
         callback.assert_called_once_with(video_id, path)
-        self.assertEqual(handler.open_files[fh]["video_id"], new_video_id)
+        self.assertEqual(
+            self.yt_dlp_utils.extract_stream_url_async.call_args_list,
+            [call(video_id, "brave"), call(new_video_id, "brave")],
+        )
+        stream.assert_called_once()
+        self.assertEqual(
+            stream.call_args.args[0].url, "https://example.com/new_stream.m4a"
+        )
+        info = handler.open_files[fh]
+        self.assertEqual(info["video_id"], new_video_id)
+        self.assertEqual(
+            info["cache_path"], str(self.cache_dir / "audio" / f"{new_video_id}.m4a")
+        )
+        self.assertEqual(info["status"], "ready")
+        self.assertIsNone(info["error"])
+
+    def test_auto_repair_rejects_the_same_unavailable_video(self):
+        path = "/liked_songs/Copy.m4a"
+        handler = self.file_handler
+        fh = handler.open(path, "same")
+        handler.on_stream_unavailable = Mock(return_value="same")
+        future = Future()
+        future.set_result({"status": "error", "error": "Video unavailable"})
+        self.yt_dlp_utils.extract_stream_url_async.return_value = future
+
+        with self.assertRaises(OSError) as rejected:
+            handler.read(path, 1, 0, fh)
+
+        self.assertEqual(rejected.exception.errno, errno.ENOENT)
+        self.yt_dlp_utils.extract_stream_url_async.assert_called_once_with(
+            "same", "brave"
+        )
 
     def test_read_auto_repair_raises_when_callback_returns_none(self):
         """Auto-repair should raise ENOENT when callback returns no replacement."""
@@ -1903,12 +1944,46 @@ class TestFileHandlerCaches(_RealFileHandlerMixin, unittest.TestCase):
         with patch("ytmusicfs.file_handler.time.time", return_value=101):
             self.handler.release(path, fh)
 
-        record = self.handler.get_recent_handles()[-1]
-        self.assertEqual(record["open_ms"], 1000)
-        self.assertEqual(record["read_calls"], 1)
-        self.assertEqual(record["requested_bytes"], 2)
-        self.assertEqual(record["read_ranges"], [[0, 2]])
-        self.assertFalse(record["stream_extracted"])
+        self.assertEqual(
+            self.handler.get_recent_handles()[-1],
+            {
+                "path": path,
+                "video_id": "vid",
+                "read_calls": 1,
+                "requested_bytes": 2,
+                "read_ranges": [[0, 2]],
+                "bytes_read": 3,
+                "stream_extracted": False,
+                "format_id": "141",
+                "cache_started": False,
+                "open_ms": 1000,
+            },
+        )
+
+    def test_release_reports_zero_metrics_when_a_handle_has_no_samples(self):
+        path = "/liked_songs/a.m4a"
+        fh = self.handler.open(path, "vid")
+        # Minimal handle state from a read path that never reached telemetry.
+        self.handler.open_files[fh] = {"video_id": "vid"}
+
+        with patch("ytmusicfs.file_handler.time.time", return_value=101):
+            self.assertEqual(self.handler.release(path, fh), 0)
+
+        self.assertEqual(
+            self.handler.get_recent_handles()[-1],
+            {
+                "path": path,
+                "video_id": "vid",
+                "read_calls": 0,
+                "requested_bytes": 0,
+                "read_ranges": [],
+                "bytes_read": 0,
+                "stream_extracted": False,
+                "format_id": None,
+                "cache_started": False,
+                "open_ms": 0,
+            },
+        )
 
     def test_cached_range_drops_index_when_part_file_vanishes(self):
         fh = self._open(stream_url=None)
