@@ -1574,7 +1574,9 @@ class TestFileHandlerStreamInfo(_RealFileHandlerMixin, unittest.TestCase):
 
     def test_summarize_auth_labels_authorization_scheme(self):
         self.assertEqual(
-            FileHandler._summarize_auth({"Authorization": "Bearer abc"}, None),
+            FileHandler._summarize_auth(
+                {"Authorization": "Bearer fixture-token extra-data"}, None
+            ),
             ("Bearer", False, []),
         )
         self.assertEqual(

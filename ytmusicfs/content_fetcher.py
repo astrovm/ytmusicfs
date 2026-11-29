@@ -384,12 +384,12 @@ class ContentFetcher:
     ) -> list[str]:
         """List playlists/albums/liked_songs instantly using cached data."""
         if not directory_path:
-            root_paths = {
+            root_paths: dict[str | None, str] = {
                 "playlist": "/playlists",
                 "album": "/albums",
                 "liked_songs": "/liked_songs",
             }
-            directory_path = root_paths.get(playlist_type) if playlist_type else None
+            directory_path = root_paths.get(playlist_type)
             if not directory_path:
                 self.logger.error(f"Invalid playlist type: {playlist_type}")
                 return [".", ".."]
