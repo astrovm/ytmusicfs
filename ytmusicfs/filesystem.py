@@ -87,7 +87,8 @@ class YouTubeMusicFS(Operations):  # type: ignore[misc]
     def __init__(
         self,
         cache_dir: str | None = None,
-        browser: str = "",
+        *,
+        browser: str,
     ) -> None:
         """Build the filesystem components in dependency order."""
         self.logger = add_secret_redaction(logging.getLogger("YTMusicFS"))
@@ -1492,7 +1493,8 @@ def mount_ytmusicfs(
     mount_point: str,
     cache_dir: str | None = None,
     foreground: bool = False,
-    browser: str = "",
+    *,
+    browser: str,
 ) -> None:
     """Mount the YouTube Music filesystem.
 
