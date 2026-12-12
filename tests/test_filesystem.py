@@ -1278,6 +1278,21 @@ class TestYouTubeMusicFS(YouTubeMusicFSTestCase):
         )
         set_fuse_log_level.assert_called_once_with(logging.WARNING)
 
+    def test_mount_with_only_a_mount_point_runs_in_background_without_browser(self):
+        with (
+            patch("ytmusicfs.filesystem.FUSE") as mock_fuse,
+            patch("ytmusicfs.filesystem.YouTubeMusicFS") as mock_fs_class,
+            patch.object(logging.getLogger("fuse"), "setLevel"),
+        ):
+            mount_ytmusicfs("/tmp/ytmusic")
+
+        mock_fs_class.assert_called_once_with(cache_dir=None, browser="")
+        mock_fuse.assert_called_once()
+        self.assertEqual(
+            mock_fuse.call_args.args, (mock_fs_class.return_value, "/tmp/ytmusic")
+        )
+        self.assertIs(mock_fuse.call_args.kwargs["foreground"], False)
+
 
 class TestYouTubeMusicFSUnlistedPaths(YouTubeMusicFSTestCase):
     """Lookups of paths whose folder has not been listed since mounting."""
