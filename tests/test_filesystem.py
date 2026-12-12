@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import Future
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -95,18 +96,18 @@ class YouTubeMusicFSTestCase(unittest.TestCase):
 class TestYouTubeMusicFS(YouTubeMusicFSTestCase):
     """Directory listing, attributes and the status file."""
 
-    def test_mount_leaves_an_omitted_browser_unset_at_authentication(self):
+    def test_mount_stops_when_authentication_fails(self):
         with (
             patch("ytmusicfs.filesystem.ThreadManager"),
             patch(
                 "ytmusicfs.filesystem.YTMusicAuthAdapter",
-                side_effect=ValueError("browser required"),
+                side_effect=ValueError("no cookies"),
             ) as auth,
-            self.assertRaisesRegex(ValueError, "browser required"),
+            self.assertRaisesRegex(ValueError, "no cookies"),
         ):
-            YouTubeMusicFS(cache_dir=self.temp_dir)
+            YouTubeMusicFS(cache_dir=self.temp_dir, browser="brave")
 
-        self.assertEqual(auth.call_args.kwargs["browser"], "")
+        self.assertEqual(auth.call_args.kwargs["browser"], "brave")
 
     def test_mount_wires_shared_client_cache_and_worker_dependencies(self):
         logger = self.mount_logger
@@ -1247,24 +1248,32 @@ class TestYouTubeMusicFS(YouTubeMusicFSTestCase):
         with self.assertNoLogs("test", level="ERROR"):
             self.fs.destroy("/mnt")
 
-    def test_mount_uses_short_kernel_metadata_ttls(self):
-        attr_timeout = YouTubeMusicFS.FUSE_ATTR_TIMEOUT
-        entry_timeout = YouTubeMusicFS.FUSE_ENTRY_TIMEOUT
-        negative_timeout = YouTubeMusicFS.FUSE_NEGATIVE_TIMEOUT
+    @contextmanager
+    def patched_mount(self):
+        """Fake FUSE, the filesystem class, the fuse logger, and user 1234:2345."""
         with (
-            patch("ytmusicfs.filesystem.FUSE") as mock_fuse,
-            patch("ytmusicfs.filesystem.YouTubeMusicFS") as mock_fs_class,
+            patch("ytmusicfs.filesystem.FUSE") as fuse,
+            patch("ytmusicfs.filesystem.YouTubeMusicFS", autospec=True) as fs_class,
             patch("ytmusicfs.filesystem.os.getuid", return_value=1234),
             patch("ytmusicfs.filesystem.os.getgid", return_value=2345),
             patch.object(logging.getLogger("fuse"), "setLevel") as set_fuse_log_level,
         ):
+            yield SimpleNamespace(
+                fuse=fuse, fs_class=fs_class, set_fuse_log_level=set_fuse_log_level
+            )
+
+    def test_mount_uses_short_kernel_metadata_ttls(self):
+        attr_timeout = YouTubeMusicFS.FUSE_ATTR_TIMEOUT
+        entry_timeout = YouTubeMusicFS.FUSE_ENTRY_TIMEOUT
+        negative_timeout = YouTubeMusicFS.FUSE_NEGATIVE_TIMEOUT
+        with self.patched_mount() as mount:
             mount_ytmusicfs(
                 "/tmp/ytmusic", cache_dir="/tmp/cache", browser="brave", foreground=True
             )
 
-        mock_fs_class.assert_called_once_with(cache_dir="/tmp/cache", browser="brave")
-        mock_fuse.assert_called_once_with(
-            mock_fs_class.return_value,
+        mount.fs_class.assert_called_once_with(cache_dir="/tmp/cache", browser="brave")
+        mount.fuse.assert_called_once_with(
+            mount.fs_class.return_value,
             "/tmp/ytmusic",
             raw_fi=True,
             foreground=True,
@@ -1276,7 +1285,15 @@ class TestYouTubeMusicFS(YouTubeMusicFSTestCase):
             entry_timeout=entry_timeout,
             negative_timeout=negative_timeout,
         )
-        set_fuse_log_level.assert_called_once_with(logging.WARNING)
+        mount.set_fuse_log_level.assert_called_once_with(logging.WARNING)
+
+    def test_mount_defaults_to_background_and_the_default_cache_directory(self):
+        with self.patched_mount() as mount:
+            mount_ytmusicfs("/tmp/ytmusic", browser="brave")
+
+        mount.fs_class.assert_called_once_with(cache_dir=None, browser="brave")
+        mount.fuse.assert_called_once()
+        self.assertIs(mount.fuse.call_args.kwargs["foreground"], False)
 
 
 class TestYouTubeMusicFSUnlistedPaths(YouTubeMusicFSTestCase):
