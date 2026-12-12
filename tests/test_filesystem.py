@@ -96,6 +96,19 @@ class YouTubeMusicFSTestCase(unittest.TestCase):
 class TestYouTubeMusicFS(YouTubeMusicFSTestCase):
     """Directory listing, attributes and the status file."""
 
+    def test_mount_stops_when_authentication_fails(self):
+        with (
+            patch("ytmusicfs.filesystem.ThreadManager"),
+            patch(
+                "ytmusicfs.filesystem.YTMusicAuthAdapter",
+                side_effect=ValueError("no cookies"),
+            ) as auth,
+            self.assertRaisesRegex(ValueError, "no cookies"),
+        ):
+            YouTubeMusicFS(cache_dir=self.temp_dir, browser="brave")
+
+        self.assertEqual(auth.call_args.kwargs["browser"], "brave")
+
     def test_mount_wires_shared_client_cache_and_worker_dependencies(self):
         logger = self.mount_logger
         self.assertEqual(logger.name, "YTMusicFS")
@@ -1237,10 +1250,10 @@ class TestYouTubeMusicFS(YouTubeMusicFSTestCase):
 
     @contextmanager
     def patched_mount(self):
-        """Mount with a fake FUSE and filesystem class, as user 1234 of group 2345."""
+        """Fake FUSE, the filesystem class, the fuse logger, and user 1234:2345."""
         with (
             patch("ytmusicfs.filesystem.FUSE") as fuse,
-            patch("ytmusicfs.filesystem.YouTubeMusicFS") as fs_class,
+            patch("ytmusicfs.filesystem.YouTubeMusicFS", autospec=True) as fs_class,
             patch("ytmusicfs.filesystem.os.getuid", return_value=1234),
             patch("ytmusicfs.filesystem.os.getgid", return_value=2345),
             patch.object(logging.getLogger("fuse"), "setLevel") as set_fuse_log_level,
