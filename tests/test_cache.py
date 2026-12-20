@@ -1419,6 +1419,18 @@ class TestCacheManager(unittest.TestCase):
         self.assertIsNone(self.cache.get(f"{parent}_listing"))
         self.assertIsNone(self.cache.get_directory_listing_with_attrs(parent))
 
+    def test_repair_after_reopen_removes_the_persisted_parent_listing(self):
+        parent = "/playlists/Mix"
+        self.cache.set_directory_listing_with_attrs(parent, {"song.m4a": FILE_ATTRS})
+        self._reopen()
+        self.assertNotIn(parent, self.cache.directory_listings_cache)
+
+        self.cache.invalidate_repaired_paths(
+            [{"old_video_id": "old1", "path": f"{parent}/song.m4a"}]
+        )
+
+        self.assertIsNone(self._reopen().get_directory_listing_with_attrs(parent))
+
     def test_invalidate_repaired_paths_skips_incomplete_repairs(self):
         self.cache.unavailable_video_ids.add("old1")
         self.cache.directory_listings_cache["/p"] = {"data": {}, "time": time.time()}
@@ -1490,6 +1502,8 @@ class TestCacheManager(unittest.TestCase):
         self.cache.close()
         self.cache.close()
         self.assertTrue(self.cache._closed)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            self.cache.conn.execute("SELECT 1")
         self.assertEqual(self.cache._pending_writes, 0)
 
     def test_destructor_does_not_leak_a_close_failure(self):
