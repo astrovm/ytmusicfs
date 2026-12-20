@@ -1,3 +1,4 @@
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -21,3 +22,27 @@ def ascii_default_text_files(monkeypatch):
 
     monkeypatch.setattr(Path, "read_text", read_text)
     monkeypatch.setattr(Path, "write_text", write_text)
+
+
+@pytest.fixture(autouse=True)
+def check_database_cleanup(monkeypatch):
+    """Report a leaked connection in the owning test, before pytest shuts down."""
+    connect = sqlite3.connect
+    connections = []
+
+    def track(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connections.append(connection)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", track)
+    yield
+    leaked = 0
+    for connection in connections:
+        try:
+            _ = connection.in_transaction
+        except sqlite3.ProgrammingError:
+            continue
+        connection.close()
+        leaked += 1
+    assert not leaked, f"{leaked} SQLite connection(s) left open"
