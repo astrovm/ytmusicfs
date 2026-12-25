@@ -288,7 +288,7 @@ ytmusicfs service {install,start,stop,restart,status}
 - **Instant library.** On mount, YTMusicFS shows your saved library right away.
 - **Background refresh.** It refreshes the playlist and album lists from YouTube Music in the background, so new playlists appear a few seconds after mounting.
 - **First mount waits.** With nothing saved yet, the first mount waits for that fetch.
-- **Liked songs later.** The expensive liked-song refresh runs later in a delayed background worker that waits for the mounted filesystem to be idle, so file managers do not wait on YouTube Music.
+- **Liked songs later.** The expensive liked-song refresh runs later in a delayed background worker that waits for the mounted filesystem to be idle, so file managers do not wait on YouTube Music. After `ytmusicfs cache refresh` or `ytmusicfs cache clear`, it starts at once.
 - **Songs inside a playlist or album.** They are saved for 30 days. To see changes sooner, run `ytmusicfs cache refresh`.
 - **Same names.** When two songs, playlists or albums would have the same name, the later ones get their YouTube ID added, such as `Artist - Song [dQw4w9WgXcQ].m4a`.
 - **Check progress.** The `/.ytmusicfs/status.json` file shows current refresh state.

@@ -97,14 +97,23 @@ pub struct Unavailable {
     pub reason: Option<String>,
 }
 
-/// A dead track that this library plays as another song. YouTube goes on listing the dead one
-/// until the account changes.
+/// A dead track that this library plays as another song. YouTube goes on listing the dead one.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Replaced {
+struct Replaced {
     #[serde(rename = "videoId")]
+    id: String,
+    song: Song,
+    /// Whether the account still likes the dead one.
+    liked: bool,
+}
+
+/// A liked song that does not play: its ID in the account, its path, and the song that plays
+/// instead.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeadLike {
     pub id: String,
     pub path: String,
-    pub song: Song,
+    pub song: Option<Song>,
 }
 
 /// A folder that was empty or failed to load, so that asking again right away does not
@@ -235,7 +244,10 @@ impl Library {
             let earlier = known.iter().filter(|known| known.path == folder.path);
             !earlier.map(|known| &known.id).eq([&folder.id])
         };
-        let new = folders.iter().filter(is_new);
+        let named = folders
+            .iter()
+            .filter(|folder| folder.kind != Kind::LikedSongs);
+        let new = named.filter(is_new);
         let new: Vec<_> = new.map(|folder| folder.path.clone()).collect();
         self.set_folders(folders);
         for path in new {
@@ -356,6 +368,9 @@ impl Library {
         {
             bail!("{} is another folder now", folder.path);
         }
+        if folder.kind == Kind::LikedSongs {
+            self.update_likes(&playlist);
+        }
         let listing = self.save(&folder.path, self.with_replacements(tracks));
         info!("{} has {} tracks", folder.path, listing.tracks.len());
         Ok(listing)
@@ -370,6 +385,29 @@ impl Library {
             }
         }
         tracks
+    }
+
+    /// Notices likes that were removed or added somewhere else.
+    fn update_likes(&self, liked: &Playlist) {
+        if is_partial(liked.entries.len(), liked.total) {
+            return;
+        }
+        let ids: HashSet<_> = liked.entries.iter().map(|entry| &entry.id).collect();
+        for mut track in self.replaced() {
+            if track.liked != ids.contains(&track.id) {
+                track.liked = !track.liked;
+                self.save_replaced(track);
+            }
+        }
+    }
+
+    fn replaced(&self) -> Vec<Replaced> {
+        lock(&self.state).replaced.values().cloned().collect()
+    }
+
+    fn save_replaced(&self, track: Replaced) {
+        self.store.set(&replaced_key(&track.id), &track);
+        lock(&self.state).replaced.insert(track.id.clone(), track);
     }
 
     fn hold(&self, folder: &Folder, outcome: Result<Arc<Listing>, String>) {
@@ -413,25 +451,51 @@ impl Library {
         lock(&self.state).unavailable.get(id).cloned()
     }
 
-    /// Unavailable tracks among the liked songs.
-    pub fn unavailable_liked_songs(&self) -> Vec<Unavailable> {
+    /// Dead tracks of a folder, as IDs and paths.
+    pub fn unavailable_in(&self, folder: &str) -> Vec<(String, String)> {
+        let listing = self.peek(folder).unwrap_or_default();
         let state = lock(&self.state);
-        let mut tracks: Vec<_> = state.unavailable.values().cloned().collect();
-        tracks.retain(|track| {
-            let path = track.path.as_deref();
-            path.is_some_and(|path| parent_and_name(path).0 == LIKED_SONGS)
-        });
-        tracks.sort_by(|a, b| a.path.cmp(&b.path));
+        let tracks = listing.tracks.iter();
+        let tracks = tracks.filter(|track| state.unavailable.contains_key(&track.id));
         tracks
+            .map(|track| (track.id.clone(), format!("{folder}/{}", track.filename)))
+            .collect()
     }
 
-    /// Liked songs that only this library plays as another song.
-    pub fn replaced_liked_songs(&self) -> Vec<Replaced> {
-        let state = lock(&self.state);
-        let mut tracks: Vec<_> = state.replaced.values().cloned().collect();
-        tracks.retain(|track| parent_and_name(&track.path).0 == LIKED_SONGS);
-        tracks.sort_by(|a, b| a.path.cmp(&b.path));
-        tracks
+    /// Dead tracks that the account likes, whether or not another song plays instead of them.
+    pub fn dead_likes(&self) -> Vec<DeadLike> {
+        let mut replaced = self.replaced();
+        replaced.retain(|track| track.liked);
+        replaced.sort_by(|a, b| a.id.cmp(&b.id));
+        // A replacement can be dead too, but the account does not know that one.
+        let mut dead = self.unavailable_in(LIKED_SONGS);
+        dead.retain(|(id, _)| replaced.iter().all(|track| track.song.id != *id));
+        let dead = dead.into_iter().map(|(id, path)| DeadLike {
+            id,
+            path,
+            song: None,
+        });
+
+        let listing = self.peek(LIKED_SONGS).unwrap_or_default();
+        let replaced = replaced.into_iter().filter_map(|track| {
+            let mut tracks = listing.tracks.iter();
+            let file = tracks.find(|file| file.id == track.song.id)?;
+            Some(DeadLike {
+                id: track.id,
+                path: format!("{LIKED_SONGS}/{}", file.filename),
+                song: Some(track.song),
+            })
+        });
+        dead.chain(replaced).collect()
+    }
+
+    /// Remembers that the account no longer likes a dead track.
+    pub fn remove_like(&self, id: &str) {
+        let replaced = lock(&self.state).replaced.get(id).cloned();
+        if let Some(mut track) = replaced {
+            track.liked = false;
+            self.save_replaced(track);
+        }
     }
 
     /// Hides a track that YouTube no longer plays.
@@ -480,48 +544,53 @@ impl Library {
         same_id.or_else(|| listing.track(name)).cloned()
     }
 
+    /// The song that plays instead of a dead track.
+    pub fn replacement(&self, id: &str) -> Option<Song> {
+        let state = lock(&self.state);
+        state.replaced.get(id).map(|track| track.song.clone())
+    }
+
     /// Plays another song for a dead track in every folder, now and after they are refreshed.
-    pub fn replace_track(&self, old_id: &str, path: &str, song: &Song) {
+    pub fn replace_track(&self, old_id: &str, song: &Song) {
         // What dies can be a replacement itself. YouTube only knows the track before that one.
-        let mut replaced: Vec<_> = lock(&self.state).replaced.values().cloned().collect();
-        replaced.retain(|track| track.song.id == old_id);
+        let mut replaced = self.replaced();
+        replaced.retain(|track| track.id == old_id || track.song.id == old_id);
         if replaced.is_empty() {
+            let liked = self.peek(LIKED_SONGS).unwrap_or_default();
             replaced.push(Replaced {
                 id: old_id.to_owned(),
-                path: path.to_owned(),
                 song: song.clone(),
+                liked: liked.tracks.iter().any(|track| track.id == old_id),
             });
         }
         self.forget(old_id);
+        let mut dead = HashSet::from([old_id.to_owned()]);
         for mut track in replaced {
-            track.song = song.clone();
-            self.store.set(&replaced_key(&track.id), &track);
-            lock(&self.state).replaced.insert(track.id.clone(), track);
+            // What played until now, unless this is the first replacement.
+            dead.insert(std::mem::replace(&mut track.song, song.clone()).id);
+            self.save_replaced(track);
         }
         // It plays, whatever was said about it earlier.
         self.forget(&song.id);
 
-        let (parent, name) = parent_and_name(path);
         let folders = self.folders().into_iter().map(|folder| folder.path);
         let mut paths: HashSet<_> = folders.collect();
-        paths.insert(parent.to_owned());
-        for folder in paths {
-            self.change_tracks(&folder, |tracks| {
-                for track in tracks {
-                    let is_file = folder == parent && track.filename == name;
-                    if is_file || track.id == old_id {
-                        track.play(song);
-                    }
-                }
+        paths.insert(LIKED_SONGS.into());
+        for path in paths {
+            self.change_tracks(&path, |tracks| {
+                let dead = tracks.iter_mut().filter(|track| dead.contains(&track.id));
+                dead.for_each(|track| track.play(song));
             });
         }
     }
 
-    /// Removes a dead track from a folder.
-    pub fn remove_track(&self, id: &str, path: &str) {
-        let (parent, _) = parent_and_name(path);
-        self.change_tracks(parent, |tracks| tracks.retain(|track| track.id != id));
-        self.forget(id);
+    /// Removes a dead track from the liked songs, and the song that plays instead.
+    pub fn remove_liked_song(&self, id: &str) {
+        let song = self.replacement(id).map(|song| song.id);
+        self.change_tracks(LIKED_SONGS, |tracks| {
+            tracks.retain(|track| track.id != id && Some(&track.id) != song.as_ref());
+        });
+        self.remove_like(id);
     }
 
     fn change_tracks(&self, path: &str, change: impl FnOnce(&mut Vec<Track>)) {
@@ -983,21 +1052,10 @@ mod tests {
         let setup = setup();
         let path = "/liked_songs/Artist - One.m4a";
         setup.library.mark_unavailable("a1", path, "gone");
-        setup
-            .library
-            .mark_unavailable("a2", "/playlists/Mix/Artist - Two.m4a", "gone");
-        setup
-            .library
-            .mark_unavailable("a0", "/liked_songs/Artist - Zero.m4a", "gone");
         for library in [&setup.library, &open(&setup.youtube, &setup.folder, PAUSE)] {
             let track = library.unavailable("a1").unwrap();
             assert_eq!(track.path.as_deref(), Some(path));
             assert_eq!(track.reason.as_deref(), Some("gone"));
-            let liked = library.unavailable_liked_songs().into_iter();
-            assert_eq!(
-                liked.map(|track| track.id).collect::<Vec<_>>(),
-                ["a1", "a0"]
-            );
             assert!(library.unavailable("other").is_none());
         }
     }
@@ -1038,12 +1096,13 @@ mod tests {
     fn a_replacement_keeps_the_file_name() {
         let setup = setup();
         setup.youtube.set_playlist("PL1", &[ONE, TWO]);
+        setup.library.set_folders(vec![liked(), mix()]);
         setup.library.listing(&mix()).unwrap();
         let path = "/playlists/Mix/Artist - One.m4a";
         setup.library.mark_unavailable("aaaaaaaaaa1", path, "gone");
         setup.library.mark_no_replacement("aaaaaaaaaa1", path);
         let new = song("new1", &["B - Topic", "C"], None);
-        setup.library.replace_track("aaaaaaaaaa1", path, &new);
+        setup.library.replace_track("aaaaaaaaaa1", &new);
         let library = open(&setup.youtube, &setup.folder, PAUSE);
         let listing = library.peek("/playlists/Mix").unwrap();
         assert_eq!(
@@ -1060,13 +1119,19 @@ mod tests {
         assert!(library.unavailable("aaaaaaaaaa1").is_none());
         assert!(setup.library.unavailable("aaaaaaaaaa1").is_none());
         assert!(!library.has_no_replacement("aaaaaaaaaa1"));
-        // By name, when the ID in the list is another one.
-        let newer = song("new2", &["C"], Some(9));
-        library.replace_track("aaaaaaaaaa1", path, &newer);
-        let listing = library.peek("/playlists/Mix").unwrap();
-        assert_eq!(listing.tracks[0].id, "new2");
-        assert_eq!(listing.tracks[0].duration_seconds, Some(9));
-        assert_eq!(listing.tracks[1].id, "aaaaaaaaaa2");
+        assert_eq!(library.replacement("aaaaaaaaaa1"), Some(new));
+        assert_eq!(library.replacement("new1"), None);
+    }
+
+    /// The ID in the account, the file name and the song of every dead like.
+    fn dead_likes(library: &Library) -> Vec<(String, String, Option<String>)> {
+        let dead = library.dead_likes().into_iter();
+        dead.map(|dead| (dead.id, dead.path, dead.song.map(|song| song.id)))
+            .collect()
+    }
+
+    fn dead(id: &str, path: &str, song: Option<&str>) -> (String, String, Option<String>) {
+        (id.into(), path.into(), song.map(str::to_owned))
     }
 
     #[test]
@@ -1083,15 +1148,10 @@ mod tests {
         for folder in library.folders().iter().take(2) {
             library.listing(folder).unwrap();
         }
-        let path = "/liked_songs/Artist - One.m4a";
-        library.replace_track("aaaaaaaaaa1", path, &song("new1", &["B"], None));
+        library.replace_track("aaaaaaaaaa1", &song("new1", &["B"], None));
         // The first one died as well.
-        library.replace_track("new1", path, &song("new2", &["C"], None));
-        library.replace_track(
-            "other",
-            "/playlists/Mix/Other.m4a",
-            &song("new3", &["D"], None),
-        );
+        library.replace_track("new1", &song("new2", &["C"], None));
+        library.replace_track("other", &song("new3", &["D"], None));
         let first = |library: &Library, path: &str| {
             library
                 .peek(path)
@@ -1108,32 +1168,81 @@ mod tests {
             assert_eq!(listing.tracks[0].id, "new2", "{}", folder.path);
             assert_eq!(names(&listing)[0], "Artist - One.m4a");
         }
-        let replaced = || {
-            let tracks = library.replaced_liked_songs().into_iter();
-            tracks
-                .map(|track| (track.id, track.song.id))
-                .collect::<Vec<_>>()
-        };
-        let pair = |old: &str, new: &str| (old.to_owned(), new.to_owned());
-        assert_eq!(replaced(), [pair("aaaaaaaaaa1", "new2")]);
 
         // The first one plays again.
-        library.replace_track("new2", path, &song("aaaaaaaaaa1", &["Artist"], None));
+        library.replace_track("new2", &song("aaaaaaaaaa1", &["Artist"], None));
         assert_eq!(
             first(library, "/liked_songs").as_deref(),
             Some("aaaaaaaaaa1")
         );
-        assert_eq!(replaced(), []);
         let listing = library.refresh(&mix()).unwrap();
         assert_eq!(listing.tracks[0].id, "aaaaaaaaaa1");
+        assert_eq!(library.replacement("aaaaaaaaaa1"), None);
+    }
 
-        let two = "/liked_songs/Artist - Two.m4a";
-        library.replace_track("aaaaaaaaaa2", two, &song("new4", &["D"], None));
-        assert_eq!(replaced(), [pair("aaaaaaaaaa2", "new4")]);
-        library.forget("aaaaaaaaaa2");
-        assert_eq!(replaced(), []);
-        let library = open(&setup.youtube, &setup.folder, PAUSE);
-        assert_eq!(library.replaced_liked_songs().len(), 0);
+    #[test]
+    fn dead_likes_are_those_of_the_account() {
+        let setup = setup();
+        let library = &setup.library;
+        let (one, two) = (
+            "/liked_songs/Artist - One.m4a",
+            "/liked_songs/Artist - Two.m4a",
+        );
+        assert_eq!(dead_likes(library), []);
+        setup.youtube.set_playlist("LM", &[ONE, TWO]);
+        library.listing(&liked()).unwrap();
+        assert_eq!(dead_likes(library), []);
+        // Where it was found dead does not matter, only whether it is liked.
+        library.mark_unavailable("aaaaaaaaaa1", "/playlists/Mix/Other name.m4a", "gone");
+        library.mark_unavailable("other", "/liked_songs/Artist - Two.m4a", "gone");
+        assert_eq!(dead_likes(library), [dead("aaaaaaaaaa1", one, None)]);
+        library.replace_track("aaaaaaaaaa1", &song("new1", &["B"], None));
+        library.replace_track("other", &song("new9", &["B"], None));
+        assert_eq!(
+            dead_likes(library),
+            [dead("aaaaaaaaaa1", one, Some("new1"))]
+        );
+        library.mark_unavailable("aaaaaaaaaa2", two, "gone");
+        // The account knows nothing of a replacement that died.
+        library.mark_unavailable("new1", one, "gone");
+        let expected = [
+            dead("aaaaaaaaaa2", two, None),
+            dead("aaaaaaaaaa1", one, Some("new1")),
+        ];
+        assert_eq!(dead_likes(library), expected);
+        library.replace_track("new1", &song("new2", &["C"], None));
+        let expected = [
+            dead("aaaaaaaaaa2", two, None),
+            dead("aaaaaaaaaa1", one, Some("new2")),
+        ];
+        assert_eq!(dead_likes(library), expected);
+
+        // Someone removed the like elsewhere. A partial answer cannot tell that.
+        let partial = playlist(&[TWO, ("aaaaaaaaaa3", "Three", "Artist", 63)], 3);
+        setup.youtube.set_ytdlp("LM", &[partial]);
+        library.refresh(&liked()).unwrap();
+        assert_eq!(dead_likes(library), expected);
+        setup.youtube.set_playlist("LM", &[TWO]);
+        library.refresh(&liked()).unwrap();
+        assert_eq!(dead_likes(library), [dead("aaaaaaaaaa2", two, None)]);
+        // It is back.
+        setup.youtube.set_playlist("LM", &[ONE, TWO]);
+        library.refresh(&liked()).unwrap();
+        assert_eq!(dead_likes(library), expected);
+        library.reload();
+        assert_eq!(dead_likes(library), expected);
+
+        // A handle that was opened before the first replacement asks again.
+        library.replace_track("aaaaaaaaaa1", &song("new3", &["C"], None));
+        assert_eq!(
+            dead_likes(library)[1],
+            dead("aaaaaaaaaa1", one, Some("new3"))
+        );
+        library.remove_like("aaaaaaaaaa1");
+        library.remove_like("nothing");
+        assert_eq!(dead_likes(library), [dead("aaaaaaaaaa2", two, None)]);
+        // Other folders still need the replacement.
+        assert_eq!(library.replacement("aaaaaaaaaa1").unwrap().id, "new3");
     }
 
     #[test]
@@ -1186,25 +1295,40 @@ mod tests {
     }
 
     #[test]
-    fn a_dead_track_can_be_removed() {
+    fn a_dead_like_can_be_removed() {
         let setup = setup();
-        setup.youtube.set_playlist("PL1", &[ONE, TWO]);
-        setup.library.listing(&mix()).unwrap();
-        let path = "/playlists/Mix/Artist - One.m4a";
-        setup.library.mark_unavailable("aaaaaaaaaa1", path, "gone");
-        setup.library.remove_track("aaaaaaaaaa1", path);
-        let listing = setup.library.peek("/playlists/Mix").unwrap();
-        assert_eq!(names(&listing), ["Artist - Two.m4a"]);
-        assert!(setup.library.unavailable("aaaaaaaaaa1").is_none());
-        // A list without tracks is as good as none.
-        setup.library.remove_track("aaaaaaaaaa2", path);
-        setup.library.reload();
-        assert!(setup.library.peek("/playlists/Mix").is_none());
+        let library = &setup.library;
         // Nothing to change where nothing is known.
-        setup
-            .library
-            .remove_track("aaaaaaaaaa1", "/playlists/Other/A.m4a");
-        assert!(setup.library.peek("/playlists/Other").is_none());
+        library.remove_liked_song("aaaaaaaaaa1");
+        assert!(library.peek("/liked_songs").is_none());
+        for (id, folder) in [("PL1", mix()), ("LM", liked())] {
+            setup.youtube.set_playlist(id, &[ONE, TWO]);
+            library.listing(&folder).unwrap();
+        }
+        let path = "/liked_songs/Artist - One.m4a";
+        library.mark_unavailable("aaaaaaaaaa1", path, "gone");
+        library.remove_liked_song("aaaaaaaaaa1");
+        let names_in = |path: &str| {
+            let listing = library.peek(path).unwrap();
+            listing
+                .tracks
+                .iter()
+                .map(|track| track.filename.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names_in("/liked_songs"), ["Artist - Two.m4a"]);
+        // It is as dead as before in the other folders.
+        assert_eq!(names_in("/playlists/Mix").len(), 2);
+        assert!(library.unavailable("aaaaaaaaaa1").is_some());
+
+        // So is what played instead of it.
+        library.replace_track("aaaaaaaaaa2", &song("new2", &["C"], None));
+        assert_eq!(dead_likes(library).len(), 1);
+        library.remove_liked_song("aaaaaaaaaa2");
+        assert_eq!(dead_likes(library), []);
+        // A list without tracks is as good as none.
+        library.reload();
+        assert!(library.peek("/liked_songs").is_none());
     }
 
     #[test]
@@ -1237,7 +1361,7 @@ mod tests {
         setup.youtube.set_playlist("LM", &[]);
         setup.library.listing(&liked()).unwrap();
         let other = open(&setup.youtube, &setup.folder, PAUSE);
-        other.remove_track("aaaaaaaaaa1", "/playlists/Mix/Artist - One.m4a");
+        other.change_tracks("/playlists/Mix", |tracks| tracks.truncate(1));
         other.mark_unavailable("a", "/liked_songs/A.m4a", "gone");
         assert_eq!(
             setup.library.peek("/playlists/Mix").unwrap().tracks.len(),

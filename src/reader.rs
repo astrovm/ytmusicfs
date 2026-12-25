@@ -77,6 +77,9 @@ pub struct Handle {
     /// The video to play instead, found while the track was open.
     replacement: OnceLock<String>,
     estimated_size: u64,
+    /// The size in the format that this handle reads, once it is known. Another handle can
+    /// read the track in another format.
+    size: OnceLock<u64>,
     /// When its folder was fetched.
     pub time: SystemTime,
     opened: Instant,
@@ -102,6 +105,7 @@ impl Handle {
             id: id.to_owned(),
             replacement: OnceLock::new(),
             estimated_size,
+            size: OnceLock::new(),
             time,
             opened: Instant::now(),
             state: Mutex::new(State {
@@ -117,6 +121,13 @@ impl Handle {
                 requested_bytes: 0,
                 read_ranges: Vec::new(),
             }),
+        }
+    }
+
+    fn remember_size(&self, size: Option<u64>) {
+        if let Some(size) = size {
+            // The first one stays.
+            let _known = self.size.set(size);
         }
     }
 
@@ -170,7 +181,8 @@ impl Reader {
 
     /// The size of an open track. It never waits, not even for a read.
     pub fn size(&self, handle: &Handle) -> u64 {
-        let known = self.audio.size(handle.id());
+        let known = handle.size.get().copied();
+        let known = known.or_else(|| self.audio.size(handle.id()));
         known.unwrap_or(handle.estimated_size)
     }
 
@@ -204,7 +216,11 @@ impl Reader {
         if let Some(error) = state.error {
             return Some(Err(error));
         }
-        let known_size = self.audio.size(handle.id());
+        let known_size = if state.format.is_some() {
+            handle.size.get().copied()
+        } else {
+            self.audio.size(handle.id())
+        };
         if known_size.is_some_and(|known| offset >= known) {
             return Some(Ok(Vec::new()));
         }
@@ -219,6 +235,7 @@ impl Reader {
         {
             state.file = Some(file);
             state.format = Some(format);
+            handle.remember_size(known_size);
         }
         if let Some(file) = &state.file {
             return Some(read_up_to(file, offset, size));
@@ -227,6 +244,7 @@ impl Reader {
         if let Some((data, format)) = self.audio.read(handle.id(), format, offset, size) {
             self.stats.count("range_cache_hits");
             state.format = Some(format);
+            handle.remember_size(known_size);
             return Some(Ok(data));
         }
         let file_size = known_size.unwrap_or(handle.estimated_size);
@@ -255,17 +273,18 @@ impl Reader {
             stream = self.stream(handle, state)?;
             result = self.audio.fetch(handle.id(), &stream, offset, window);
         }
-        let data = result.map_err(|error| {
+        let (data, total) = result.map_err(|error| {
             warn!("Failed to read {}: {error}", handle.path);
             Errno::EIO
         })?;
+        handle.remember_size(total);
         let answer = data[..size.min(data.len())].to_vec();
         state.streamed += data.len() as u64;
         self.audio.keep(handle.id(), &stream.format, offset, &data);
         state.buffers.truncate(BUFFERS - 1);
         state.buffers.push_front(Buffer {
             start: offset,
-            at_end: self.audio.size(handle.id()) == Some(offset + data.len() as u64),
+            at_end: total == Some(offset + data.len() as u64),
             data,
         });
         if state.streamed >= DOWNLOAD_AFTER && !state.downloading {
@@ -288,6 +307,12 @@ impl Reader {
 
     fn find_stream(&self, handle: &Handle, state: &mut State) -> Result<Arc<Stream>, Errno> {
         let path = &handle.path;
+        if state.format.is_none()
+            && let Some(song) = self.library.replacement(handle.id())
+        {
+            // Found since this handle was opened.
+            let _id = handle.replacement.set(song.id);
+        }
         if self.library.unavailable(handle.id()).is_some() {
             self.stats.count("unavailable_cache_hits");
             return Err(Errno::ENOENT);
@@ -350,6 +375,8 @@ impl Reader {
             Ok(stream) => download(&self.audio, &self.streams, id, &stream),
             Err(StreamError::Unavailable(reason)) => {
                 self.library.mark_unavailable(id, path, &reason);
+                // Nobody sees the track now, so nobody else can ask for a replacement.
+                self.repairer.repair_track(id, path);
                 false
             }
             Err(StreamError::Failed(_)) => false,
@@ -598,6 +625,102 @@ mod tests {
     }
 
     #[test]
+    fn each_handle_has_the_size_of_its_own_format() {
+        let setup = setup();
+        let (large, small) = (audio(3_000_000, 1), audio(1_500_000, 2));
+        setup.youtube.set_track("a", "141", &large);
+        let handle = Handle::new(PATH, "a", 1000, UNIX_EPOCH);
+        assert_eq!(setup.reader.size(&handle), 1000);
+        setup.reader.read(&handle, 0, 4096).unwrap();
+        assert_eq!(setup.reader.size(&handle), 3_000_000);
+
+        // Someone downloads it in another format.
+        setup.youtube.set_track("a", "140", &small);
+        setup.reader.streams.forget("a");
+        setup.reader.audio.drop_pieces("a");
+        assert!(setup.reader.precache("a", PATH));
+        setup.youtube.set_track("a", "141", &large);
+        assert_eq!(setup.reader.size(&handle), 3_000_000);
+        let read = setup.reader.read(&handle, 2_000_000, 4096).unwrap();
+        assert!(read == part(&large, 2_000_000, 4096));
+        assert_eq!(setup.reader.read(&handle, 3_000_000, 4096), Ok(Vec::new()));
+
+        let other = Handle::new(PATH, "a", 1000, UNIX_EPOCH);
+        assert_eq!(setup.reader.size(&other), 1_500_000);
+        let read = setup.reader.read(&other, 1_499_000, 4096).unwrap();
+        assert!(read == small[1_499_000..]);
+        assert_eq!(setup.reader.size(&other), 1_500_000);
+        assert_eq!(setup.reader.read(&other, 1_500_000, 4096), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn pieces_have_the_size_that_was_known_when_they_were_found() {
+        let setup = setup();
+        let audio = &setup.reader.audio;
+        audio.keep("a", "141", 0, b"abcdef");
+        let sized = Handle::new(PATH, "a", 1000, UNIX_EPOCH);
+        let unsized_one = Handle::new(PATH, "a", 1000, UNIX_EPOCH);
+        assert_eq!(
+            setup.reader.try_read(&unsized_one, 0, 3),
+            Some(Ok(b"abc".to_vec()))
+        );
+        audio.set_size("a", 6);
+        assert_eq!(
+            setup.reader.try_read(&sized, 0, 3),
+            Some(Ok(b"abc".to_vec()))
+        );
+        audio.set_size("a", 3);
+        assert_eq!(
+            setup.reader.try_read(&sized, 3, 3),
+            Some(Ok(b"def".to_vec()))
+        );
+        assert_eq!(setup.reader.try_read(&sized, 6, 3), Some(Ok(Vec::new())));
+        // This one has to ask where the end is.
+        assert_eq!(setup.reader.try_read(&unsized_one, 6, 3), None);
+    }
+
+    #[test]
+    fn a_track_replaced_since_it_was_opened_plays_the_replacement() {
+        let setup = setup();
+        let handle = Handle::new(PATH, "a", 1000, UNIX_EPOCH);
+        setup.youtube.set_track("new", "141", b"music");
+        let song = search_song("new");
+        setup.reader.library.replace_track("a", &song);
+        assert_eq!(setup.reader.read(&handle, 0, 5).unwrap(), b"music");
+        assert_eq!(setup.youtube.calls_about("a"), 0);
+        assert!(setup.youtube.requests("search").is_empty());
+        // Not in the middle of what it reads already.
+        setup.youtube.set_track("b", "141", b"music");
+        let handle = Handle::new(PATH, "b", 1000, UNIX_EPOCH);
+        setup.reader.audio.keep("b", "141", 0, b"mu");
+        assert_eq!(setup.reader.read(&handle, 0, 2).unwrap(), b"mu");
+        setup.reader.library.replace_track("b", &song);
+        assert_eq!(setup.reader.read(&handle, 2, 3).unwrap(), b"sic");
+        assert_eq!(setup.youtube.calls_about("b"), 1);
+    }
+
+    #[test]
+    fn a_dead_track_is_replaced_before_anyone_opens_it() {
+        let setup = setup();
+        let found = vec![Answer::Json(search(&[("new", "One", "Artist", 61)]))];
+        setup.youtube.set_answers("search", found);
+        setup.youtube.set_track("new", "141", b"music");
+        assert!(!setup.reader.precache("a", PATH));
+        let library = &setup.reader.library;
+        assert_eq!(library.replacement("a").unwrap().id, "new");
+        assert!(library.unavailable("a").is_none());
+    }
+
+    fn search_song(id: &str) -> crate::api::Song {
+        crate::api::Song {
+            id: id.into(),
+            title: "One".into(),
+            artists: vec!["Artist".into()],
+            duration: None,
+        }
+    }
+
+    #[test]
     fn the_end_of_a_track_in_use_is_not_a_probe() {
         let setup = setup();
         let data = audio(3_000_000, 1);
@@ -778,8 +901,11 @@ mod tests {
         assert!(setup.reader.precache("a", PATH));
         assert_eq!(setup.youtube.calls_about("a"), 1);
 
+        let nothing = vec![Answer::Json(search(&[]))];
+        setup.youtube.set_answers("search", nothing);
         assert!(!setup.reader.precache("dead", PATH));
         assert!(setup.reader.library.unavailable("dead").is_some());
+        assert!(setup.reader.library.has_no_replacement("dead"));
         assert!(!setup.reader.precache("dead", PATH));
         assert_eq!(setup.youtube.calls_about("dead"), 1);
 

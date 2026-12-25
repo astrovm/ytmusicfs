@@ -268,7 +268,9 @@ impl Filesystem for Fuse {
                 match result {
                     Ok((path, found)) => {
                         let number = lock(&shared.inodes).number(&path);
-                        let attributes = shared.attributes(number, &found);
+                        // Someone who plays the file must not see the end of another one.
+                        let open = shared.open_attributes(number, None);
+                        let attributes = shared.attributes(number, &open.unwrap_or(found));
                         reply.entry(&timing.kernel_memory, &attributes, Generation(0));
                     }
                     Err(Errno::ENOENT) => {
@@ -730,6 +732,39 @@ mod tests {
         library.mark_unavailable("a1", "/playlists/Mix/Artist - One.m4a", "gone");
         assert!(fs::metadata(&path).is_ok());
         assert_eq!(File::open(&path).unwrap_err().kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_track_plays_to_its_end_when_another_one_takes_its_name() {
+        let mounted = Mounted::new(quick());
+        let core = &mounted.setup.core;
+        let data = audio(3_000_000, 1);
+        mounted.setup.youtube.set_track("a1", "141", &data);
+        let name = "playlists/Mix/Artist - One.m4a";
+        let downloads = || core.stats.get("precache_completed");
+        names(&mounted.path("playlists/Mix"));
+        eventually("the first download", || downloads() == 1);
+        let mut file = File::open(mounted.path(name)).unwrap();
+        let mut start = vec![0; 500_000];
+        file.read_exact(&mut start).unwrap();
+
+        let small = audio(1_000_000, 2);
+        mounted.setup.youtube.set_track("b1", "141", &small);
+        let youtube = &mounted.setup.youtube;
+        youtube.set_playlist("PL1", &[("b1", "One", "Artist", 61)]);
+        let folder = core.library.folder("/playlists/Mix").unwrap();
+        core.library.refresh(&folder).unwrap();
+        names(&mounted.path("playlists/Mix"));
+        eventually("the second download", || downloads() == 2);
+        // Anyone who looks at the path must not cut the file that plays.
+        assert_eq!(fs::metadata(mounted.path(name)).unwrap().len(), 3_000_000);
+        let mut rest = Vec::new();
+        file.read_to_end(&mut rest).unwrap();
+        assert!([start, rest].concat() == data);
+        drop(file);
+        eventually("the new track", || {
+            fs::read(mounted.path(name)).unwrap() == small
+        });
     }
 
     /// Such a handle names a file without opening it, so the kernel asks about the path.

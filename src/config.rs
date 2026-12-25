@@ -58,9 +58,12 @@ impl Config {
         save(&self.mount_state_file, &values)
     }
 
-    pub fn clear_mount(&self) {
-        // Already gone is what we want.
-        let _removed = std::fs::remove_file(&self.mount_state_file);
+    /// Forgets the mount if it has this value, and not one that started since.
+    pub fn clear_mount(&self, key: &str, value: &Value) {
+        if self.load_mount().get(key) == Some(value) {
+            // Already gone is what we want.
+            let _removed = std::fs::remove_file(&self.mount_state_file);
+        }
     }
 }
 
@@ -175,9 +178,14 @@ mod tests {
         assert_eq!(state["mount_point"], "/music");
         assert_eq!(state["browser"], "firefox");
         assert_eq!(state["pid"], std::process::id());
-        config.clear_mount();
-        config.clear_mount();
+        // Another process, or another mount.
+        config.clear_mount("pid", &1.into());
+        config.clear_mount("mount_point", &"/other".into());
+        assert_eq!(config.load_mount(), state);
+        config.clear_mount("mount_point", &"/music".into());
         assert!(config.load_mount().is_empty());
+        config.clear_mount("mount_point", &"/music".into());
+        assert!(!cache.join("mount.json").exists());
     }
 
     #[test]

@@ -188,7 +188,7 @@ impl AudioCache {
         lock(&self.state).sizes.get(id).copied()
     }
 
-    fn set_size(&self, id: &str, size: u64) {
+    pub fn set_size(&self, id: &str, size: u64) {
         let mut state = lock(&self.state);
         // Someone can still stream it in another format, which has another size.
         if !state.complete.contains_key(id) {
@@ -362,19 +362,20 @@ impl AudioCache {
         }
     }
 
-    /// Reads a part of a stream. Fewer bytes than asked mean that the track ends there.
+    /// Reads a part of a stream. Fewer bytes than asked mean that the track ends there. The
+    /// number is the size of the whole track, if the server says it.
     pub fn fetch(
         &self,
         id: &str,
         stream: &Stream,
         offset: u64,
         size: u64,
-    ) -> Result<Vec<u8>, FetchError> {
+    ) -> Result<(Vec<u8>, Option<u64>), FetchError> {
         self.retry(id, || {
             let (body, total) = self.request(id, stream, offset, size)?;
             let Some(body) = body else {
                 self.stats.count("range_416_eof");
-                return Ok(Vec::new());
+                return Ok((Vec::new(), total));
             };
             let mut data = Vec::new();
             body.take(size).read_to_end(&mut data)?;
@@ -382,7 +383,7 @@ impl AudioCache {
             if total.is_some_and(|total| end < total.min(offset + size)) {
                 return Err(ended_early());
             }
-            Ok(data)
+            Ok((data, total))
         })
     }
 
@@ -737,10 +738,11 @@ mod tests {
         setup.serve(vec![Answer::Audio(data.clone())]);
         let fetch = |offset, size| setup.cache.fetch("a", &setup.stream("141"), offset, size);
         assert_eq!(setup.cache.size("a"), None);
-        assert_eq!(fetch(100, 50).unwrap(), data[100..150]);
+        let part = |from: usize, to: usize| (data[from..to].to_vec(), Some(5000));
+        assert_eq!(fetch(100, 50).unwrap(), part(100, 150));
         assert_eq!(setup.cache.size("a"), Some(5000));
-        assert_eq!(fetch(4990, 50).unwrap(), data[4990..]);
-        assert_eq!(fetch(5000, 50).unwrap(), b"");
+        assert_eq!(fetch(4990, 50).unwrap(), part(4990, 5000));
+        assert_eq!(fetch(5000, 50).unwrap(), part(0, 0));
         assert_eq!(setup.cache.stats.get("range_416_eof"), 1);
         assert_eq!(
             setup.ranges(),
@@ -759,7 +761,7 @@ mod tests {
         let data = audio(5000, 1);
         setup.serve(vec![Answer::WholeAudio(data.clone())]);
         let part = setup.cache.fetch("a", &setup.stream("141"), 100, 50);
-        assert_eq!(part.unwrap(), data[100..150]);
+        assert_eq!(part.unwrap(), (data[100..150].to_vec(), Some(5000)));
         assert_eq!(setup.cache.size("a"), Some(5000));
     }
 
@@ -775,7 +777,7 @@ mod tests {
         };
         let error = |status| Answer::Error(status, String::new());
         let good = || Answer::Audio(data.clone());
-        let expected = || Ok(data[..1000].to_vec());
+        let expected = || Ok((data[..1000].to_vec(), Some(5000)));
         assert_eq!(
             fetch(vec![error(500), Answer::Nothing, good()]),
             (expected(), 3)
@@ -990,9 +992,10 @@ mod tests {
         let short = |size| Answer::ShortAudio(data.clone(), size);
         setup.serve(vec![short(0), short(99), short(100)]);
         let fetch = |offset, size| setup.cache.fetch("a", &setup.stream("141"), offset, size);
-        assert_eq!(fetch(1000, 100).unwrap(), data[1000..1100]);
+        let part = |from: usize, to: usize| (data[from..to].to_vec(), Some(5000));
+        assert_eq!(fetch(1000, 100).unwrap(), part(1000, 1100));
         assert_eq!(setup.ranges().len(), 3);
-        assert_eq!(fetch(4950, 100).unwrap(), data[4950..]);
+        assert_eq!(fetch(4950, 100).unwrap(), part(4950, 5000));
         assert_eq!(setup.ranges().len(), 4);
         setup.serve(vec![short(0)]);
         assert_eq!(fetch(1000, 100), Err(ended_early()));
@@ -1119,7 +1122,6 @@ mod tests {
         setup.cache.clear();
         assert_eq!(thread.join().unwrap(), Err(FetchError::Stopped));
         assert!(!setup.cache.is_complete("a"));
-        assert_eq!(setup.cache.size("a"), None);
         assert!(!setup.path("audio").exists());
         assert!(!setup.path("ranges").exists());
     }
@@ -1187,7 +1189,7 @@ mod tests {
         let data = audio(5000, 1);
         setup.serve(vec![Answer::UnsizedAudio(data.clone())]);
         let part = setup.cache.fetch("a", &setup.stream("141"), 100, 50);
-        assert_eq!(part.unwrap(), data[100..150]);
+        assert_eq!(part.unwrap(), (data[100..150].to_vec(), None));
         assert_eq!(setup.cache.size("a"), None);
         setup.cache.download("a", &setup.stream("141")).unwrap();
         assert!(std::fs::read(setup.path("audio/a.m4a")).unwrap() == data);

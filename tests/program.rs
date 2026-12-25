@@ -138,11 +138,12 @@ impl User {
         fs::read_to_string(self.path(".cache/ytmusicfs/logs/ytmusicfs.log")).unwrap_or_default()
     }
 
-    /// Cookie folders that a process left behind.
+    /// Folders and files with cookies that a process left behind.
     fn cookie_folders(&self) -> usize {
         let entries = fs::read_dir(self.home.path()).unwrap();
         let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
-        names.filter(|name| name.starts_with("ytmusicfs-")).count()
+        let cookies = |name: &String| name.starts_with("ytmusicfs-") || name.starts_with("yt_dlp");
+        names.filter(cookies).count()
     }
 
     fn is_mounted(&self) -> bool {
@@ -333,6 +334,8 @@ fn a_signal_while_repair_asks() {
     let dead =
         json!({"videoId": "dead", "path": "/liked_songs/Artist - One.m4a", "reason": "gone"});
     store.set("unavailable:dead", &dead);
+    let liked = json!([{"videoId": "dead", "filename": "Artist - One.m4a"}]);
+    store.set("/liked_songs_processed", &liked);
     drop(store);
     let mut command = user.command(&["repair"]);
     let mut child = command

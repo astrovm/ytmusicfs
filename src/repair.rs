@@ -8,7 +8,7 @@ use log::{debug, info, warn};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 use crate::api::{Api, Song};
-use crate::library::{Library, Track, parent_and_name};
+use crate::library::{DeadLike, Library, Track, parent_and_name};
 use crate::streams::Streams;
 use crate::ytdlp::StreamError;
 
@@ -55,11 +55,7 @@ impl Repairer {
     /// Looks for replacements of every unavailable liked song.
     pub fn plan(&self) -> Plan {
         let mut plan = Plan::default();
-        let dead = self.library.unavailable_liked_songs().into_iter();
-        let dead = dead.map(|track| (track.id, track.path.unwrap_or_default(), None));
-        let replaced = self.library.replaced_liked_songs().into_iter();
-        let replaced = replaced.map(|track| (track.id, track.path, Some(track.song)));
-        for (id, path, song) in dead.chain(replaced) {
+        for DeadLike { id, path, song } in self.library.dead_likes() {
             plan.checked += 1;
             let searched_before = self.library.has_no_replacement(&id);
             match self.plan_one(&id, &path, song) {
@@ -135,8 +131,7 @@ impl Repairer {
 
     /// Uses a replacement in the local library only.
     pub fn apply_locally(&self, repair: &Repair) {
-        self.library
-            .replace_track(&repair.old_id, &repair.path, &repair.song);
+        self.library.replace_track(&repair.old_id, &repair.song);
         info!(
             "Replaced {} with {} for {}",
             repair.old_id, repair.song.id, repair.path
@@ -145,6 +140,10 @@ impl Repairer {
 
     /// Finds and uses a replacement for a dead track, without changing the YouTube account.
     pub fn repair_track(&self, id: &str, path: &str) -> Option<String> {
+        // Someone else can have needed it a moment ago.
+        if let Some(song) = self.library.replacement(id) {
+            return Some(song.id);
+        }
         if self.library.has_no_replacement(id) {
             debug!("Not looking for a replacement of {id} again today");
             return None;
@@ -162,13 +161,13 @@ impl Repairer {
         self.api.like(&repair.song.id)?;
         self.api.remove_like(&repair.old_id)?;
         self.apply_locally(repair);
-        self.library.forget(&repair.old_id);
+        self.library.remove_like(&repair.old_id);
         Ok(())
     }
 
     pub fn remove_from_account(&self, id: &str, path: &str) -> Result<()> {
         self.api.remove_like(id)?;
-        self.library.remove_track(id, path);
+        self.library.remove_liked_song(id);
         info!("Removed the dead track {path}");
         Ok(())
     }
@@ -396,20 +395,47 @@ mod tests {
         setup.repairer.apply_to_account(&plan.repairs[0]).unwrap();
         assert_eq!(ids(&setup.library), ["better"]);
         assert_eq!(setup.repairer.plan(), Plan::default());
+        // Everyone who still has the dead track goes on with that one.
+        let searches = setup.youtube.requests("search").len();
+        let repaired = setup.repairer.repair_track(DEAD, PATH);
+        assert_eq!(repaired.as_deref(), Some("better"));
+        assert_eq!(setup.youtube.requests("search").len(), searches);
+    }
+
+    #[test]
+    fn the_account_only_loses_likes_that_it_has() {
+        let setup = setup();
+        setup.library.replace_track(DEAD, &song("One", &["Artist"]));
+        setup.library.mark_unavailable("new", PATH, "gone");
+        let nothing = vec![Answer::Json(search(&[]))];
+        setup.youtube.set_answers("search", nothing);
+        let plan = setup.repairer.plan();
+        assert_eq!((plan.checked, plan.skipped), (1, 1));
+        let plan = setup.repairer.plan();
+        assert_eq!(plan.dead, [(DEAD.to_owned(), PATH.to_owned())]);
+        setup.repairer.remove_from_account(DEAD, PATH).unwrap();
+        let requests = setup.youtube.requests("like/removelike");
+        assert_eq!(requests[0].body["target"], json!({"videoId": DEAD}));
+        assert_eq!(setup.repairer.plan(), Plan::default());
     }
 
     #[test]
     fn a_plan_sorts_the_dead_tracks() {
         let setup = setup();
-        let mark = |id: &str, name: &str| {
-            let path = format!("{LIKED_SONGS}/{name}");
-            setup.library.mark_unavailable(id, &path, "gone");
-        };
-        mark("nameless", "Nameless.m4a");
-        mark("refused", "Refused - Song.m4a");
+        let songs = [
+            (DEAD, "One", "Artist", 61),
+            ("other", "Other", "Artist", 61),
+            ("refused", "Song", "Refused", 61),
+        ];
+        setup.youtube.set_playlist("LM", &songs);
+        let liked = crate::library::Folder::liked_songs();
+        setup.library.refresh(&liked).unwrap();
+        setup.library.mark_unavailable("other", "", "gone");
+        setup.library.mark_unavailable("refused", "", "gone");
         let good = search(&[("good", "One", "Artist", 61)]);
         let refused = Answer::Error(400, String::new());
-        let answers = vec![Answer::Json(good.clone()), refused.clone()];
+        let nothing = Answer::Json(search(&[]));
+        let answers = vec![Answer::Json(good.clone()), nothing.clone(), refused];
         setup.youtube.set_answers("search", answers);
         setup.youtube.set_track("good", "141", b"");
         let plan = setup.repairer.plan();
@@ -433,23 +459,27 @@ mod tests {
         };
         assert_eq!(plan, expected);
         // Nothing changed yet.
-        assert_eq!(ids(&setup.library), [DEAD]);
+        assert_eq!(ids(&setup.library), [DEAD, "other", "refused"]);
 
         // A track is only given up after a second search.
-        setup
-            .youtube
-            .set_answers("search", vec![Answer::Json(search(&[]))]);
-        assert_eq!(setup.repairer.plan().skipped, 3);
+        setup.youtube.set_answers("search", vec![nothing]);
+        let file = |id: &str, name: &str| (id.to_owned(), format!("{LIKED_SONGS}/{name}"));
+        let other = file("other", "Artist - Other.m4a");
         let plan = setup.repairer.plan();
-        let dead = [
-            (DEAD.to_owned(), PATH.to_owned()),
-            (
-                "refused".to_owned(),
-                "/liked_songs/Refused - Song.m4a".to_owned(),
-            ),
-        ];
-        assert_eq!(plan.dead, dead);
-        assert_eq!((plan.checked, plan.skipped, plan.failed), (3, 1, 0));
+        assert_eq!((plan.checked, plan.skipped, plan.failed), (3, 2, 0));
+        assert_eq!(plan.dead, std::slice::from_ref(&other));
+        let plan = setup.repairer.plan();
+        assert_eq!((plan.checked, plan.skipped, plan.failed), (3, 0, 0));
+        let refused = file("refused", "Refused - Song.m4a");
+        assert_eq!(plan.dead, [file(DEAD, "Artist - One.m4a"), other, refused]);
+    }
+
+    #[test]
+    fn a_track_without_a_name_cannot_be_searched() {
+        let setup = setup();
+        let path = "/playlists/Mix/Nameless.m4a";
+        assert_eq!(setup.repairer.repair_track("other", path), None);
+        assert!(setup.youtube.requests("search").is_empty());
     }
 
     #[test]

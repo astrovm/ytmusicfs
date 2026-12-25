@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode, Stdio};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use log::{error, info};
 use serde_json::{Value, json};
@@ -404,7 +404,7 @@ fn mount(
         anyhow::Ok(())
     })();
     core.stop();
-    config.clear_mount();
+    config.clear_mount("pid", &json!(std::process::id()));
     result.context("Mount failed")?;
     info!("Unmounted {}", mount_point.display());
     Ok(0)
@@ -412,25 +412,26 @@ fn mount(
 
 fn unmount(host: &Host, config: &Config, mount_point: Option<PathBuf>) -> Result<u8> {
     let active = system::active_mounts(&host.mountinfo);
+    let forget = |path: &Path| config.clear_mount("mount_point", &json!(path.to_string_lossy()));
     let mount_point = match mount_point {
         Some(path) => host.resolve(&path),
         None => {
             let saved = config::text(&config.load_mount(), "mount_point").map(PathBuf::from);
-            let saved = saved.filter(|path| active.contains(path));
-            saved.or_else(|| active.first().cloned()).ok_or_else(|| {
-                config.clear_mount();
-                anyhow!("No active ytmusicfs mount found.")
-            })?
+            let (saved, ended): (Vec<_>, Vec<_>) =
+                saved.into_iter().partition(|path| active.contains(path));
+            ended.iter().for_each(|path| forget(path));
+            let first = saved.first().or(active.first()).cloned();
+            first.context("No active ytmusicfs mount found.")?
         }
     };
     if !active.contains(&mount_point) {
-        config.clear_mount();
+        forget(&mount_point);
         bail!("No active mount at {}", mount_point.display());
     }
     let program = system::unmount_program(&host.path)
         .context("Missing fusermount or fusermount3 in PATH.")?;
     system::unmount(&program, &mount_point).context("Unmount failed")?;
-    config.clear_mount();
+    forget(&mount_point);
     info!("Unmounted {}", mount_point.display());
     Ok(0)
 }
@@ -451,7 +452,7 @@ fn status(host: &Host, config: &Config, terminal: &mut Terminal) -> Result<u8> {
     let mount = match (host.active_mount(), stale) {
         (Some(active), _) => active.display().to_string(),
         (None, Some(stale)) => {
-            config.clear_mount();
+            config.clear_mount("mount_point", &json!(stale));
             format!("none (cleared stale {stale})")
         }
         (None, None) => "none".into(),
@@ -593,6 +594,7 @@ fn repair(host: &Host, config: &Config, terminal: &mut Terminal) -> Result<u8> {
 }
 
 fn repair_with(core: &Core, config: &Config, terminal: &mut Terminal) -> Result<u8> {
+    core.library.load_saved();
     let plan = core.repairer.plan();
     let (mut repaired, mut removed) = (0, 0);
     let (mut skipped, mut failed) = (plan.skipped, plan.failed);
@@ -604,9 +606,16 @@ fn repair_with(core: &Core, config: &Config, terminal: &mut Terminal) -> Result<
         let mut answer = String::new();
         terminal.input.read_line(&mut answer)?;
         if ["y", "yes"].contains(&answer.trim().to_lowercase().as_str()) {
+            // A mount can have changed the lists since, and notices each change of ours.
+            let trigger = config.cache_dir.join(Trigger::Repair.file_name());
+            let changed = || config::write_atomically(&trigger, b"");
             for repair in &plan.repairs {
+                core.library.reload();
                 match core.repairer.apply_to_account(repair) {
-                    Ok(()) => repaired += 1,
+                    Ok(()) => {
+                        repaired += 1;
+                        changed()?;
+                    }
                     Err(error) => {
                         error!("Failed to repair {}: {error:#}", repair.path);
                         failed += 1;
@@ -614,16 +623,18 @@ fn repair_with(core: &Core, config: &Config, terminal: &mut Terminal) -> Result<
                 }
             }
             for (id, path) in &plan.dead {
+                core.library.reload();
                 match core.repairer.remove_from_account(id, path) {
-                    Ok(()) => removed += 1,
+                    Ok(()) => {
+                        removed += 1;
+                        changed()?;
+                    }
                     Err(error) => {
                         error!("Failed to remove {path}: {error:#}");
                         failed += 1;
                     }
                 }
             }
-            // A mount notices this and reads the database again.
-            config::write_atomically(&config.cache_dir.join(Trigger::Repair.file_name()), b"")?;
         } else {
             skipped += changes;
             terminal.print("Repair cancelled. No account changes applied.")?;
@@ -1060,6 +1071,27 @@ mod tests {
     }
 
     #[test]
+    fn a_mistake_does_not_forget_the_mount() {
+        let computer = Computer::new();
+        computer.set_mounted("music");
+        let saved = computer.config().load_mount();
+        assert!(
+            computer
+                .error("unmount -m typo")
+                .starts_with("No active mount at ")
+        );
+        assert_eq!(computer.config().load_mount(), saved);
+        // Another one ended without saying so.
+        computer.write("mountinfo", "");
+        assert!(
+            computer
+                .error("unmount -m music")
+                .starts_with("No active mount at ")
+        );
+        assert!(computer.config().load_mount().is_empty());
+    }
+
+    #[test]
     fn unmount_finds_the_mount() {
         let computer = Computer::new();
         let config = computer.config();
@@ -1071,19 +1103,20 @@ mod tests {
         );
         assert!(config.load_mount().is_empty());
 
-        save("old");
         computer.set_mounted("music");
+        save("old");
         let other = computer.display("other");
         assert_eq!(
             computer.error("unmount -m other"),
             format!("No active mount at {other}")
         );
-        assert!(config.load_mount().is_empty());
+        assert!(!config.load_mount().is_empty());
 
         assert_eq!(
             computer.error("unmount"),
             "Missing fusermount or fusermount3 in PATH."
         );
+        assert!(config.load_mount().is_empty());
         computer.youtube.add_program("fusermount3");
         let music = computer.display("music");
         for line in [
@@ -1324,6 +1357,64 @@ mod tests {
             let trigger = Trigger::Repair.file_name();
             assert!(computer.path(".cache/ytmusicfs").join(trigger).exists());
         }
+    }
+
+    /// Changes something while the user thinks.
+    struct Meanwhile<'a>(Option<&'a dyn Fn()>);
+
+    impl io::Read for Meanwhile<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let Some(change) = self.0.take() else {
+                return Ok(0);
+            };
+            change();
+            buffer[..2].copy_from_slice(b"y\n");
+            Ok(2)
+        }
+    }
+
+    #[test]
+    fn repair_keeps_what_the_mount_changed_meanwhile() {
+        let computer = dead_songs();
+        let youtube = &computer.youtube;
+        youtube.set_library(&[("PL1", "Mix")], &[]);
+        youtube.set_playlist("PL1", &[("dead1", "One", "Artist", 61)]);
+        let mount = computer.host.core(&computer.config(), "brave").unwrap();
+        mount.load().unwrap();
+        let folders = mount.library.folders();
+        mount.library.listing(&folders[1]).unwrap();
+        let trigger = computer
+            .path(".cache/ytmusicfs")
+            .join(Trigger::Repair.file_name());
+        let refresh = || {
+            assert!(!trigger.exists());
+            let songs = [
+                ("brandnew", "New", "Artist", 60),
+                ("dead1", "One", "Artist", 61),
+                ("dead2", "Two", "Artist", 62),
+                ("fine", "Three", "Artist", 63),
+            ];
+            youtube.set_playlist("LM", &songs);
+            mount.library.refresh(&folders[0]).unwrap();
+        };
+        let mut terminal = Terminal {
+            input: &mut io::BufReader::new(Meanwhile(Some(&refresh))),
+            output: &mut Vec::new(),
+            errors: &mut Vec::new(),
+        };
+        let code = repair(&computer.host, &computer.config(), &mut terminal).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(liked(&computer), ["brandnew", "new1", "fine"]);
+        assert!(trigger.exists());
+        // The playlist has the dead track too, and YouTube goes on listing it there.
+        mount.library.reload();
+        let playing = |tracks: &crate::library::Listing| tracks.tracks[0].id.clone();
+        let saved = mount.library.peek("/playlists/Mix").unwrap();
+        assert_eq!(playing(&saved), "new1");
+        let fetched = mount.library.refresh(&folders[1]).unwrap();
+        assert_eq!(playing(&fetched), "new1");
+        assert_eq!(mount.library.dead_likes(), []);
+        mount.stop();
     }
 
     #[test]

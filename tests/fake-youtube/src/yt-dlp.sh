@@ -9,6 +9,8 @@ if [ "$4" = --cookies-from-browser ]; then
         # The real one refuses to start from an empty file.
         [ -e "$last" ] && exit 3
         read -r first < "$folder/cookies.txt"
+        # The real one deletes this copy of the browser's database only when it ends by itself.
+        : > "${TMPDIR:-/tmp}/yt_dlp_cookies"
         [ "$first" = HANG ] && sleep 100
         cat "$folder/cookies.txt" > "$last"
     fi

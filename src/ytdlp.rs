@@ -235,6 +235,8 @@ impl YtDlp {
         let child = Command::new(&self.program)
             .args(["--ignore-config", "--quiet", "--no-warnings"])
             .args(arguments)
+            // So that a copy of the browser's cookies never stays behind.
+            .env("TMPDIR", self.folder.path())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -467,7 +469,9 @@ mod tests {
     fn files(ytdlp: &YtDlp) -> Vec<String> {
         let entries = std::fs::read_dir(ytdlp.folder.path()).unwrap();
         let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
-        names.collect()
+        let mut names: Vec<_> = names.collect();
+        names.sort();
+        names
     }
 
     fn age(ytdlp: &YtDlp, by: Duration) {
@@ -492,7 +496,10 @@ mod tests {
         let session = ytdlp.session().unwrap();
         assert_eq!(session.sapisid, "secret/sapisid");
         assert_eq!(session.cookies, "SAPISID=secret/sapisid; SID=secret-sid");
-        assert_eq!(files(&ytdlp), ["ytmusicfs-browser.cookies"]);
+        assert_eq!(
+            files(&ytdlp),
+            ["yt_dlp_cookies", "ytmusicfs-browser.cookies"]
+        );
         let call = &youtube.calls()[0];
         assert!(
             call.starts_with("--ignore-config --quiet --no-warnings --cookies-from-browser brave")
@@ -618,7 +625,10 @@ mod tests {
         assert_eq!(playlist.total, Some(2));
         assert_eq!(youtube.calls_about("PL1"), PLAYLIST_ATTEMPTS);
         // Every call had its own copy of the cookies, and none is left.
-        assert_eq!(files(&ytdlp), ["ytmusicfs-browser.cookies"]);
+        assert_eq!(
+            files(&ytdlp),
+            ["yt_dlp_cookies", "ytmusicfs-browser.cookies"]
+        );
         let jar = std::fs::read_to_string(ytdlp.jar_file()).unwrap();
         assert_eq!(jar, COOKIES);
     }
