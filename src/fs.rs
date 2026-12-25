@@ -748,6 +748,7 @@ fn unix_seconds() -> u64 {
 pub mod tests {
     use super::*;
     use crate::library::LIKED_SONGS;
+    use crate::logging::tests::logged;
     use fake_youtube::{Answer, YouTube, audio, eventually, search};
     use tempfile::TempDir;
 
@@ -1177,9 +1178,8 @@ pub mod tests {
         });
         assert_eq!(status(&setup.core)["refresh"]["phase"], "scheduled");
         assert_eq!(status(&setup.core)["refresh"]["running"], false);
-        let start = Instant::now();
-        setup.core.stop();
-        assert!(start.elapsed() < LONG);
+        let lines = logged(|| setup.core.stop());
+        assert_eq!(lines, ["Shutting down"]);
         assert_eq!(setup.youtube.calls_about("LM"), 0);
     }
 

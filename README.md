@@ -186,6 +186,7 @@ ytmusicfs cache refresh
 
 When a track is dead, YTMusicFS searches for a verified playable replacement and plays that one instead, in every folder that has the track.
 That automatic repair does not change your YouTube Music account.
+Each mount checks the dead tracks again, at most once a day when nothing was found. A track that plays again comes back.
 
 To also fix the liked state in your account, run:
 
@@ -195,6 +196,7 @@ ytmusicfs repair
 
 - **Works while mounted.** The mount process detects and applies the change automatically within a few seconds without needing a remount.
 - **Only dead tracks.** It only handles tracks in `/liked_songs` that are marked unavailable or were already replaced locally.
+- **Current state first.** It fetches your liked songs again before it plans anything, and leaves a track alone when it plays again.
 - **Careful matching.** For each one, it searches YouTube Music by artist and title and verifies that the replacement can stream.
 - **Asks first.** It prints the exact account changes before asking for confirmation.
 - **What it changes.** If confirmed, it likes the replacement video, removes the like from the unavailable video, and updates the local cache.
@@ -314,7 +316,7 @@ ytmusicfs service {install,start,stop,restart,status}
 - Run `ytmusicfs doctor`, and look at `ytmusicfs logs`.
 - Some players may not handle streaming URLs well; try different players.
 - If audio stops, the stream URL may have expired; simply restart playback.
-- If a liked song exists in YouTube Music but ytmusicfs reports `No such file or directory`, its cached video ID may be unavailable. Browse `/liked_songs` again to let YTMusicFS repair the local cache automatically. Run `ytmusicfs repair` only when you also want to update your account likes.
+- If a liked song exists in YouTube Music but ytmusicfs reports `No such file or directory`, its cached video ID may be unavailable. Each mount looks for it again and repairs the local cache automatically; `ytmusicfs cache refresh` starts over with every track. Run `ytmusicfs repair` only when you also want to update your account likes.
 
 **Audacious is slow with big folders.**
 

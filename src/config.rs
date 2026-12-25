@@ -111,6 +111,7 @@ pub fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::logging::tests::logged;
     use serde_json::json;
 
     #[test]
@@ -152,6 +153,19 @@ mod tests {
         for key in ["missing", "empty", "number"] {
             assert_eq!(text(values, key), None);
         }
+    }
+
+    #[test]
+    fn only_a_settings_file_that_exists_can_be_unreadable() {
+        let folder = tempfile::tempdir().unwrap();
+        let missing = folder.path().join("missing");
+        assert!(logged(|| assert!(load(&missing).is_empty())).is_empty());
+        let lines = logged(|| assert!(load(folder.path()).is_empty()));
+        let expected = format!(
+            "Ignoring unreadable config file {}: ",
+            folder.path().display()
+        );
+        assert!(lines[0].starts_with(&expected), "{lines:?}");
     }
 
     #[test]

@@ -126,6 +126,8 @@ impl Log for Logger {
     }
 
     fn log(&self, record: &Record) {
+        #[cfg(test)]
+        tests::remember(record);
         let mut output = lock(&self.output);
         if !output.accepts(record.metadata()) {
             return;
@@ -150,8 +152,26 @@ impl Log for Logger {
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests {
+pub mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static LINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn remember(record: &Record) {
+        LINES.with_borrow_mut(|lines| lines.push(record.args().to_string()));
+    }
+
+    /// What an action logs in this thread.
+    pub fn logged(action: impl FnOnce()) -> Vec<String> {
+        let _installed = log::set_logger(&LOGGER);
+        log::set_max_level(LevelFilter::Debug);
+        LINES.take();
+        action();
+        LINES.take()
+    }
 
     #[test]
     fn every_rule_compiles() {

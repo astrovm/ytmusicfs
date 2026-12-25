@@ -1572,11 +1572,14 @@ mod tests {
     #[test]
     fn a_service_is_installed_and_enabled() {
         let computer = Computer::new();
-        let (code, output, errors) = computer.run("service install");
-        assert_eq!((code, output.as_str()), (Ok(1), ""));
-        assert!(errors.starts_with("Missing saved mount settings. Run: ytmusicfs mount"));
+        let fails = || {
+            let (code, output, errors) = computer.run("service install");
+            assert_eq!((code, output.as_str()), (Ok(1), ""));
+            assert!(errors.starts_with("Missing saved mount settings. Run: ytmusicfs mount"));
+        };
+        fails();
         computer.print("config set mount-point music");
-        assert_eq!(computer.run("service install").0, Ok(1));
+        fails();
         computer.print("config set browser brave");
         computer.youtube.add_program("systemctl");
         let file = computer.display(".config/systemd/user/ytmusicfs.service");

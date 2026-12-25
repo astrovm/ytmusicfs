@@ -660,6 +660,7 @@ fn is_audio(file: &File) -> bool {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::logging::tests::logged;
     use fake_youtube::{Answer, YouTube, audio, eventually};
     use std::collections::HashSet;
     use std::time::Instant;
@@ -766,6 +767,17 @@ mod tests {
         assert_eq!(part.unwrap(), (data[100..150].to_vec(), Some(5000)));
         assert_eq!(setup.cache.size("a"), Some(5000));
         assert_eq!(open(&setup.folder).size("a"), Some(5000));
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_deleted_is_reported() {
+        let setup = setup();
+        assert!(logged(|| remove_folder(&setup.path("missing"))).is_empty());
+        setup.write("file", b"");
+        let file = setup.path("file");
+        let lines = logged(|| remove_folder(&file));
+        let expected = format!("Failed to delete {}: ", file.display());
+        assert!(lines[0].starts_with(&expected), "{lines:?}");
     }
 
     #[test]
@@ -971,7 +983,8 @@ mod tests {
     #[test]
     fn a_download_without_a_known_size_can_have_several_steps() {
         let setup = setup();
-        let data = audio(11_000_000, 1);
+        // A full answer does not say whether there is more.
+        let data = audio(usize::try_from(DOWNLOAD_STEP).unwrap(), 1);
         setup.serve(vec![Answer::UnsizedAudio(data.clone())]);
         setup.cache.download("a", &setup.stream("141")).unwrap();
         setup.has(&data, "141");
