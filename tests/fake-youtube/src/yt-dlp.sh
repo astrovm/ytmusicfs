@@ -1,8 +1,17 @@
 #!/bin/sh
 # Stands in for yt-dlp. The folder it is in holds the answers and gets a list of the calls.
 folder=${0%/*}
-printf '%s\n' "$*" >> "$folder/calls"
 for last; do :; done
+
+# Each answer is used once, and the last one again and again.
+answers=$folder/answers/${last##*=}
+number=1
+while [ -e "$answers/$number.used" ] && [ -e "$answers/$((number + 1))" ]; do
+    number=$((number + 1))
+done
+[ -e "$answers/$number" ] && : > "$answers/$number.used"
+# Now a test can change the answers, or start another call that gets the next one.
+printf '%s\n' "$*" >> "$folder/calls"
 
 if [ "$4" = --cookies-from-browser ]; then
     if [ -e "$folder/cookies.txt" ]; then
@@ -25,18 +34,11 @@ fi
 [ "$4" = --cookies ] && [ -s "$5" ] || exit 4
 echo "changed by yt-dlp" >> "$5"
 
-# Each answer is used once, and the last one again and again.
-answers=$folder/answers/${last##*=}
-number=1
-while [ -e "$answers/$number.used" ] && [ -e "$answers/$((number + 1))" ]; do
-    number=$((number + 1))
-done
 if [ ! -e "$answers/$number" ]; then
     echo "ERROR: [youtube] ${last##*=}: Video unavailable. This video is not available" >&2
     echo null
     exit 1
 fi
-: > "$answers/$number.used"
 read -r first < "$answers/$number"
 case $first in
 HANG) sleep 100 ;;

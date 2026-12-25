@@ -653,7 +653,7 @@ impl Core {
                 None => self.repairer.check_replaced(&id),
             };
             if let Err(error) = checked {
-                warn!("Failed to check a dead track: {error:#}");
+                warn!("{error:#}");
                 unknown.insert(id);
             }
         }
@@ -1428,12 +1428,20 @@ pub mod tests {
             library.listing(&folder).unwrap();
         }
         library.mark_unavailable("a1", "/playlists/Mix/Artist - One.m4a", "gone");
+        let failures = |text: &str| {
+            let logged = logged(|| assert!(setup.core.refresh_when_idle(0, false)));
+            logged.iter().filter(|line| line.contains(text)).count()
+        };
         setup.youtube.set_ytdlp("a1", &["ERROR: no".into()]);
-        let logged = logged(|| assert!(setup.core.refresh_when_idle(0, false)));
-        let failed = "Failed to check a dead track: a1: ";
-        let failures = logged.iter().filter(|line| line.contains(failed));
-        assert_eq!(failures.count(), 1);
+        assert_eq!(failures("Failed to check /"), 1);
         assert_eq!(setup.youtube.calls_about("a1"), 1);
+        // It is dead for sure now, but the search for another one fails.
+        setup.youtube.set_ytdlp("a1", &[GONE.into()]);
+        let no = Answer::Error(400, String::new());
+        setup.youtube.set_answers("search", vec![no]);
+        assert_eq!(failures("Failed to repair /"), 1);
+        assert_eq!(setup.youtube.calls_about("a1"), 2);
+        assert_eq!(setup.youtube.requests("search").len(), 1);
         assert!(library.unavailable("a1").is_some());
     }
 

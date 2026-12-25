@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use log::{debug, info, warn};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
@@ -113,7 +113,8 @@ impl Repairer {
 
     /// Looks whether a track that was replaced a long time ago plays again.
     pub fn check_replaced(&self, id: &str) -> Result<()> {
-        if self.plays(id)? {
+        let plays = self.plays(id);
+        if plays.context("Failed to check a replaced track")? {
             self.revive(id);
         } else {
             self.library.keep_replacement(id);
@@ -126,10 +127,11 @@ impl Repairer {
         if self.library.has_no_replacement(id) {
             return Ok(());
         }
-        if self.plays(id)? {
+        let plays = self.plays(id);
+        if plays.with_context(|| format!("Failed to check {path}"))? {
             self.revive(id);
         } else {
-            self.repair_track(id, path);
+            self.replace(id, path)?;
         }
         Ok(())
     }
@@ -217,20 +219,27 @@ impl Repairer {
 
     /// Finds and uses a replacement for a dead track, without changing the YouTube account.
     pub fn repair_track(&self, id: &str, path: &str) -> Option<String> {
+        self.replace(id, path).unwrap_or_else(|error| {
+            warn!("{error:#}");
+            None
+        })
+    }
+
+    fn replace(&self, id: &str, path: &str) -> Result<Option<String>> {
         // Someone else can have needed it a moment ago.
         if let Some(song) = self.library.replacement(id) {
-            return Some(song.id);
+            return Ok(Some(song.id));
         }
         if self.library.has_no_replacement(id) {
             debug!("Not looking for a replacement of {id} again today");
-            return None;
+            return Ok(None);
         }
-        let repair = self.plan_one(id, path, None).unwrap_or_else(|error| {
-            warn!("Failed to repair {path}: {error:#}");
-            None
-        })?;
-        self.apply_locally(&repair);
-        Some(repair.song.id)
+        let repair = self.plan_one(id, path, None);
+        let repair = repair.with_context(|| format!("Failed to repair {path}"))?;
+        Ok(repair.map(|repair| {
+            self.apply_locally(&repair);
+            repair.song.id
+        }))
     }
 
     /// Likes the replacement and removes the like of the dead track.

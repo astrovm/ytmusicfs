@@ -268,7 +268,7 @@ impl Reader {
         let mut stream = self.stream(handle, state)?;
         let mut result = self.audio.fetch(handle.id(), &stream, offset, window);
         if result == Err(FetchError::Expired) {
-            self.streams.forget(handle.id());
+            self.streams.expire(handle.id(), &stream);
             state.stream = None;
             stream = self.stream(handle, state)?;
             result = self.audio.fetch(handle.id(), &stream, offset, window);
@@ -408,10 +408,10 @@ impl Reader {
     }
 }
 
-fn download(audio: &AudioCache, streams: &Streams, id: &str, stream: &Stream) -> bool {
+fn download(audio: &AudioCache, streams: &Streams, id: &str, stream: &Arc<Stream>) -> bool {
     let result = audio.download(id, stream);
     if result == Err(FetchError::Expired) {
-        streams.forget(id);
+        streams.expire(id, stream);
     }
     result
         .inspect_err(|error| warn!("Failed to download {id}: {error}"))
