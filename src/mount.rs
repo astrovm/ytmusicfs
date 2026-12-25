@@ -34,10 +34,7 @@ pub struct SignalWatch {
 
 impl SignalWatch {
     pub fn start(core: &Arc<Core>) -> io::Result<Self> {
-        let ignored = ignored_signals(&std::fs::read_to_string("/proc/self/status")?);
-        let mut wanted = vec![SIGHUP, SIGINT, SIGTERM];
-        // `nohup` and similar programs ask to go on after them.
-        wanted.retain(|signal| ignored >> (signal - 1) & 1 == 0);
+        let wanted = signals_to_watch(&std::fs::read_to_string("/proc/self/status")?);
         let mut signals = Signals::new(wanted)?;
         let watch = Self {
             signals: signals.handle(),
@@ -107,12 +104,16 @@ impl Drop for SignalWatch {
     }
 }
 
-/// The signals this program was started to ignore, one bit for each.
-fn ignored_signals(status: &str) -> u64 {
+/// The signals that end a mount, except those this program was started to ignore: `nohup` and
+/// similar programs ask to go on after them.
+fn signals_to_watch(status: &str) -> Vec<i32> {
     let mut lines = status.lines();
-    let mask = lines.find_map(|line| line.strip_prefix("SigIgn:"));
-    mask.and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
-        .unwrap_or(0)
+    let ignored = lines.find_map(|line| line.strip_prefix("SigIgn:"));
+    // One bit for each signal.
+    let ignored = ignored.and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok());
+    let mut signals = vec![SIGHUP, SIGINT, SIGTERM];
+    signals.retain(|signal| ignored.unwrap_or(0) >> (signal - 1) & 1 == 0);
+    signals
 }
 
 /// Lets go of the terminal, for a mount that continues in the background.
@@ -179,12 +180,17 @@ pub mod tests {
 
     #[test]
     fn signals_that_were_ignored_stay_ignored() {
-        assert_eq!(
-            ignored_signals("SigBlk:\t0\nSigIgn:\t0000000000001001\n"),
-            0x1001
-        );
-        assert_eq!(ignored_signals("SigIgn:\tx\n"), 0);
-        assert_eq!(ignored_signals(""), 0);
+        let signals = |ignored: &str| {
+            let status = format!("SigBlk:\tffffffffffffffff\nSigIgn:\t{ignored}\nSigCgt:\t0\n");
+            signals_to_watch(&status)
+        };
+        assert_eq!(signals("0000000000000000"), [SIGHUP, SIGINT, SIGTERM]);
+        assert_eq!(signals("0000000000001001"), [SIGINT, SIGTERM]);
+        assert_eq!(signals("0000000000001002"), [SIGHUP, SIGTERM]);
+        assert_eq!(signals("0000000000005000"), [SIGHUP, SIGINT]);
+        assert_eq!(signals("0000000000004003"), [0; 0]);
+        assert_eq!(signals("x"), [SIGHUP, SIGINT, SIGTERM]);
+        assert_eq!(signals_to_watch(""), [SIGHUP, SIGINT, SIGTERM]);
     }
 
     /// Until a signal has ended the program, nothing else may end it with another code.
