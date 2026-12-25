@@ -1,8 +1,8 @@
 name: CodeQL
 # Security scans, in place of GitHub's default setup, which scans every language on every push.
-# - A pull request scans the languages it changed, without tests, once it is ready for review and on
-#   each push after that. Drafts wait.
-# - Every day main gets the full scan, tests included.
+# - A pull request scans the languages it changed, without the tests folder, once it is ready for
+#   review and on each push after that. Drafts wait.
+# - Every day main gets the full scan, with that folder.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -31,6 +31,7 @@ jobs:
     steps:
       - name: Pick the languages to scan
         id: plan
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
@@ -38,15 +39,18 @@ jobs:
           LANGUAGES: |
             {
               "actions": "^\\.github/(workflows|actions)/|(^|/)action\\.ya?ml$",
-              "rust": "\\.rs$|(^|/)Cargo\\.(toml|lock)$|^rust-toolchain\\.toml$|^\\.github/workflows/codeql\\.yml$"
+              "rust": "^(?!tests/).*\\.rs$|^Cargo\\.(toml|lock)$|^rust-toolchain\\.toml$|^\\.github/workflows/codeql\\.yml$"
             }
         run: |
           if [[ -z $PR ]]; then
             languages=$(jq -c 'keys' <<<"$LANGUAGES")
           else
-            files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename')
-            languages=$(jq -c --arg files "$files" '($files | split("\n")) as $files
-              | to_entries | map(.value as $pattern | select(any($files[]; test($pattern))) | .key)' <<<"$LANGUAGES")
+            # GitHub can't tell which alerts are new when a language that main has is missing. The
+            # other scan takes under a minute, so a Rust scan takes it along.
+            languages=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename' |
+              jq -cRs --argjson languages "$LANGUAGES" 'split("\n") as $files
+                | $languages | to_entries | map(.value as $pattern | select(any($files[]; test($pattern))) | .key)
+                | if index("rust") then ($languages | keys) else . end')
           fi
           echo "Scanning: $languages"
           echo "languages=$languages" >> "$GITHUB_OUTPUT"
@@ -75,7 +79,7 @@ jobs:
           languages: ${{ matrix.language }}
           build-mode: none
           queries: security-extended
-          # The daily scan covers the tests.
+          # The daily scan covers this folder.
           config: |
             ${{ github.event_name == 'pull_request' && 'paths-ignore: ["tests/**"]' || '' }}
       - name: Analyze

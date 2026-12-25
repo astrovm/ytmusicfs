@@ -2,9 +2,9 @@ name: Cancel closed pull request runs
 # A run only gets cancelled when a newer one replaces it. A merged or closed pull request starts
 # none, so its last runs kept their runners until they finished, up to hours for Mutants.
 on:
-  # pull_request_target gets a token that can cancel runs for pull requests from forks too. It
-  # checks out nothing and runs no pull request code.
-  pull_request_target:
+  # GitHub blocks pull_request_target in public repositories. With this one, the token of a pull
+  # request from a fork can't cancel anything.
+  pull_request:
     types: [closed]
 
 permissions: {}
@@ -18,19 +18,22 @@ jobs:
       actions: write
     steps:
       - name: Cancel this pull request's queued and running workflows
+        # With pipefail, so a failed request doesn't look like nothing to cancel.
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           BRANCH: ${{ github.event.pull_request.head.ref }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           CLOSED: ${{ github.event.pull_request.closed_at }}
-        # Runs from after the closing belong to a new pull request of the same branch: Renovate
-        # always uses one name.
+        # Not this run itself. Runs from after the closing belong to a new pull request of the same
+        # branch: Renovate always uses one name.
         run: |
           gh api --method GET --paginate "repos/$GH_REPO/actions/runs" \
             -f event=pull_request -f "branch=$BRANCH" -f per_page=100 |
-            jq -r --arg repo "$HEAD_REPO" --arg closed "$CLOSED" \
-              '.workflow_runs[] | select(.head_repository.full_name == $repo and .status != "completed" and .created_at <= $closed) | .id' |
+            jq -r --arg repo "$HEAD_REPO" --arg closed "$CLOSED" --argjson self "$GITHUB_RUN_ID" \
+              '.workflow_runs[] | select(.head_repository.full_name == $repo and .status != "completed"
+                and .created_at <= $closed and .id != $self) | .id' |
             while read -r id; do
               echo "Cancelling run $id"
               gh run cancel "$id" || true

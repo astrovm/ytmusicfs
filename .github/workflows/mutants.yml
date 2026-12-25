@@ -4,6 +4,8 @@ name: Mutants
 # - A pull request mutates the lines it changed, and one comment lists the
 #   changes no test noticed, for a follow-up. A pull request that changes
 #   this setup also runs one real part, so a broken setup shows before Saturday.
+#   Merging or closing it stops the run (cancel-closed-pr.yml): no comment, and
+#   the weekly run tests that code later.
 # - Every week, a quarter of all mutants, split into 64 parts, so four
 #   weeks cover everything. What survives is listed in the open "Missed
 #   mutants" issue.
@@ -27,7 +29,7 @@ on:
     branches:
       - main
     paths:
-      - Cargo.toml
+      - '**/Cargo.toml'
       - Cargo.lock
       - rust-toolchain.toml
       - .github/workflows/mutants.yml
