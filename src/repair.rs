@@ -58,7 +58,15 @@ impl Repairer {
         for DeadLike { id, path, song } in self.library.dead_likes() {
             plan.checked += 1;
             let searched_before = self.library.has_no_replacement(&id);
-            match self.plan_one(&id, &path, song) {
+            let found = match self.plays_again(&id, &path) {
+                Ok(true) => {
+                    plan.skipped += 1;
+                    continue;
+                }
+                Ok(false) => self.plan_one(&id, &path, song),
+                Err(error) => Err(error),
+            };
+            match found {
                 Ok(Some(repair)) => plan.repairs.push(repair),
                 Ok(None) if searched_before => plan.dead.push((id, path)),
                 Ok(None) => plan.skipped += 1,
@@ -68,7 +76,35 @@ impl Repairer {
                 }
             }
         }
+        // What plays instead of one track is not dead, whatever YouTube said a moment ago.
+        let repairs = &plan.repairs;
+        let is_new = |id: &str| repairs.iter().any(|repair| repair.song.id == id);
+        plan.dead.retain(|(id, _)| !is_new(id));
         plan
+    }
+
+    /// YouTube can say for a while that a video is unavailable, and then play it again.
+    fn plays_again(&self, id: &str, path: &str) -> Result<bool> {
+        let plays = self.plays(id)?;
+        if plays {
+            info!("{path} plays again");
+            self.library.forget(id);
+        }
+        Ok(plays)
+    }
+
+    /// Looks once a day whether a dead track plays again, and for a replacement if it does not.
+    pub fn check_again(&self, id: &str, path: &str) {
+        if self.library.has_no_replacement(id) {
+            return;
+        }
+        match self.plays_again(id, path) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.repair_track(id, path);
+            }
+            Err(error) => warn!("Failed to check {path}: {error:#}"),
+        }
     }
 
     /// `known` is the song that this library plays already.
@@ -79,7 +115,7 @@ impl Repairer {
             return Ok(None);
         };
         let song = match known {
-            Some(song) if self.plays(&song)? => Some(song),
+            Some(song) if self.plays(&song.id)? => Some(song),
             _ => self.find_replacement(id, &artist, &title)?,
         };
         let Some(song) = song else {
@@ -96,14 +132,14 @@ impl Repairer {
     }
 
     /// An error means that nobody knows, for example without a network.
-    fn plays(&self, song: &Song) -> Result<bool> {
-        match self.streams.get(&song.id) {
+    fn plays(&self, id: &str) -> Result<bool> {
+        match self.streams.get(id) {
             Ok(_) => Ok(true),
             Err(StreamError::Unavailable(reason)) => {
-                debug!("Skipping candidate {}: {reason}", song.id);
+                debug!("{id} does not play: {reason}");
                 Ok(false)
             }
-            Err(StreamError::Failed(reason)) => Err(anyhow!("{}: {reason}", song.id)),
+            Err(StreamError::Failed(reason)) => Err(anyhow!("{id}: {reason}")),
         }
     }
 
@@ -120,7 +156,7 @@ impl Repairer {
         scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
         let mut unknown = None;
         for (_, song) in scored {
-            match self.plays(&song) {
+            match self.plays(&song.id) {
                 Ok(true) => return Ok(Some(song)),
                 Ok(false) => {}
                 Err(error) => unknown = Some(error),
@@ -472,6 +508,75 @@ mod tests {
         assert_eq!((plan.checked, plan.skipped, plan.failed), (3, 0, 0));
         let refused = file("refused", "Refused - Song.m4a");
         assert_eq!(plan.dead, [file(DEAD, "Artist - One.m4a"), other, refused]);
+    }
+
+    #[test]
+    fn a_track_that_plays_again_keeps_its_like() {
+        let setup = setup();
+        let nothing = vec![Answer::Json(search(&[]))];
+        setup.youtube.set_answers("search", nothing);
+        assert_eq!(setup.repairer.plan().skipped, 1);
+        // The second time in vain would remove the like.
+        setup.youtube.set_track(DEAD, "141", b"");
+        let skipped = Plan {
+            checked: 1,
+            skipped: 1,
+            ..Plan::default()
+        };
+        assert_eq!(setup.repairer.plan(), skipped);
+        assert!(setup.library.unavailable(DEAD).is_none());
+        assert_eq!(setup.repairer.plan(), Plan::default());
+    }
+
+    #[test]
+    fn a_plan_never_removes_a_like_that_it_adds() {
+        let setup = setup();
+        let songs = [("both", "One", "Artist", 61), (DEAD, "One", "Artist", 61)];
+        setup.youtube.set_playlist("LM", &songs);
+        let liked = crate::library::Folder::liked_songs();
+        setup.library.refresh(&liked).unwrap();
+        setup.library.mark_unavailable("both", PATH, "gone");
+        setup.library.mark_no_replacement("both", PATH);
+        // YouTube changes its mind between two questions.
+        let results = search(&[("both", "One", "Artist", 61)]);
+        setup
+            .youtube
+            .set_answers("search", vec![Answer::Json(results)]);
+        let dead = "ERROR: Video unavailable".to_owned();
+        let plays = setup.youtube.stream("both", "141");
+        setup.youtube.set_ytdlp("both", &[dead, plays]);
+        let plan = setup.repairer.plan();
+        assert_eq!(plan.checked, 2);
+        assert_eq!(plan.repairs[0].song.id, "both");
+        assert_eq!(plan.dead, []);
+    }
+
+    #[test]
+    fn dead_tracks_are_checked_once_a_day() {
+        let setup = setup();
+        let nothing = vec![Answer::Json(search(&[]))];
+        setup.youtube.set_answers("search", nothing);
+        let searches = || setup.youtube.requests("search").len();
+        setup
+            .youtube
+            .set_ytdlp(DEAD, &["ERROR: Try again later".into()]);
+        setup.repairer.check_again(DEAD, PATH);
+        assert_eq!((setup.youtube.calls_about(DEAD), searches()), (1, 0));
+        assert!(setup.library.unavailable(DEAD).is_some());
+        setup
+            .youtube
+            .set_ytdlp(DEAD, &["ERROR: Video unavailable".into()]);
+        setup.repairer.check_again(DEAD, PATH);
+        assert_eq!((setup.youtube.calls_about(DEAD), searches()), (2, 1));
+        setup.repairer.check_again(DEAD, PATH);
+        assert_eq!((setup.youtube.calls_about(DEAD), searches()), (2, 1));
+
+        setup.library.forget(DEAD);
+        setup.library.mark_unavailable(DEAD, PATH, "gone");
+        setup.youtube.set_track(DEAD, "141", b"");
+        setup.repairer.check_again(DEAD, PATH);
+        assert!(setup.library.unavailable(DEAD).is_none());
+        assert_eq!(searches(), 1);
     }
 
     #[test]

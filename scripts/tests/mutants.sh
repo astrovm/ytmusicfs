@@ -30,9 +30,14 @@ if [[ $1 == mutants && $2 == --version ]]; then echo "cargo-mutants ${FAKE_VERSI
 printf '%s\n' "$*" >>"$CARGO_CALLS"
 env | grep '_RUNNER=' >"$CARGO_CALLS.runner"
 echo "${CARGO_TARGET_DIR-unset}" >"$CARGO_CALLS.target"
-[[ $* == *--iterate ]] && exit "${FAKE_SECOND_STATUS:-${FAKE_STATUS:-0}}"
-[[ $1 == mutants ]] && exit "${FAKE_STATUS:-0}"
-exit 0
+[[ $1 == mutants ]] || exit 0
+run=second
+[[ $* == *' -- --lib' ]] && run=first
+output=$(sed 's/.*--output \([^ ]*\) .*/\1/' <<<"$*")/mutants.out
+rm -rf "$output"
+mkdir -p "$output"
+cp "$FAKE_RESULTS/$run"/*.txt "$output"
+exit "$(cat "$FAKE_RESULTS/$run/status")"
 CARGO
 chmod +x "$work/bin/cargo"
 git -C "$repo" init -q -b main
@@ -41,10 +46,23 @@ git -C "$repo" config core.hooksPath /dev/null
 git -C "$repo" add -A
 git -C "$repo" -c user.name=t -c user.email=t@example.com commit -q -m base
 git -C "$repo" checkout -q -b change
+# What cargo-mutants says: the run, its exit status, and what it missed, timed out and caught.
+says() {
+    mkdir -p "$work/says/$1"
+    echo "$2" >"$work/says/$1/status"
+    printf '%s' "$3" >"$work/says/$1/missed.txt"
+    printf '%s' "$4" >"$work/says/$1/timeout.txt"
+    printf '%s' "$5" >"$work/says/$1/caught.txt"
+}
+says first 0 '' '' $'a.rs:9:9: caught\n'
+says second 0 '' '' ''
+printf '#!/bin/bash\nexit 1\n' >"$work/bin/unshare"
+chmod +x "$work/bin/unshare"
 mutants() {
     : >"$work/calls"
-    (cd "$repo" && env -u CI PATH="$work/bin:$PATH" CARGO_CALLS="$work/calls" "$@")
+    (cd "$repo" && env -u CI PATH="$work/bin:$PATH" CARGO_CALLS="$work/calls" FAKE_RESULTS="$work/says" "$@")
 }
+found() { [[ $(cat "$repo/build/mutants/mutants.out/$1.txt") == "$2" ]] || fail "$1: $(cat "$repo/build/mutants/mutants.out/$1.txt")"; }
 
 # Nothing changed in the program: nothing to mutate.
 printf 'fn b() { 1; }\n' >"$repo/tests/b.rs"
@@ -89,13 +107,38 @@ grep -Fq -- '--shard 3/64 --sharding round-robin' "$work/calls" || fail 'shard a
 # (2 missed, 3 timeout) passes through; the workflow decides.
 [[ $(grep -c '^mutants' "$work/calls") == 1 ]] || fail 'tried again although all were caught'
 grep -q -- ' -- --lib$' "$work/calls" || fail 'the unit tests are not first'
-expect_code 2 mutants env FAKE_STATUS=2 scripts/mutants.sh shard 0/64
-[[ $(sed -n 1p "$work/calls") == *' -- --lib' ]] || fail 'the unit tests are not first'
-[[ $(sed -n 2p "$work/calls") == *' --iterate' ]] || fail 'survivors are not tried again'
-expect_code 3 mutants env FAKE_STATUS=3 scripts/mutants.sh shard 0/64
-expect_code 0 mutants env FAKE_STATUS=3 FAKE_SECOND_STATUS=0 scripts/mutants.sh shard 0/64
-expect_code 4 mutants env FAKE_STATUS=4 scripts/mutants.sh shard 0/64
+lived=$'a.rs:1:2: replace f -> Vec<u8> with vec![1]\n'
+says first 2 "$lived"$'a.rs:3:4: replace + with *\n' $'a.rs:5:6: slow\n' $'a.rs:7:8: caught\n'
+says second 2 "$lived" '' $'a.rs:3:4: replace + with *\n'
+expect_code 2 mutants scripts/mutants.sh shard 3/64
+again=$(sed -n 2p "$work/calls")
+wanted='--re=^a\.rs:1:2: replace f -> Vec<u8> with vec!\[1\]$ --re=^a\.rs:3:4: replace \+ with \*$'
+[[ $again == *"$wanted" ]] || fail "survivors are not tried again by name: $again"
+[[ $again != *--shard* ]] || fail 'survivors are divided again'
+found missed "${lived%$'\n'}"
+found timeout 'a.rs:5:6: slow'
+found caught $'a.rs:3:4: replace + with *\na.rs:7:8: caught'
+# Programs that are tested at once must not see each other's mounts.
+[[ $again == *'--jobs 1 '* ]] || fail 'whole programs are tested at once'
+printf '#!/bin/bash\n' >"$work/bin/unshare"
+expect_code 2 mutants scripts/mutants.sh shard 3/64
+sed -n 2p "$work/calls" | grep -Fq -- '--jobs 2 ' || fail 'not two at once in their own mount tables'
+grep -q '_RUNNER=/.*/scripts/mutants-runner.sh$' "$work/calls.runner" || fail 'tests run without limits'
+printf '#!/bin/bash\nexit 1\n' >"$work/bin/unshare"
+says second 0 '' '' "$lived"
+expect_code 3 mutants scripts/mutants.sh shard 0/64
+says first 2 "$lived" '' ''
+expect_code 0 mutants scripts/mutants.sh shard 0/64
+says first 3 '' $'a.rs:5:6: slow\n' ''
+expect_code 3 mutants scripts/mutants.sh shard 0/64
+[[ $(grep -c '^mutants' "$work/calls") == 1 ]] || fail 'tried a slow one again'
+says first 2 "$lived" '' ''
+says second 4 '' '' ''
+expect_code 4 mutants scripts/mutants.sh shard 0/64
+says first 4 '' '' ''
+expect_code 4 mutants scripts/mutants.sh shard 0/64
 [[ $(grep -c '^mutants' "$work/calls") == 1 ]] || fail 'went on after a broken run'
+says first 0 '' '' ''
 
 # Bad arguments; a wrong cargo-mutants version is installed first.
 expect_code 2 mutants scripts/mutants.sh
@@ -122,11 +165,9 @@ comment() {
     env PATH="$work/bin:$PATH" GH_CALLS="$work/calls" GH_OLD="$work/old" GITHUB_REPOSITORY=o/r PR=7 RUN=https://run \
         FORK="${2:-false}" GITHUB_STEP_SUMMARY="$work/summary" "$root/scripts/mutants-comment.sh" "$results"
 }
-printf 'a.rs:4:1: three\n' >"$results/previously_caught.txt"
 comment ''
 grep -q '^api repos/o/r/issues/7/comments -f body=<!-- mutants -->' "$work/calls" || fail 'no new comment'
-grep -q '3 of 4 changes caught by a test' "$work/calls" || fail 'wrong tally'
-rm "$results/previously_caught.txt"
+grep -q '2 of 3 changes caught by a test' "$work/calls" || fail 'wrong tally'
 grep -q 'a.rs:1:1: replace f with g' "$work/calls" || fail 'lived mutant not listed'
 comment 99
 grep -q '^api -X PATCH repos/o/r/issues/comments/99 -f body=' "$work/calls" || fail 'comment not edited'
@@ -157,9 +198,54 @@ printf 'a.rs:1:1: replace f with g\n' >"$results/missed.txt"
 rm -r "$results"
 comment 99
 grep -q '^api -X DELETE repos/o/r/issues/comments/99$' "$work/calls" || fail 'comment kept with no results'
-# A test that allocates forever must abort, not take the runner down with it.
-if command -v prlimit >/dev/null; then
-    expect_code 0 mutants scripts/mutants.sh shard 0/64
-    grep -q 'prlimit --as=8589934592$' "$work/calls.runner" || fail 'tests run without a memory limit'
-fi
+
+# What runs a test program: its status passes through, and it can't use all the memory.
+cat >"$work/runner" <<RUNNER
+#!/bin/bash
+PATH="$work/bin:\$PATH" TMPDIR="$work/tmp" CALLS="$work/calls" exec "$root/scripts/mutants-runner.sh" "\$@"
+RUNNER
+chmod +x "$work/runner"
+mkdir "$work/tmp"
+expect_code 7 "$work/runner" bash -c 'ulimit -v; exit 7'
+grep -Fxq 8388608 "$work/output" || fail 'tests run without a memory limit'
+[[ -z $(ls -A "$work/tmp") ]] || fail 'the folder of the test was kept'
+# A test that ignores SIGTERM ends too, with everything it mounted, and nothing else.
+cat >"$work/bin/findmnt" <<'FINDMNT'
+#!/bin/bash
+printf '%s\n' /home/me/music "$TMPDIR/a" "$TMPDIR/b"
+FINDMNT
+cat >"$work/bin/umount" <<'UMOUNT'
+#!/bin/bash
+printf 'umount %s\n' "$*" >>"$CALLS"
+[[ $* == */a ]]
+UMOUNT
+cat >"$work/bin/fusermount3" <<'FUSERMOUNT'
+#!/bin/bash
+printf 'fusermount3 %s\n' "$*" >>"$CALLS"
+FUSERMOUNT
+chmod +x "$work"/bin/{findmnt,umount,fusermount3}
+: >"$work/calls"
+# shellcheck disable=SC2016
+"$work/runner" bash -c 'trap "" TERM; echo "$TMPDIR $$" >"$1"; while :; do sleep 0.1; done' _ "$work/started" &
+running=$!
+until [[ -s $work/started ]]; do sleep 0.05; done
+read -r folder process <"$work/started"
+kill -TERM "$running" "$process"
+status=0
+wait "$running" || status=$?
+[[ $status == 143 ]] || fail "a test that was ended says $status"
+kill -0 "$process" 2>/dev/null && fail 'a test that ignores SIGTERM goes on'
+[[ $(cat "$work/calls") == "umount --force --lazy $folder/a
+umount --force --lazy $folder/b
+fusermount3 -uz $folder/b" ]] || fail "wrong mounts removed: $(cat "$work/calls")"
+# Each test program has its own mount table where that is possible.
+cat >"$work/bin/unshare" <<'UNSHARE'
+#!/bin/bash
+[[ $2 == true ]] && exit
+echo "$OWN_MOUNTS $1"
+shift
+exec "$@"
+UNSHARE
+expect_code 3 "$work/runner" bash -c 'exit 3'
+grep -Fxq -- '1 --mount' "$work/output" || fail 'programs share the mount table'
 echo 'PASS mutation helper scripts'

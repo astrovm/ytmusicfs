@@ -595,6 +595,11 @@ fn repair(host: &Host, config: &Config, terminal: &mut Terminal) -> Result<u8> {
 
 fn repair_with(core: &Core, config: &Config, terminal: &mut Terminal) -> Result<u8> {
     core.library.load_saved();
+    if !core.library.dead_likes().is_empty() {
+        // Someone can have changed the likes since they were fetched.
+        core.library
+            .refresh(&crate::library::Folder::liked_songs())?;
+    }
     let plan = core.repairer.plan();
     let (mut repaired, mut removed) = (0, 0);
     let (mut skipped, mut failed) = (plan.skipped, plan.failed);
@@ -1415,6 +1420,36 @@ mod tests {
         assert_eq!(playing(&fetched), "new1");
         assert_eq!(mount.library.dead_likes(), []);
         mount.stop();
+    }
+
+    #[test]
+    fn repair_asks_for_the_current_likes_first() {
+        let computer = dead_songs();
+        let youtube = &computer.youtube;
+        // One of the likes was removed on another device.
+        let songs = [
+            ("dead2", "Two", "Artist", 62),
+            ("fine", "Three", "Artist", 63),
+        ];
+        youtube.set_playlist("LM", &songs);
+        youtube.set_answers("search", vec![Answer::Json(search(&[]))]);
+        let (code, output, _) = computer.answer("repair", "y\n");
+        assert_eq!(code, Ok(0));
+        assert!(
+            output.contains("checked 1, repaired 0, removed 1,"),
+            "{output}"
+        );
+        let targets = youtube.requests("like/removelike").into_iter();
+        let targets: Vec<_> = targets
+            .map(|request| request.body["target"].clone())
+            .collect();
+        assert_eq!(targets, [json!({"videoId": "dead2"})]);
+
+        // Without them, nothing is safe to change.
+        let computer = dead_songs();
+        computer.youtube.set_ytdlp("LM", &["ERROR: no".into()]);
+        assert_eq!(computer.error("repair"), "no");
+        assert!(computer.youtube.requests("search").is_empty());
     }
 
     #[test]

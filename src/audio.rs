@@ -661,6 +661,8 @@ fn is_audio(file: &File) -> bool {
 mod tests {
     use super::*;
     use fake_youtube::{Answer, YouTube, audio, eventually};
+    use std::collections::HashSet;
+    use std::time::Instant;
     use tempfile::TempDir;
 
     const LONG: Duration = Duration::from_secs(20);
@@ -763,6 +765,33 @@ mod tests {
         let part = setup.cache.fetch("a", &setup.stream("141"), 100, 50);
         assert_eq!(part.unwrap(), (data[100..150].to_vec(), Some(5000)));
         assert_eq!(setup.cache.size("a"), Some(5000));
+        assert_eq!(open(&setup.folder).size("a"), Some(5000));
+    }
+
+    #[test]
+    fn a_repeated_request_waits_longer_each_time() {
+        let setup = setup();
+        let store = Arc::new(Store::open(&setup.path("other.db")).unwrap());
+        let (tasks, stats) = (Arc::default(), Arc::default());
+        let folder = setup.path("other");
+        let delay = Duration::from_millis(100);
+        let cache = AudioCache::new(folder, store, tasks, stats, delay);
+        setup.serve(vec![Answer::Error(500, String::new())]);
+        let start = Instant::now();
+        cache.fetch("a", &setup.stream("141"), 0, 10).unwrap_err();
+        assert!(start.elapsed() >= delay * 3);
+        assert!(start.elapsed() < delay * 30);
+    }
+
+    #[test]
+    fn every_download_has_its_own_number() {
+        let setup = setup();
+        let claim = |id: &str| setup.cache.claim(id, "141").unwrap().0;
+        let first = claim("a");
+        // The first one may still run, and must notice that it is not wanted anymore.
+        setup.cache.clear();
+        let numbers = HashSet::from([first, claim("a"), claim("b")]);
+        assert_eq!(numbers.len(), 3);
     }
 
     #[test]
@@ -1078,7 +1107,7 @@ mod tests {
     #[test]
     fn a_download_can_be_read_while_it_runs() {
         let setup = setup();
-        let data = audio(usize::try_from(DOWNLOAD_STEP).unwrap() * 2, 1);
+        let data = audio(usize::try_from(DOWNLOAD_STEP).unwrap() * 3, 1);
         setup.serve(vec![Answer::Audio(data.clone())]);
         let wait = |cache: &AudioCache, format: Option<&str>| {
             eventually("the start of the track", || {
@@ -1086,7 +1115,7 @@ mod tests {
             });
         };
         let (cache, stream) = (Arc::clone(&setup.cache), setup.stream("141"));
-        // The second request waits, so the download stays half done.
+        // Each request waits, so the download stays unfinished for a while.
         setup.youtube.set_audio_delay(Duration::from_millis(400));
         let thread = std::thread::spawn(move || cache.download("a", &stream));
         wait(&setup.cache, Some("141"));
@@ -1098,6 +1127,11 @@ mod tests {
         );
         assert_eq!(read(Some("140"), 100, 50), None);
         assert_eq!(read(None, data.len() as u64 - 50, 50), None);
+        // What was read once must not hide what came later.
+        eventually("the second part", || {
+            read(None, DOWNLOAD_STEP + 100, 50).is_some()
+        });
+        assert!(!setup.cache.is_complete("a"));
         // A second download leaves the first alone, and streamed bytes are not needed.
         setup.cache.download("a", &setup.stream("141")).unwrap();
         setup.cache.keep("a", "141", 0, b"streamed");

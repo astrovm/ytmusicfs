@@ -21,6 +21,8 @@ if [[ $(cargo mutants --version 2>/dev/null) != "cargo-mutants $version" ]]; the
 fi
 output=${MUTANTS_OUTPUT:-build/mutants}
 mkdir -p "$output"
+jobs=()
+part=()
 args=(-p ytmusicfs --no-shuffle --output "$output"
     --timeout "${MUTANTS_TIMEOUT:-120}")
 # A CI checkout is disposable: mutate it in place, so the restored build
@@ -31,7 +33,7 @@ if [[ -n ${CI:-} ]]; then
     args+=(--in-place)
     export CARGO_INCREMENTAL=1
 else
-    args+=(--jobs "${MUTANTS_JOBS:-2}")
+    jobs=(--jobs "${MUTANTS_JOBS:-2}")
     # Copies that share a build folder run each other's test programs.
     unset CARGO_TARGET_DIR
 fi
@@ -47,26 +49,34 @@ case "${1:-}" in
         args+=(--in-diff "$diff")
         ;;
     shard)
-        args+=(--shard "${2:?$usage}" --sharding round-robin)
+        part=(--shard "${2:?$usage}" --sharding round-robin)
         ;;
     *)
         echo "$usage" >&2
         exit 2
         ;;
 esac
-# A mutant can allocate forever. Without a limit it fills the runner's memory and
-# GitHub shuts the runner down, which loses every mutant in the part. With one, the
-# test aborts and the mutant counts as caught. Only test programs get the limit,
-# not rustc. 8 GiB is half of a hosted runner.
-# The tests handle SIGTERM, which is how cargo-mutants ends a test that hangs. `timeout` passes
-# it on and kills what is left 5 seconds later.
-if command -v prlimit >/dev/null; then
-    runner="timeout --foreground --kill-after=5 1h prlimit --as=$((8 << 30))"
-    export "CARGO_TARGET_$(uname -m | tr '[:lower:]' '[:upper:]')_UNKNOWN_LINUX_GNU_RUNNER=$runner"
-fi
+# Only test programs get its limits, not rustc.
+export "CARGO_TARGET_$(uname -m | tr '[:lower:]' '[:upper:]')_UNKNOWN_LINUX_GNU_RUNNER=$PWD/scripts/mutants-runner.sh"
 # The unit tests catch most mutants. Only those that they miss get the slower tests, which build
 # and run the whole program.
 status=0
-cargo mutants "${args[@]}" -- --lib || status=$?
+cargo mutants "${args[@]}" "${jobs[@]}" "${part[@]}" -- --lib || status=$?
 [[ $status == 2 || $status == 3 ]] || exit "$status"
-cargo mutants "${args[@]}" --iterate
+results="$output/mutants.out"
+if [[ -s $results/missed.txt ]]; then
+    # By name: cargo-mutants would divide what is left into other parts.
+    mapfile -t missed < <(sed 's/[][\\.*^$+?(){}|]/\\&/g; s/.*/--re=^&$/' "$results/missed.txt")
+    first=$(mktemp -d)
+    trap 'rm -rf "$first"' EXIT
+    cp "$results"/{caught,timeout}.txt "$first"
+    # Without their own mount tables (scripts/mutants-runner.sh), whole programs must be tested
+    # one at a time.
+    if ((${#jobs[@]})) && ! unshare --mount true 2>/dev/null; then jobs=(--jobs 1); fi
+    status=0
+    cargo mutants "${args[@]}" "${jobs[@]}" "${missed[@]}" || status=$?
+    [[ $status == 0 || $status == 2 || $status == 3 ]] || exit "$status"
+    for list in caught timeout; do cat "$first/$list.txt" >>"$results/$list.txt"; done
+fi
+[[ ! -s $results/missed.txt ]] || exit 2
+[[ ! -s $results/timeout.txt ]] || exit 3

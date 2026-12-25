@@ -639,7 +639,7 @@ impl Core {
                 if !self.wait_until_idle(number, start) {
                     return false;
                 }
-                self.repairer.repair_track(&id, &path);
+                self.repairer.check_again(&id, &path);
             }
         }
         true
@@ -755,6 +755,8 @@ pub mod tests {
     const NEVER: Duration = Duration::from_secs(1000);
 
     /// Background work starts at once, and nothing waits long.
+    const GONE: &str = "ERROR: Video unavailable";
+
     pub fn quick() -> Timing {
         Timing {
             retry_delay: Duration::ZERO,
@@ -1121,6 +1123,7 @@ pub mod tests {
             .youtube
             .set_answers("search", vec![Answer::Json(results)]);
         setup.youtube.set_track("new", "141", b"");
+        setup.youtube.set_ytdlp("a1", &[GONE.into()]);
         setup.youtube.set_ytdlp("LM", &["ERROR: no".into()]);
         setup.youtube.set_ytdlp("PL1", &["ERROR: no".into()]);
         let refused = Answer::Error(400, String::new());
@@ -1291,6 +1294,7 @@ pub mod tests {
             .youtube
             .set_playlist("LM", &[("a1", "One", "Artist", 61)]);
         for id in ["a1", "a2"] {
+            setup.youtube.set_ytdlp(id, &[GONE.into()]);
             core.library
                 .mark_unavailable(id, "/somewhere/else.m4a", "gone");
         }
@@ -1381,11 +1385,25 @@ pub mod tests {
     }
 
     #[test]
+    fn a_track_that_plays_again_shows_up_again() {
+        let setup = setup(quick());
+        let core = &setup.core;
+        names(core, "/playlists/Mix");
+        core.library
+            .mark_unavailable("a1", "/playlists/Mix/Artist - One.m4a", "gone");
+        assert_eq!(names(core, "/playlists/Mix"), ["Artist - Two.m4a"]);
+        assert!(core.refresh_when_idle(0, false));
+        assert_eq!(names(core, "/playlists/Mix").len(), 2);
+        assert!(setup.youtube.requests("search").is_empty());
+    }
+
+    #[test]
     fn a_repair_by_another_process_shows_up() {
         let setup = setup(quick());
         names(&setup.core, "/playlists/Mix");
         let other = open(&setup.youtube, &setup.folder, quick());
         other.library.mark_unavailable("a1", "/a1.m4a", "gone");
+        setup.youtube.set_ytdlp("a1", &[GONE.into()]);
         setup.trigger(Trigger::Repair);
         setup.core.start(false);
         eventually("the repair", || {

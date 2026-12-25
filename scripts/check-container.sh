@@ -45,15 +45,7 @@ case "$mode" in
         lint
         scripts/coverage.sh
         ;;
-    mutants)
-        status=0
-        scripts/mutants.sh "$@" || status=$?
-        # A test that was killed while it read its own mount waits for that mount forever, and
-        # the container waits for the test.
-        while read -r folder; do umount --force --lazy "$folder"; done \
-            < <(findmnt --raw --noheadings --output TARGET --source ytmusicfs)
-        exit "$status"
-        ;;
+    mutants) scripts/mutants.sh "$@" ;;
     *)
         echo "Unknown check: $mode" >&2
         exit 2

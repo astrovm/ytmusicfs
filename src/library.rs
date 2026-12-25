@@ -287,6 +287,8 @@ impl Library {
         if tracks.is_empty() {
             return None;
         }
+        // Another process can have found a replacement while this one saved the list.
+        let tracks = self.with_replacements(tracks);
         let listing = Arc::new(Listing::new(tracks, saved.time));
         self.remember(path, &listing);
         Some(listing)
@@ -389,13 +391,13 @@ impl Library {
 
     /// Notices likes that were removed or added somewhere else.
     fn update_likes(&self, liked: &Playlist) {
-        if is_partial(liked.entries.len(), liked.total) {
-            return;
-        }
+        // A partial answer cannot tell that a like is gone.
+        let complete = !is_partial(liked.entries.len(), liked.total);
         let ids: HashSet<_> = liked.entries.iter().map(|entry| &entry.id).collect();
         for mut track in self.replaced() {
-            if track.liked != ids.contains(&track.id) {
-                track.liked = !track.liked;
+            let listed = ids.contains(&track.id);
+            if listed != track.liked && (listed || complete) {
+                track.liked = listed;
                 self.save_replaced(track);
             }
         }
@@ -552,22 +554,41 @@ impl Library {
 
     /// Plays another song for a dead track in every folder, now and after they are refreshed.
     pub fn replace_track(&self, old_id: &str, song: &Song) {
-        // What dies can be a replacement itself. YouTube only knows the track before that one.
-        let mut replaced = self.replaced();
-        replaced.retain(|track| track.id == old_id || track.song.id == old_id);
-        if replaced.is_empty() {
-            let liked = self.peek(LIKED_SONGS).unwrap_or_default();
-            replaced.push(Replaced {
-                id: old_id.to_owned(),
-                song: song.clone(),
-                liked: liked.tracks.iter().any(|track| track.id == old_id),
-            });
-        }
-        self.forget(old_id);
+        let known = self.replaced();
+        // What played instead of it until now is dead too.
         let mut dead = HashSet::from([old_id.to_owned()]);
-        for mut track in replaced {
-            // What played until now, unless this is the first replacement.
-            dead.insert(std::mem::replace(&mut track.song, song.clone()).id);
+        let instead = known.iter().filter(|track| track.id == old_id);
+        dead.extend(instead.map(|track| track.song.id.clone()));
+
+        let listing = self.peek(LIKED_SONGS).unwrap_or_default();
+        let is_liked = |id: &String| {
+            // A track can also be in the list because it plays instead of a liked one.
+            listing.tracks.iter().any(|track| track.id == *id)
+                && !known
+                    .iter()
+                    .any(|track| track.liked && track.song.id == *id)
+        };
+        let mut replaced: Vec<_> = dead
+            .iter()
+            .map(|id| Replaced {
+                id: id.clone(),
+                song: song.clone(),
+                liked: is_liked(id),
+            })
+            .collect();
+        // Whatever led to one of them leads to the new song. What is known about likes stays.
+        let same = |track: &Replaced| dead.contains(&track.id) || dead.contains(&track.song.id);
+        replaced.extend(
+            known
+                .iter()
+                .filter(|track| same(track))
+                .map(|track| Replaced {
+                    song: song.clone(),
+                    ..track.clone()
+                }),
+        );
+        dead.iter().for_each(|id| self.forget(id));
+        for track in replaced {
             self.save_replaced(track);
         }
         // It plays, whatever was said about it earlier.
@@ -1238,8 +1259,9 @@ mod tests {
         setup.youtube.set_playlist("LM", &[new, TWO]);
         library.refresh(&liked()).unwrap();
         assert_eq!(dead_likes(library), [dead("aaaaaaaaaa2", two, None)]);
-        // It is back.
-        setup.youtube.set_playlist("LM", &[ONE, TWO]);
+        // It is back, and a partial answer is enough to know that.
+        let partial = playlist(&[ONE, TWO], 3);
+        setup.youtube.set_ytdlp("LM", &[partial]);
         library.refresh(&liked()).unwrap();
         assert_eq!(dead_likes(library), expected);
         library.reload();
@@ -1256,6 +1278,49 @@ mod tests {
         assert_eq!(dead_likes(library), [dead("aaaaaaaaaa2", two, None)]);
         // Other folders still need the replacement.
         assert_eq!(library.replacement("aaaaaaaaaa1").unwrap().id, "new3");
+    }
+
+    #[test]
+    fn a_dead_replacement_that_the_account_likes_is_a_dead_like() {
+        let setup = setup();
+        let library = &setup.library;
+        let one = "/liked_songs/Artist - One.m4a";
+        setup.youtube.set_playlist("LM", &[ONE, TWO]);
+        library.listing(&liked()).unwrap();
+        library.replace_track("aaaaaaaaaa1", &song("new1", &["B"], None));
+        // `repair` moved the like, and then that one died too.
+        library.remove_like("aaaaaaaaaa1");
+        library.replace_track("new1", &song("new2", &["B"], None));
+        assert_eq!(dead_likes(library), [dead("new1", one, Some("new2"))]);
+        assert_eq!(library.replacement("aaaaaaaaaa1").unwrap().id, "new2");
+        library.remove_like("new1");
+        assert_eq!(dead_likes(library), []);
+
+        // One song stands for two likes, dies, and only one of them is repaired.
+        setup.youtube.set_playlist("LM", &[ONE, TWO]);
+        library.refresh(&liked()).unwrap();
+        library.replace_track("aaaaaaaaaa2", &song("new2", &["B"], None));
+        library.replace_track("aaaaaaaaaa1", &song("new3", &["B"], None));
+        let expected = [
+            dead("aaaaaaaaaa1", one, Some("new3")),
+            dead("aaaaaaaaaa2", one, Some("new3")),
+        ];
+        assert_eq!(dead_likes(library), expected);
+        library.remove_like("aaaaaaaaaa1");
+        assert_eq!(dead_likes(library), expected[1..]);
+    }
+
+    #[test]
+    fn a_saved_list_uses_the_replacements_of_another_process() {
+        let setup = setup();
+        setup.youtube.set_playlist("PL1", &[ONE, TWO]);
+        let other = open(&setup.youtube, &setup.folder, PAUSE);
+        other.replace_track("aaaaaaaaaa1", &song("new1", &["B"], None));
+        // This one does not know that yet when it saves the list.
+        setup.library.listing(&mix()).unwrap();
+        setup.library.reload();
+        let listing = setup.library.peek("/playlists/Mix").unwrap();
+        assert_eq!(listing.tracks[0].id, "new1");
     }
 
     #[test]
