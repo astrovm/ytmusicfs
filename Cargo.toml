@@ -35,6 +35,12 @@ fake-youtube = { path = "tests/fake-youtube" }
 nix = { version = "0.32.0", features = ["dir"] }
 proptest = "1.12.0"
 
+[[bin]]
+name = "ytmusicfs"
+path = "src/main.rs"
+# It has none, and building an empty test program takes as long as a real one.
+test = false
+
 [[test]]
 name = "program"
 harness = false

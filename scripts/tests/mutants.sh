@@ -30,6 +30,7 @@ if [[ $1 == mutants && $2 == --version ]]; then echo "cargo-mutants ${FAKE_VERSI
 printf '%s\n' "$*" >>"$CARGO_CALLS"
 env | grep '_RUNNER=' >"$CARGO_CALLS.runner"
 echo "${CARGO_TARGET_DIR-unset}" >"$CARGO_CALLS.target"
+[[ $* == *--iterate ]] && exit "${FAKE_SECOND_STATUS:-${FAKE_STATUS:-0}}"
 [[ $1 == mutants ]] && exit "${FAKE_STATUS:-0}"
 exit 0
 CARGO
@@ -84,9 +85,17 @@ expect_code 0 mutants env MUTANTS_JOBS=5 scripts/mutants.sh shard 3/64
 grep -Fq -- '--jobs 5' "$work/calls" || fail 'number of jobs ignored'
 grep -Fq -- '--shard 3/64 --sharding round-robin' "$work/calls" || fail 'shard arguments wrong'
 
-# cargo-mutants' exit status (2 missed, 3 timeout) passes through; the workflow decides.
+# The unit tests come first. What they miss is tried again with every test, whose exit status
+# (2 missed, 3 timeout) passes through; the workflow decides.
+[[ $(grep -c '^mutants' "$work/calls") == 1 ]] || fail 'tried again although all were caught'
+grep -q -- ' -- --lib$' "$work/calls" || fail 'the unit tests are not first'
 expect_code 2 mutants env FAKE_STATUS=2 scripts/mutants.sh shard 0/64
+[[ $(sed -n 1p "$work/calls") == *' -- --lib' ]] || fail 'the unit tests are not first'
+[[ $(sed -n 2p "$work/calls") == *' --iterate' ]] || fail 'survivors are not tried again'
 expect_code 3 mutants env FAKE_STATUS=3 scripts/mutants.sh shard 0/64
+expect_code 0 mutants env FAKE_STATUS=3 FAKE_SECOND_STATUS=0 scripts/mutants.sh shard 0/64
+expect_code 4 mutants env FAKE_STATUS=4 scripts/mutants.sh shard 0/64
+[[ $(grep -c '^mutants' "$work/calls") == 1 ]] || fail 'went on after a broken run'
 
 # Bad arguments; a wrong cargo-mutants version is installed first.
 expect_code 2 mutants scripts/mutants.sh
@@ -113,9 +122,11 @@ comment() {
     env PATH="$work/bin:$PATH" GH_CALLS="$work/calls" GH_OLD="$work/old" GITHUB_REPOSITORY=o/r PR=7 RUN=https://run \
         FORK="${2:-false}" GITHUB_STEP_SUMMARY="$work/summary" "$root/scripts/mutants-comment.sh" "$results"
 }
+printf 'a.rs:4:1: three\n' >"$results/previously_caught.txt"
 comment ''
 grep -q '^api repos/o/r/issues/7/comments -f body=<!-- mutants -->' "$work/calls" || fail 'no new comment'
-grep -q '2 of 3 changes caught by a test' "$work/calls" || fail 'wrong tally'
+grep -q '3 of 4 changes caught by a test' "$work/calls" || fail 'wrong tally'
+rm "$results/previously_caught.txt"
 grep -q 'a.rs:1:1: replace f with g' "$work/calls" || fail 'lived mutant not listed'
 comment 99
 grep -q '^api -X PATCH repos/o/r/issues/comments/99 -f body=' "$work/calls" || fail 'comment not edited'

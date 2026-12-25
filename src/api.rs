@@ -572,6 +572,15 @@ mod tests {
     }
 
     #[test]
+    fn a_large_answer_is_read_completely() {
+        let youtube = YouTube::new();
+        let title = "x".repeat(2 * 1024 * 1024);
+        let results = fake_youtube::search(&[("aaaaaaaaaa1", &title, "Artist", 61)]);
+        youtube.set_answers("search", vec![Answer::Json(results)]);
+        assert_eq!(start(&youtube).search("x").unwrap()[0].title, title);
+    }
+
+    #[test]
     fn an_album_can_look_like_a_duration() {
         let youtube = YouTube::new();
         let results = fake_youtube::search(&[("aaaaaaaaaa1", "Smile", "First", 290)]);

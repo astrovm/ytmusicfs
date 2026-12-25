@@ -64,4 +64,9 @@ if command -v prlimit >/dev/null; then
     runner="timeout --foreground --kill-after=5 1h prlimit --as=$((8 << 30))"
     export "CARGO_TARGET_$(uname -m | tr '[:lower:]' '[:upper:]')_UNKNOWN_LINUX_GNU_RUNNER=$runner"
 fi
-cargo mutants "${args[@]}"
+# The unit tests catch most mutants. Only those that they miss get the slower tests, which build
+# and run the whole program.
+status=0
+cargo mutants "${args[@]}" -- --lib || status=$?
+[[ $status == 2 || $status == 3 ]] || exit "$status"
+cargo mutants "${args[@]}" --iterate
