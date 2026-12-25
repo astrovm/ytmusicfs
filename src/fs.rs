@@ -1361,10 +1361,12 @@ pub mod tests {
     fn stopping_ends_repairs_and_prefetching() {
         let setup = setup(quick());
         let core = &setup.core;
+        core.library.listing(&Folder::liked_songs()).unwrap();
         core.library
             .mark_unavailable("a1", "/liked_songs/Artist - One.m4a", "gone");
         core.tasks.stop(LONG);
         assert!(!core.refresh_when_idle(0, false));
+        assert!(!core.repair(0, Instant::now()));
         assert!(!core.prefetch(0, Instant::now()));
         assert!(setup.youtube.requests("search").is_empty());
     }
