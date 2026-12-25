@@ -572,6 +572,23 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_check_changes_nothing() {
+        let setup = setup();
+        setup.library.mark_no_replacement(DEAD, PATH);
+        setup
+            .youtube
+            .set_ytdlp(DEAD, &["ERROR: Try again later".into()]);
+        let failed = Plan {
+            checked: 1,
+            failed: 1,
+            ..Plan::default()
+        };
+        assert_eq!(setup.plan(), failed);
+        assert!(setup.library.unavailable(DEAD).is_some());
+        assert!(setup.youtube.requests("search").is_empty());
+    }
+
+    #[test]
     fn a_dead_replacement_gives_way_to_a_track_that_plays_again() {
         let setup = setup();
         let library = &setup.library;
