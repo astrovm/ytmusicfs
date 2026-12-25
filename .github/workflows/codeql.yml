@@ -1,6 +1,6 @@
 name: CodeQL
 # Security scans, in place of GitHub's default setup, which scans every language on every push.
-# - A pull request scans the languages it changed, without the tests folder, once it is ready for
+# - A pull request that changes code gets a scan without the tests folder, once it is ready for
 #   review and on each push after that. Drafts wait.
 # - Every day main gets the full scan, with that folder.
 on:
@@ -27,38 +27,27 @@ jobs:
     permissions:
       pull-requests: read
     outputs:
-      languages: ${{ steps.plan.outputs.languages }}
+      scan: ${{ steps.plan.outputs.scan }}
     steps:
-      - name: Pick the languages to scan
+      # Every language or none: GitHub compares a pull request with main only when it has results
+      # for all the languages that main has (github/codeql-action#4330).
+      - name: Look for changes in code that CodeQL reads
         id: plan
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
-          # Each language and the changed files that call for its scan.
-          LANGUAGES: |
-            {
-              "actions": "^\\.github/(workflows|actions)/|(^|/)action\\.ya?ml$",
-              "rust": "^(?!tests/).*\\.rs$|^Cargo\\.(toml|lock)$|^rust-toolchain\\.toml$|^\\.github/workflows/codeql\\.yml$"
-            }
         run: |
-          if [[ -z $PR ]]; then
-            languages=$(jq -c 'keys' <<<"$LANGUAGES")
-          else
-            # GitHub can't tell which alerts are new when a language that main has is missing. The
-            # other scan takes under a minute, so a Rust scan takes it along.
-            languages=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename' |
-              jq -cRs --argjson languages "$LANGUAGES" 'split("\n") as $files
-                | $languages | to_entries | map(.value as $pattern | select(any($files[]; test($pattern))) | .key)
-                | if index("rust") then ($languages | keys) else . end')
+          scan=true
+          if [[ -n $PR ]]; then
+            files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename')
+            grep -E '^(src/.*|build)\.rs$|^Cargo\.(toml|lock)$|^rust-toolchain\.toml$|^\.github/(workflows|actions)/|(^|/)action\.ya?ml$' <<<"$files" || scan=false
           fi
-          echo "Scanning: $languages"
-          echo "languages=$languages" >> "$GITHUB_OUTPUT"
+          echo "scan=$scan" >> "$GITHUB_OUTPUT"
 
   analyze:
     name: CodeQL / Analyze (${{ matrix.language }})
     needs: plan
-    if: needs.plan.outputs.languages != '[]'
+    if: needs.plan.outputs.scan == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     permissions:
@@ -67,7 +56,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: ${{ fromJSON(needs.plan.outputs.languages) }}
+        language: [actions, rust]
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
