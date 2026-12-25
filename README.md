@@ -8,13 +8,11 @@ YTMusicFS is a YouTube Music FUSE filesystem. It mounts your library as a standa
 
 ## Requirements
 
-- Python 3.14+
-- FUSE (Filesystem in Userspace)
-- YouTube Music account
-- An authenticated YouTube Music browser session
-- A browser supported by yt-dlp for cookies, such as Brave, Chrome, or Firefox
-- `pipx` for isolated CLI installation
-- For high quality extraction, one supported JavaScript runtime (see below)
+- Linux with FUSE 3
+- A YouTube Music account, logged in with a browser that `yt-dlp` can read cookies from, such as Brave, Chrome, or Firefox
+- [`yt-dlp`](https://github.com/yt-dlp/yt-dlp), which finds the audio streams
+- One JavaScript runtime, which `yt-dlp` needs for high quality streams
+- Rust and a C compiler, to build it
 
 ## ⬇️ Install
 
@@ -22,36 +20,56 @@ YTMusicFS is a YouTube Music FUSE filesystem. It mounts your library as a standa
 
 | Distro | Command |
 | --- | --- |
-| Debian/Ubuntu | `sudo apt install fuse libfuse-dev python3-dev pipx` |
-| Fedora/RHEL | `sudo dnf install fuse fuse-devel python3-devel pipx` |
-| Arch Linux | `sudo pacman -S fuse2 python python-pipx` |
+| Debian/Ubuntu | `sudo apt install fuse3 build-essential git pipx` |
+| Fedora/RHEL | `sudo dnf install fuse3 gcc git pipx` |
+| Arch Linux | `sudo pacman -S fuse3 base-devel git python-pipx` |
 
-Then run:
+Install Rust with [rustup](https://rustup.rs).
+
+**2. Install yt-dlp.**
+YouTube changes often, and an old `yt-dlp` stops working, so use one you can update yourself:
 
 ```bash
-pipx ensurepath
+pipx install 'yt-dlp[default]'
 ```
 
-Restart your shell after `pipx ensurepath` if `ytmusicfs` is not found.
+`[default]` adds the scripts that `yt-dlp` runs in the JavaScript runtime.
+If songs stop loading, run `pipx upgrade yt-dlp` first.
 
-**2. Add a JavaScript runtime.**
-High quality YouTube Music extraction needs one supported JavaScript runtime on the `ytmusicfs` process `PATH`: `node`, `bun`, `deno`, or `quickjs`.
+**3. Add a JavaScript runtime.**
+`yt-dlp` needs one of `deno`, `node`, `bun`, or `quickjs` on the `PATH`.
 Use your preferred install method; it does not need to come from the system package manager.
 
-**3. Install YTMusicFS** as an isolated command-line app:
+**4. Install YTMusicFS:**
 
 ```bash
 git clone https://github.com/astrovm/ytmusicfs
 cd ytmusicfs
-pipx install .
+cargo install --locked --path .
 ```
 
-To upgrade after pulling new changes:
+This puts `ytmusicfs` in `~/.cargo/bin`. Check the setup with `ytmusicfs doctor`.
+
+To upgrade after pulling new changes, unmount and install again:
 
 ```bash
 git pull
-pipx install --force .
+ytmusicfs unmount
+cargo install --locked --path .
 ```
+
+### Upgrade from the Python version
+
+Your settings, saved library and downloaded songs are kept.
+
+```bash
+ytmusicfs unmount
+pipx uninstall ytmusicfs
+cargo install --locked --path .
+ytmusicfs doctor
+```
+
+If you use the systemd service, run `ytmusicfs service install` again, because the program has moved.
 
 ## 🚀 Use
 
@@ -76,7 +94,7 @@ YTMusicFS remembers the last mount point and browser. After the first successful
 ytmusicfs mount
 ```
 
-- **`--browser brave`** tells `yt-dlp` which local browser profile to read cookies from.
+- **`--browser brave`** tells `yt-dlp` which local browser profile to read cookies from. The cookies stay on your computer, in a private temporary folder that is deleted when you unmount.
 - **Other browsers.** Replace `brave` with yours. Supported browsers include `brave`, `chrome`, `firefox`, and others supported by yt-dlp.
 
 For debugging or custom paths:
@@ -130,7 +148,7 @@ Every command looks like `ytmusicfs <command> [options]`.
 | `mount` | Mount YouTube Music as a filesystem |
 | `unmount` | Unmount the active YouTube Music filesystem |
 | `status` | Show saved settings and active mount state |
-| `doctor` | Check local dependencies: the FUSE helper, Python FUSE module, JavaScript runtime, and cache directory permissions |
+| `doctor` | Check the local setup: the FUSE helper, `yt-dlp`, a JavaScript runtime, and cache directory permissions |
 | `config` | Show or update saved mount settings |
 | `cache` | Inspect or clear the persistent cache |
 | `repair` | Replace unavailable liked-song IDs with playable matches |
@@ -177,7 +195,7 @@ ytmusicfs repair
 
 - **Works while mounted.** The mount process detects and applies the change automatically within a few seconds without needing a remount.
 - **Only unavailable tracks.** It only handles tracks already marked unavailable in `/liked_songs`.
-- **Careful matching.** For each one, it searches YouTube Music by artist and title and verifies the replacement can stream in the preferred high quality format.
+- **Careful matching.** For each one, it searches YouTube Music by artist and title and verifies that the replacement can stream.
 - **Asks first.** It prints the exact account changes before asking for confirmation.
 - **What it changes.** If confirmed, it likes the replacement video, removes the like from the unavailable video, and updates the local cache.
 - **Safe on failure.** It skips weak matches and reports failed API calls instead of changing your account.
@@ -194,6 +212,7 @@ ytmusicfs logs --path    # print log file path
 
 Install and manage an optional user service.
 It uses the saved mount settings, so run one successful `ytmusicfs mount --mount-point ... --browser ...` first.
+It also keeps the `PATH` of the shell you install it from, so install it again if you move `yt-dlp` or the JavaScript runtime.
 
 ```bash
 ytmusicfs service install
@@ -208,52 +227,46 @@ ytmusicfs service status
 ### ytmusicfs mount
 
 ```
-usage: ytmusicfs mount [-h] [--mount-point MOUNT_POINT] [--cache-dir CACHE_DIR]
-                       [--foreground] [--debug] [--browser BROWSER]
+Mount YouTube Music filesystem
 
-Mount YouTube Music as a filesystem
+Usage: ytmusicfs mount [OPTIONS]
 
 Options:
-  -h, --help            Show this help message and exit
-  --mount-point, -m MOUNT_POINT
-                        Directory where the filesystem will be mounted
-  --cache-dir, -c CACHE_DIR
-                        Cache directory
-  --foreground, -f      Run in foreground
-  --debug, -d           Enable debug logging
-  --browser, -b BROWSER Browser to use for cookies (e.g., 'chrome', 'firefox', 'brave')
+  -m, --mount-point <MOUNT_POINT>  Mount point directory
+  -f, --foreground                 Run in foreground
+  -b, --browser <BROWSER>          Browser to use for cookies (e.g., 'chrome', 'firefox', 'brave')
+  -c, --cache-dir <CACHE_DIR>      Cache directory
+  -d, --debug                      Enable debug logging
+  -h, --help                       Print help
 ```
 
 ### ytmusicfs unmount
 
 ```
-usage: ytmusicfs unmount [-h] [--mount-point MOUNT_POINT] [--cache-dir CACHE_DIR]
-                         [--debug]
-
 Unmount YouTube Music filesystem
 
+Usage: ytmusicfs unmount [OPTIONS]
+
 Options:
-  -h, --help            Show this help message and exit
-  --mount-point, -m MOUNT_POINT
-                        Mount point directory. Defaults to the active ytmusicfs mount.
-  --cache-dir, -c CACHE_DIR
-                        Cache directory
-  --debug, -d           Enable debug logging
+  -m, --mount-point <MOUNT_POINT>  Mount point directory. Defaults to the active ytmusicfs mount
+  -c, --cache-dir <CACHE_DIR>      Cache directory
+  -d, --debug                      Enable debug logging
+  -h, --help                       Print help
 ```
 
 ### Other commands
+
+Every command has `--help`. All of them take `--debug`, and those that use the cache take `--cache-dir <CACHE_DIR>`.
 
 ```
 ytmusicfs status
 ytmusicfs doctor
 ytmusicfs config show
-ytmusicfs config set {browser,mount-point} VALUE
-ytmusicfs cache stats
-ytmusicfs cache clear
-ytmusicfs cache refresh [--cache-dir CACHE_DIR] [--debug]
-ytmusicfs repair [--cache-dir CACHE_DIR] [--debug]
-ytmusicfs logs [--tail N] [--path] [--debug]
-ytmusicfs service {install,start,stop,restart,status} [--debug]
+ytmusicfs config set {browser,mount-point} <VALUE>
+ytmusicfs cache {stats,clear,refresh}
+ytmusicfs repair
+ytmusicfs logs [--tail <N>] [--path]
+ytmusicfs service {install,start,stop,restart,status}
 ```
 
 </details>
@@ -267,7 +280,7 @@ ytmusicfs service {install,start,stop,restart,status} [--debug]
 - **Better audio and private playlists.** Browser cookies give access to higher quality audio streams (up to 256kbps) and private playlists.
 - **Disk caching.** Caches metadata and audio to improve browsing performance and enable offline playback of previously streamed songs.
 - **On-demand streaming.** Streams audio directly from YouTube Music servers.
-- **Smart auto-refresh.** Refreshes your library cache every hour by merging: it keeps existing data and only updates what has changed.
+- **Automatic refresh.** Every mount refreshes your lists of playlists and albums and your liked songs in the background.
 
 ## How mounting and refresh work
 
@@ -275,6 +288,8 @@ ytmusicfs service {install,start,stop,restart,status} [--debug]
 - **Background refresh.** It refreshes the playlist and album lists from YouTube Music in the background, so new playlists appear a few seconds after mounting.
 - **First mount waits.** With nothing saved yet, the first mount waits for that fetch.
 - **Liked songs later.** The expensive liked-song refresh runs later in a delayed background worker that waits for the mounted filesystem to be idle, so file managers do not wait on YouTube Music.
+- **Songs inside a playlist or album.** They are saved for 30 days. To see changes sooner, run `ytmusicfs cache refresh`.
+- **Same names.** When two songs, playlists or albums would have the same name, the later ones get their YouTube ID added, such as `Artist - Song [dQw4w9WgXcQ].m4a`.
 - **Check progress.** The `/.ytmusicfs/status.json` file shows current refresh state.
 - **No Premium, faster starts.** When an account does not receive the highest quality stream (format 141, which needs YouTube Music Premium), YTMusicFS retries extraction for a few tracks and then stops retrying, so songs start faster on accounts without Premium.
 
@@ -294,7 +309,8 @@ ytmusicfs service {install,start,stop,restart,status} [--debug]
 
 **Playback issues.**
 
-- Refresh the local install after pulling changes: `pipx install --force .`
+- Update `yt-dlp` first, for example with `pipx upgrade yt-dlp`. Most playback problems are changes on YouTube that a new version handles.
+- Run `ytmusicfs doctor`, and look at `ytmusicfs logs`.
 - Some players may not handle streaming URLs well; try different players.
 - If audio stops, the stream URL may have expired; simply restart playback.
 - If a liked song exists in YouTube Music but ytmusicfs reports `No such file or directory`, its cached video ID may be unavailable. Browse `/liked_songs` again to let YTMusicFS repair the local cache automatically. Run `ytmusicfs repair` only when you also want to update your account likes.
@@ -312,38 +328,36 @@ ytmusicfs service {install,start,stop,restart,status} [--debug]
 <details>
 <summary><b>Development</b></summary>
 
-Development and CI use Python 3.14.7, pinned in `.python-version`.
-Create a virtual environment with that interpreter and install the development tools:
+The compiler is pinned in `rust-toolchain.toml`, and `rustup` installs it by itself.
 
 ```bash
-python3.14 -m venv .venv
-source .venv/bin/activate
-python -m pip install -e '.[dev]'
-black --check .
-ruff check .
-mypy ytmusicfs
-pytest -q --cov
-python -m build
-python -m benchmarks.benchmark_hot_paths
+cargo fmt --all
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked
 ```
 
-Tests live in `tests/test_<module>.py`, one file per module, with classes named
-`Test<ClassUnderTest>` and methods named `test_<subject>_<expected_behavior>`.
-Warnings fail the run, and coverage must stay at 100%.
-`tests/test_end_to_end.py` mounts the filesystem through FUSE against a local
-fake of YouTube; it is skipped when `/dev/fuse` or `fusermount` is unavailable.
+Or run the checks in a container, which needs only `podman` and `/dev/fuse`:
+
+```bash
+scripts/check-container.sh test
+scripts/check-container.sh coverage
+scripts/check-container.sh check    # lint and coverage
+```
+
+- **`src/`** has one file per part, and each has its tests at its end. Many of them mount a real filesystem.
+- **`tests/fake-youtube/`** is a local YouTube and a pretend `yt-dlp`. No test uses the network or an account.
+- **`tests/program.rs`** runs the installed program the way a user does.
+- **`tests/fixtures/python-cache.sql`** is a cache written by the Python version. It must keep working.
+
+Every line and both sides of every branch must be tested; `scripts/coverage.sh` fails otherwise.
 
 Mutation testing checks that the tests would notice a change to the code.
-CI runs it on every pull request that touches `ytmusicfs/`, on the changed lines only,
+CI runs it on every pull request that touches `src/`, on the changed lines only,
 and keeps one comment listing the changes no test caught.
 Every Saturday it also runs a quarter of all the code and lists what lived in the open
 "Missed mutants" issue.
 It never blocks a merge: a lived change is a lead, not a failure.
-It uses [mutmut](https://github.com/boxed/mutmut), set up in `pyproject.toml` and driven by
-`scripts/mutants.py`, with only the fast unit tests (no FUSE mount).
-The report omits help copy and a small set of reviewed equivalent changes. Exact
-exclusions in `pyproject.toml` match both function bodies, so they do not hide
-other changes on the same line. Each entry records why the variant can be omitted.
-It is slow, so leave it to CI.
+It uses [cargo-mutants](https://mutants.rs), set up in `.cargo/mutants.toml` and driven by
+`scripts/mutants.sh`. Changes that no test can notice are listed there, each with the reason.
 
 </details>

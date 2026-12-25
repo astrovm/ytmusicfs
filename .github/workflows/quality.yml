@@ -1,6 +1,10 @@
 name: Quality
 
+# Pull requests can only restore build caches saved on main, so the checks also run there.
 on:
+  push:
+    branches:
+      - main
   pull_request:
 
 permissions:
@@ -14,33 +18,52 @@ jobs:
   checks:
     runs-on: ubuntu-26.04
     timeout-minutes: 15
-
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Set up Rust toolchain
+        run: rustup show
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          python-version-file: ".python-version"
-          cache: pip
-          cache-dependency-path: pyproject.toml
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fuse3 libfuse2t64
-      - name: Install project
-        run: python -m pip install --upgrade pip && python -m pip install -e '.[dev]'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fuse3 shellcheck
       - name: Format
-        run: black --check .
+        run: cargo fmt --all -- --check
       - name: Lint
-        run: ruff check .
-      - name: Types
-        run: mypy ytmusicfs
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Scripts
+        run: |
+          shellcheck scripts/*.sh scripts/tests/*.sh tests/fake-youtube/src/*.sh
+          scripts/tests/mutants.sh
+          scripts/mutants-post.test.sh
       - name: Tests
-        env:
-          # Fail instead of skipping the end-to-end tests that mount through FUSE.
-          YTMUSICFS_REQUIRE_FUSE: "1"
-        run: pytest -q --durations=10 --cov
-      - name: Build package
-        run: python -m build
-      - name: Benchmark smoke test
-        run: python -m benchmarks.benchmark_hot_paths
+        run: cargo test --locked
+      - name: Build
+        run: |
+          cargo build --locked --release
+          target/release/ytmusicfs --version
+
+  coverage:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Rust toolchain
+        # The compiler scripts/coverage.sh uses.
+        run: rustup toolchain install "$(sed -n 's/^toolchain=//p' scripts/coverage.sh)" --profile minimal --component llvm-tools-preview
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-llvm-cov@0.9.4
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fuse3
+      - name: Every line and branch is tested
+        run: scripts/coverage.sh
 
   required-ci:
     name: CI / Required
@@ -48,6 +71,7 @@ jobs:
     if: ${{ always() && github.event_name == 'pull_request' }}
     needs:
       - checks
+      - coverage
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}
