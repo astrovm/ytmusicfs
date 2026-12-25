@@ -163,7 +163,9 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         stats.count("precache_started");
         assert!(stats.idle() >= Duration::from_millis(20));
+        let start = Instant::now();
         stats.used(Operation::Read);
-        assert!(stats.idle() < Duration::from_millis(20));
+        let idle = stats.idle();
+        assert!(idle <= start.elapsed());
     }
 }

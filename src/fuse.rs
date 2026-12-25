@@ -523,6 +523,10 @@ mod tests {
             .map(|id| (id.as_str(), id.as_str(), "A", 61))
             .collect();
         setup.youtube.set_playlist("PL1", &tracks);
+        // Those that are downloaded at once.
+        for id in ids.iter().take(8) {
+            setup.youtube.set_track(id, "141", &audio(5000, 1));
+        }
         let mounted = Mounted::with(setup);
         let expected: Vec<_> = ids.iter().map(|id| format!("A - {id}.m4a")).collect();
         assert_eq!(names(&mounted.path("playlists/Mix")), expected);
@@ -762,10 +766,9 @@ mod tests {
         youtube.set_track("a1", "141", &data);
         let (folder, path) = ("playlists/Mix", "playlists/Mix/Artist - One.m4a");
         let (folder, path) = (mounted.path(folder), mounted.path(path));
-        let downloads = || core.stats.get("precache_completed");
         let size = || fs::metadata(&path).unwrap().len();
         names(&folder);
-        eventually("the first download", || downloads() == 1);
+        eventually("the first download", || mounted.setup.is_downloaded("a1"));
         eventually("the right size", || size() == 3_000_000);
         let mut file = File::open(&path).unwrap();
         let mut start = vec![0; 500_000];
@@ -777,7 +780,7 @@ mod tests {
         let mix = core.library.folder("/playlists/Mix").unwrap();
         core.library.refresh(&mix).unwrap();
         names(&folder);
-        eventually("the second download", || downloads() == 2);
+        eventually("the second download", || mounted.setup.is_downloaded("b1"));
         std::thread::sleep(memory);
         // Anyone who looks at the path must not cut the file that plays.
         assert_eq!(size(), 3_000_000);

@@ -1128,8 +1128,8 @@ mod tests {
             });
         };
         let (cache, stream) = (Arc::clone(&setup.cache), setup.stream("141"));
-        // Each request waits, so the download stays unfinished for a while.
-        setup.youtube.set_audio_delay(Duration::from_millis(400));
+        let step = usize::try_from(DOWNLOAD_STEP).unwrap();
+        setup.youtube.hold_audio(Some(step));
         let thread = std::thread::spawn(move || cache.download("a", &stream));
         wait(&setup.cache, Some("141"));
         assert!(!setup.cache.is_complete("a"));
@@ -1141,6 +1141,7 @@ mod tests {
         assert_eq!(read(Some("140"), 100, 50), None);
         assert_eq!(read(None, data.len() as u64 - 50, 50), None);
         // What was read once must not hide what came later.
+        setup.youtube.hold_audio(Some(2 * step));
         eventually("the second part", || {
             read(None, DOWNLOAD_STEP + 100, 50).is_some()
         });
@@ -1150,6 +1151,7 @@ mod tests {
         setup.cache.keep("a", "141", 0, b"streamed");
         assert!(!setup.path("ranges").exists());
         setup.cache.drop_pieces("a");
+        setup.youtube.hold_audio(None);
         thread.join().unwrap().unwrap();
         setup.has(&data, "141");
     }
@@ -1158,15 +1160,16 @@ mod tests {
     fn clearing_the_cache_ends_downloads() {
         let setup = setup();
         setup.write("ranges/141/b/0-3.part", b"abc");
-        let data = audio(usize::try_from(DOWNLOAD_STEP).unwrap() * 2, 1);
-        setup.serve(vec![Answer::Audio(data)]);
-        setup.youtube.set_audio_delay(Duration::from_millis(200));
+        let step = usize::try_from(DOWNLOAD_STEP).unwrap();
+        setup.serve(vec![Answer::Audio(audio(step * 2, 1))]);
+        setup.youtube.hold_audio(Some(step));
         let (cache, stream) = (Arc::clone(&setup.cache), setup.stream("141"));
         let thread = std::thread::spawn(move || cache.download("a", &stream));
         eventually("the start of the track", || {
             setup.cache.read("a", None, 0, 1000).is_some()
         });
         setup.cache.clear();
+        setup.youtube.hold_audio(None);
         assert_eq!(thread.join().unwrap(), Err(FetchError::Stopped));
         assert!(!setup.cache.is_complete("a"));
         assert!(!setup.path("audio").exists());

@@ -112,26 +112,26 @@ impl Repairer {
     }
 
     /// Looks whether a track that was replaced a long time ago plays again.
-    pub fn check_replaced(&self, id: &str) {
-        match self.plays_again(id) {
-            Ok(true) => self.revive(id),
-            Ok(false) => self.library.keep_replacement(id),
-            Err(error) => warn!("Failed to check a replaced track: {error:#}"),
+    pub fn check_replaced(&self, id: &str) -> Result<()> {
+        if self.plays(id)? {
+            self.revive(id);
+        } else {
+            self.library.keep_replacement(id);
         }
+        Ok(())
     }
 
     /// Looks once a day whether a dead track plays again, and for a replacement if it does not.
-    pub fn check_again(&self, id: &str, path: &str) {
+    pub fn check_again(&self, id: &str, path: &str) -> Result<()> {
         if self.library.has_no_replacement(id) {
-            return;
+            return Ok(());
         }
-        match self.plays_again(id) {
-            Ok(true) => self.revive(id),
-            Ok(false) => {
-                self.repair_track(id, path);
-            }
-            Err(error) => warn!("Failed to check {path}: {error:#}"),
+        if self.plays(id)? {
+            self.revive(id);
+        } else {
+            self.repair_track(id, path);
         }
+        Ok(())
     }
 
     /// `known` is the song that this library plays already.
@@ -163,15 +163,12 @@ impl Repairer {
         }))
     }
 
-    /// Asks YouTube about a dead track now. This mount can know a stream from before another
-    /// process found it dead.
-    fn plays_again(&self, id: &str) -> Result<bool> {
-        self.streams.forget(id);
-        self.plays(id)
-    }
-
     /// An error means that nobody knows, for example without a network.
     fn plays(&self, id: &str) -> Result<bool> {
+        if self.library.unavailable(id).is_some() || self.library.replacement(id).is_some() {
+            // This mount can know a stream from before another process found it dead.
+            self.streams.forget(id);
+        }
         match self.streams.get(id) {
             Ok(_) => Ok(true),
             Err(StreamError::Unavailable(reason)) => {
@@ -757,17 +754,17 @@ mod tests {
         setup
             .youtube
             .set_ytdlp(DEAD, &["ERROR: Try again later".into()]);
-        setup.repairer.check_replaced(DEAD);
+        assert!(setup.repairer.check_replaced(DEAD).is_err());
         assert_eq!(library.old_replacements(), [DEAD]);
         setup
             .youtube
             .set_ytdlp(DEAD, &["ERROR: Video unavailable".into()]);
-        setup.repairer.check_replaced(DEAD);
+        setup.repairer.check_replaced(DEAD).unwrap();
         assert!(library.old_replacements().is_empty());
         assert!(library.replacement(DEAD).is_some());
         old();
         setup.youtube.set_track(DEAD, "141", b"");
-        setup.repairer.check_replaced(DEAD);
+        setup.repairer.check_replaced(DEAD).unwrap();
         assert_eq!(library.replacement(DEAD), None);
     }
 
@@ -786,11 +783,17 @@ mod tests {
         let nothing = vec![Answer::Json(search(&[]))];
         setup.youtube.set_answers("search", nothing);
         play_and_die();
-        setup.repairer.check_again(DEAD, PATH);
+        setup.repairer.check_again(DEAD, PATH).unwrap();
         assert!(library.unavailable(DEAD).is_some());
         library.replace_track(DEAD, &song("One", &["Artist"]));
         play_and_die();
-        setup.repairer.check_replaced(DEAD);
+        setup.repairer.check_replaced(DEAD).unwrap();
+        assert!(library.replacement(DEAD).is_some());
+        // Nor does it make that track the replacement of another one.
+        play_and_die();
+        let found = vec![Answer::Json(search(&[(DEAD, "One", "Artist", 61)]))];
+        setup.youtube.set_answers("search", found);
+        assert_eq!(setup.repairer.repair_track("other", PATH), None);
         assert!(library.replacement(DEAD).is_some());
     }
 
@@ -803,21 +806,21 @@ mod tests {
         setup
             .youtube
             .set_ytdlp(DEAD, &["ERROR: Try again later".into()]);
-        setup.repairer.check_again(DEAD, PATH);
+        assert!(setup.repairer.check_again(DEAD, PATH).is_err());
         assert_eq!((setup.youtube.calls_about(DEAD), searches()), (1, 0));
         assert!(setup.library.unavailable(DEAD).is_some());
         setup
             .youtube
             .set_ytdlp(DEAD, &["ERROR: Video unavailable".into()]);
-        setup.repairer.check_again(DEAD, PATH);
+        setup.repairer.check_again(DEAD, PATH).unwrap();
         assert_eq!((setup.youtube.calls_about(DEAD), searches()), (2, 1));
-        setup.repairer.check_again(DEAD, PATH);
+        setup.repairer.check_again(DEAD, PATH).unwrap();
         assert_eq!((setup.youtube.calls_about(DEAD), searches()), (2, 1));
 
         setup.library.forget(DEAD);
         setup.library.mark_unavailable(DEAD, PATH, "gone");
         setup.youtube.set_track(DEAD, "141", b"");
-        setup.repairer.check_again(DEAD, PATH);
+        setup.repairer.check_again(DEAD, PATH).unwrap();
         assert!(setup.library.unavailable(DEAD).is_none());
         assert_eq!(searches(), 1);
     }

@@ -743,12 +743,13 @@ mod tests {
         let setup = setup();
         let data = audio(3_000_000, 1);
         setup.youtube.set_track("a", "141", &data);
-        setup.youtube.set_audio_delay(Duration::from_millis(500));
+        setup.youtube.hold_audio(Some(0));
         let handle = Handle::new(PATH, "a", 3_000_000, UNIX_EPOCH);
         std::thread::scope(|scope| {
             scope.spawn(|| setup.reader.precache("a", PATH));
             eventually("the download", || setup.reader.audio.is_downloading("a"));
             assert!(setup.reader.try_read(&handle, 2_900_000, 4096).is_none());
+            setup.youtube.hold_audio(None);
         });
     }
 

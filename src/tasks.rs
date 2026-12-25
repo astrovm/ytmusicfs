@@ -203,13 +203,18 @@ mod tests {
         assert!(tasks.sleep(Duration::from_millis(1)));
         assert!(!tasks.stopping());
         let (sender, receiver) = mpsc::channel();
+        let (started, starts) = mpsc::channel();
         for _ in 0..5 {
             let (sender, sleeper) = (sender.clone(), Arc::clone(&tasks));
+            let started = started.clone();
             tasks.spawn(Pool::Service, move || {
+                started.send(()).unwrap();
                 sender.send(sleeper.sleep(LONG)).unwrap();
             });
         }
-        std::thread::sleep(SHORT);
+        for _ in 0..4 {
+            starts.recv_timeout(LONG).unwrap();
+        }
         let start = Instant::now();
         assert!(tasks.stop(LONG));
         assert!(start.elapsed() < LONG / 2);

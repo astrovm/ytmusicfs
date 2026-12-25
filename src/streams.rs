@@ -112,8 +112,12 @@ impl Job {
     fn finish(&self, outcome: Outcome) {
         if let Err(error) = &outcome {
             warn!("No stream for {}: {error}", self.id);
-            // The next read starts a new search.
-            lock(&self.known).remove(&self.id);
+            // The next read starts a new search, unless there is one already.
+            let mut known = lock(&self.known);
+            let current = known.get(&self.id);
+            if current.is_some_and(|known| Arc::ptr_eq(&known.search, &self.search)) {
+                known.remove(&self.id);
+            }
         }
         *lock(&self.search.outcome) = Some(outcome);
         self.search.done.notify_all();
@@ -197,6 +201,24 @@ mod tests {
         assert_eq!(streams.stats.get("stream_extractions"), 1);
         streams.ytdlp.close();
         eventually("the end of the search", || lock(&streams.known).is_empty());
+    }
+
+    #[test]
+    fn a_failure_leaves_a_newer_search_alone() {
+        let youtube = YouTube::new();
+        youtube.set_ytdlp("a", &["HANG".into(), youtube.stream("a", "141")]);
+        let streams = start(&youtube, LONG);
+        let first = streams.search("a");
+        eventually("the first search", || youtube.calls_about("a") == 1);
+        streams.forget("a");
+        assert!(streams.get("a").is_ok());
+        streams.ytdlp.close();
+        eventually("the end of the first search", || {
+            lock(&first.outcome).is_some()
+        });
+        assert!(lock(&first.outcome).as_ref().unwrap().is_err());
+        assert!(streams.get("a").is_ok());
+        assert_eq!(youtube.calls_about("a"), 2);
     }
 
     #[test]

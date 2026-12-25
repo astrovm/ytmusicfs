@@ -56,8 +56,8 @@ struct State {
     /// Each answer is used once, and the last one again and again.
     answers: HashMap<String, Vec<Answer>>,
     requests: Vec<Request>,
-    /// Makes every audio request wait.
-    delay: Duration,
+    /// Requests for audio from here on wait.
+    held_from: Option<usize>,
 }
 
 pub struct YouTube {
@@ -69,6 +69,9 @@ pub struct YouTube {
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+/// How long a test waits for something before it fails.
+const PATIENCE: Duration = Duration::from_secs(20);
 
 /// Links a script, because a copy could not run while another test starts a program: the
 /// kernel calls it "Text file busy".
@@ -225,8 +228,9 @@ impl YouTube {
             .collect()
     }
 
-    pub fn set_audio_delay(&self, delay: Duration) {
-        lock(&self.state).delay = delay;
+    /// Makes requests for audio at `from` and later wait until this changes.
+    pub fn hold_audio(&self, from: Option<usize>) {
+        lock(&self.state).held_from = from;
     }
 }
 
@@ -272,18 +276,25 @@ fn serve(connection: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
         let (start, end) = range.split_once('-').unwrap();
         (start.parse().unwrap(), end.parse::<usize>().unwrap() + 1)
     });
-    let (answer, delay) = {
+    let answer = {
         let mut state = lock(state);
-        let delay = range.map_or(Duration::ZERO, |_| state.delay);
         let answer = match state.answers.get_mut(&request.key()) {
             Some(answers) if answers.len() > 1 => answers.remove(0),
             Some(answers) => answers.first().cloned().unwrap_or(Answer::Nothing),
             None => Answer::Error(404, String::new()),
         };
         state.requests.push(request);
-        (answer, delay)
+        answer
     };
-    std::thread::sleep(delay);
+    // A failed test does not release them.
+    let start = Instant::now();
+    let is_held = || match (range, lock(state).held_from) {
+        (Some((first, _)), Some(from)) => first >= from,
+        _ => false,
+    };
+    while is_held() && start.elapsed() < PATIENCE {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     send(connection, answer, range)
 }
 
@@ -470,10 +481,7 @@ pub fn search(tracks: &[Track]) -> Value {
 pub fn eventually(what: &str, mut check: impl FnMut() -> bool) {
     let start = Instant::now();
     while !check() {
-        assert!(
-            start.elapsed() < Duration::from_secs(20),
-            "waited for {what}"
-        );
+        assert!(start.elapsed() < PATIENCE, "waited for {what}");
         std::thread::sleep(Duration::from_millis(5));
     }
 }

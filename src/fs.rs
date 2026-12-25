@@ -1,6 +1,6 @@
 //! What the mounted folder looks like, and the work that goes on behind it.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -639,13 +639,22 @@ impl Core {
         let dead = folders.flat_map(|folder| self.library.unavailable_in(&folder.path));
         let dead = dead.map(|(id, path)| (id, Some(path)));
         let replaced = self.library.old_replacements().into_iter();
+        // Many folders can have a track that YouTube says nothing about.
+        let mut unknown = HashSet::new();
         for (id, path) in dead.chain(replaced.map(|id| (id, None))) {
+            if unknown.contains(&id) {
+                continue;
+            }
             if !self.wait_until_idle(number, start) {
                 return false;
             }
-            match path {
+            let checked = match path {
                 Some(path) => self.repairer.check_again(&id, &path),
                 None => self.repairer.check_replaced(&id),
+            };
+            if let Err(error) = checked {
+                warn!("Failed to check a dead track: {error:#}");
+                unknown.insert(id);
             }
         }
         true
@@ -835,6 +844,10 @@ pub mod tests {
     impl Setup {
         pub fn trigger(&self, trigger: Trigger) {
             std::fs::write(self.folder.path().join(trigger.file_name()), "").unwrap();
+        }
+
+        pub fn is_downloaded(&self, id: &str) -> bool {
+            self.core.audio.is_complete(id)
         }
     }
 
@@ -1234,6 +1247,7 @@ pub mod tests {
         setup
             .youtube
             .set_playlist("PL1", &[("a3", "Three", "Artist", 61)]);
+        setup.youtube.set_track("a3", "141", &audio(5000, 1));
         setup.trigger(Trigger::Refresh);
         eventually("the new library", || {
             names(core, "/playlists") == ["Mix", "New"]
@@ -1395,12 +1409,32 @@ pub mod tests {
     fn tracks_are_cached_one_after_the_other() {
         let setup = setup(quick());
         let stats = &setup.core.stats;
-        setup.youtube.set_audio_delay(Duration::from_millis(300));
+        setup.youtube.hold_audio(Some(0));
         names(&setup.core, "/playlists/Mix");
         eventually("the first track", || stats.get("precache_started") == 1);
         names(&setup.core, "/albums/First");
-        eventually("the second track", || stats.get("precache_started") > 1);
-        assert!(stats.get("precache_completed") > 0);
+        assert_eq!(stats.get("precache_queued"), 3);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(stats.get("precache_started"), 1);
+        setup.youtube.hold_audio(None);
+        eventually("the others", || stats.get("precache_completed") == 3);
+    }
+
+    #[test]
+    fn a_dead_track_in_many_folders_is_asked_about_once_when_nobody_knows() {
+        let setup = setup(quick());
+        let library = &setup.core.library;
+        for folder in library.folders() {
+            library.listing(&folder).unwrap();
+        }
+        library.mark_unavailable("a1", "/playlists/Mix/Artist - One.m4a", "gone");
+        setup.youtube.set_ytdlp("a1", &["ERROR: no".into()]);
+        let logged = logged(|| assert!(setup.core.refresh_when_idle(0, false)));
+        let failed = "Failed to check a dead track: a1: ";
+        let failures = logged.iter().filter(|line| line.contains(failed));
+        assert_eq!(failures.count(), 1);
+        assert_eq!(setup.youtube.calls_about("a1"), 1);
+        assert!(library.unavailable("a1").is_some());
     }
 
     #[test]
