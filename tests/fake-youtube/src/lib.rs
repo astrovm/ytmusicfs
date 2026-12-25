@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -73,8 +73,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Links a script, because a copy could not run while another test starts a program: the
 /// kernel calls it "Text file busy".
 fn link(folder: &Path, name: &str, script: &str) {
-    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    symlink(scripts.join(script), folder.join(name)).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join(script);
+    // A copy of the project, such as the ones of cargo-mutants, can lose this.
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(script, folder.join(name)).unwrap();
 }
 
 impl Default for YouTube {

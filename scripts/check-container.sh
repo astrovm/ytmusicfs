@@ -15,6 +15,7 @@ if [[ ${1:-} != --inside ]]; then
         --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
         --volume "$repo:/app" --volume "$scratch:/tmp" \
         --env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" \
+        --env MUTANTS_JOBS --env MUTANTS_OUTPUT \
         --env CARGO_HOME=/app/target/agent/cargo-home \
         --env CARGO_TARGET_DIR=/app/target/agent/container \
         "$image" bash scripts/check-container.sh --inside "$@"
