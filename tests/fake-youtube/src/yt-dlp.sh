@@ -10,7 +10,7 @@ while [ -e "$answers/$number.used" ] && [ -e "$answers/$((number + 1))" ]; do
     number=$((number + 1))
 done
 [ -e "$answers/$number" ] && : > "$answers/$number.used"
-# Now a test can change the answers, or start another call that gets the next one.
+# A test that sees this can start another call, which gets the next answer.
 printf '%s\n' "$*" >> "$folder/calls"
 
 if [ "$4" = --cookies-from-browser ]; then

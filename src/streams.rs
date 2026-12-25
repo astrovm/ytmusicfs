@@ -95,21 +95,10 @@ impl Streams {
         search
     }
 
-    /// Drops what is known, so that the next one who wants the track asks again.
+    /// Drops a URL that stopped working. Someone else can have found a new one since, but that
+    /// can be old as well, and the next read must get one that works.
     pub fn forget(&self, id: &str) {
         lock(&self.known).remove(id);
-    }
-
-    /// Drops a URL that stopped working, unless someone else noticed first and has a new one.
-    pub fn expire(&self, id: &str, stream: &Arc<Stream>) {
-        let mut known = lock(&self.known);
-        let is_known = known.get(id).is_some_and(|known| {
-            let outcome = lock(&known.search.outcome);
-            matches!(&*outcome, Some(Ok(found)) if Arc::ptr_eq(found, stream))
-        });
-        if is_known {
-            known.remove(id);
-        }
     }
 }
 
@@ -188,14 +177,8 @@ mod tests {
         streams.get("a").unwrap();
         assert_eq!(youtube.calls_about("a"), 2);
         streams.forget("a");
-        let old = streams.get("a").unwrap();
+        streams.get("a").unwrap();
         assert_eq!(youtube.calls_about("a"), 3);
-        streams.expire("a", &old);
-        let new = streams.get("a").unwrap();
-        assert_eq!(youtube.calls_about("a"), 4);
-        // Someone who used the old one too comes later.
-        streams.expire("a", &old);
-        assert!(Arc::ptr_eq(&new, &streams.get("a").unwrap()));
     }
 
     #[test]
