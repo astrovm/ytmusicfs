@@ -1372,6 +1372,27 @@ pub mod tests {
     }
 
     #[test]
+    fn stopping_ends_a_repair_that_has_begun() {
+        let setup = setup(quick());
+        let library = &setup.core.library;
+        let mix = library.folder("/playlists/Mix").unwrap();
+        library.listing(&mix).unwrap();
+        for id in ["a1", "a2"] {
+            library.mark_unavailable(id, "/playlists/Mix/Artist - One.m4a", "gone");
+            setup.youtube.set_ytdlp(id, &["HANG".into()]);
+        }
+        setup.core.start(false);
+        eventually("the first check", || setup.youtube.calls_about("a1") == 1);
+        // It must know before that check ends.
+        assert!(!setup.core.tasks.stop(Duration::ZERO));
+        setup.core.stop();
+        assert_eq!(setup.youtube.calls_about("a2"), 0);
+        let refresh = &status(&setup.core)["refresh"];
+        assert_eq!(refresh["last_result"], "cancelled during shutdown");
+        assert_eq!(refresh["playlist_prefetch"]["queued"], 0);
+    }
+
+    #[test]
     fn triggers_differ_in_what_they_delete() {
         let setup = setup(quick());
         let core = &setup.core;
@@ -1420,6 +1441,8 @@ pub mod tests {
         assert_eq!(stats.get("precache_started"), 1);
         setup.youtube.hold_audio(None);
         eventually("the others", || stats.get("precache_completed") == 3);
+        names(&setup.core, "/playlists/Mix");
+        assert_eq!(stats.get("precache_queued"), 3);
     }
 
     #[test]
