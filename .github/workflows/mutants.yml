@@ -22,8 +22,18 @@ on:
       - scripts/mutants-post.test.sh
       - scripts/tests/mutants.sh
       - .github/workflows/mutants.yml
+  # Main saves the build that pull requests start from.
+  push:
+    branches:
+      - main
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .github/workflows/mutants.yml
   schedule:
-    - cron: '0 5 * * 6'
+    # Off the hour, when fewer scheduled runs wait for the same runners.
+    - cron: '53 4 * * 6'
   workflow_dispatch:
     inputs:
       quarter:
@@ -35,7 +45,7 @@ permissions:
 
 concurrency:
   # A newer push replaces a pull request's run; full runs never cancel.
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || 'full' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && 'cache') || 'full' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -55,8 +65,7 @@ jobs:
           fetch-depth: 2
       - name: Set up Rust toolchain
         run: rustup show
-      # Pull requests can only restore caches saved on main, so the weekly run
-      # saves it and a pull request never does.
+      # Pull requests can only restore caches saved on main: the cache job saves this one.
       - name: Cache Rust build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -104,9 +113,32 @@ jobs:
             build/mutants-part/mutants.out
           if-no-files-found: ignore
 
+  cache:
+    name: Mutants / Cache
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Rust toolchain
+        run: rustup show
+      # Saves at the end of the job, unless this exact build is already there. It never starts from
+      # an older one: when Cargo.lock changes, rust-cache drops every crate built more than a week
+      # ago, also the ones still in use (Swatinem/rust-cache#408).
+      - name: Look for the build
+        id: cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: mutants
+          lookup-only: 'true'
+      - name: Build the tests the way each mutant does
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo test --no-run --profile mutants --package ytmusicfs --locked
+
   plan:
     name: Mutants / Plan
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
@@ -123,7 +155,9 @@ jobs:
 
   mutants:
     name: Mutants / Part ${{ matrix.part }} of 64
-    needs: plan
+    needs: [plan, cache]
+    # Without the cache, each part builds everything itself.
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 350
     strategy:
@@ -139,6 +173,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: mutants
+          save-if: 'false'
       - name: Install cargo-mutants
         uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:

@@ -1,0 +1,37 @@
+name: Cancel closed pull request runs
+# A run only gets cancelled when a newer one replaces it. A merged or closed pull request starts
+# none, so its last runs kept their runners until they finished, up to hours for Mutants.
+on:
+  # pull_request_target gets a token that can cancel runs for pull requests from forks too. It
+  # checks out nothing and runs no pull request code.
+  pull_request_target:
+    types: [closed]
+
+permissions: {}
+
+jobs:
+  cancel:
+    name: Cancel unfinished runs
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel this pull request's queued and running workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          CLOSED: ${{ github.event.pull_request.closed_at }}
+        # Runs from after the closing belong to a new pull request of the same branch: Renovate
+        # always uses one name.
+        run: |
+          gh api --method GET --paginate "repos/$GH_REPO/actions/runs" \
+            -f event=pull_request -f "branch=$BRANCH" -f per_page=100 |
+            jq -r --arg repo "$HEAD_REPO" --arg closed "$CLOSED" \
+              '.workflow_runs[] | select(.head_repository.full_name == $repo and .status != "completed" and .created_at <= $closed) | .id' |
+            while read -r id; do
+              echo "Cancelling run $id"
+              gh run cancel "$id" || true
+            done
