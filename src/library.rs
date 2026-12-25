@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::api::{Api, LibraryItem, Song, join_artists, without_topic};
-use crate::store::{MAX_AGE_SECONDS, Store};
+use crate::store::{MAX_AGE_SECONDS, Saved, Store};
 use crate::util::{lock, system_time, unix_now};
 use crate::ytdlp::{self, Playlist, YtDlp, is_partial};
 
@@ -54,6 +54,9 @@ impl Folder {
     }
 }
 
+/// What YouTube says instead of the title of a video that is gone.
+pub const NAMELESS: [&str; 2] = ["[Deleted video]", "[Private video]"];
+
 /// A track, saved with the fields of the Python version that either version reads.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Track {
@@ -69,9 +72,10 @@ pub struct Track {
 }
 
 impl Track {
-    /// Whether YouTube does not tell the name anymore, because the video is gone.
-    pub fn is_nameless(&self) -> bool {
-        self.title.as_deref().is_some_and(is_nameless)
+    /// Whether the file has no real name, because YouTube does not tell the name of a video
+    /// that is gone.
+    fn is_nameless(&self) -> bool {
+        NAMELESS.iter().any(|title| self.filename.contains(title))
     }
 
     /// Plays another song, and keeps the name of the file.
@@ -213,8 +217,9 @@ impl Library {
         true
     }
 
+    /// Every mount fetches them again, so old ones are better than none.
     fn saved_folders(&self) -> Vec<Folder> {
-        let saved = self.store.get(REGISTRY_KEY);
+        let saved = self.store.get_old(REGISTRY_KEY);
         values(saved.map(|saved| saved.value))
     }
 
@@ -478,24 +483,43 @@ impl Library {
 
     /// Forgets what was read from the database, after another process changed it.
     pub fn reload(&self) {
-        let unavailable: Vec<Unavailable> = self.saved_marks("unavailable:");
-        let replaced: Vec<Replaced> = self.saved_marks("replaced:");
+        let unavailable = self.saved_marks::<Unavailable>("unavailable:").into_iter();
+        let replaced = self.saved_marks::<Replaced>("replaced:").into_iter();
         let mut state = lock(&self.state);
         state.listings.clear();
         state.paused.clear();
         state.unavailable = unavailable
-            .into_iter()
-            .map(|track| (track.id.clone(), track))
+            .filter(|(_, is_old)| !is_old)
+            .map(|(track, _)| (track.id.clone(), track))
             .collect();
         state.replaced = replaced
-            .into_iter()
-            .map(|track| (track.id.clone(), track))
+            .map(|(track, _)| (track.id.clone(), track))
             .collect();
     }
 
-    fn saved_marks<T: DeserializeOwned>(&self, prefix: &str) -> Vec<T> {
+    /// What is saved about dead tracks, and whether it is old.
+    fn saved_marks<T: DeserializeOwned>(&self, prefix: &str) -> Vec<(T, bool)> {
         let rows = self.store.scan(prefix).into_iter();
-        values(Some(rows.map(|(_, value)| value).collect()))
+        let read = |saved: Saved| {
+            let is_old = saved.is_old();
+            Some((serde_json::from_value(saved.value).ok()?, is_old))
+        };
+        rows.filter_map(|(_, saved)| read(saved)).collect()
+    }
+
+    /// Dead tracks whose replacement was found a long time ago.
+    pub fn old_replacements(&self) -> Vec<String> {
+        let replaced = self.saved_marks::<Replaced>("replaced:").into_iter();
+        let old = replaced.filter(|(_, is_old)| *is_old);
+        old.map(|(track, _)| track.id).collect()
+    }
+
+    /// Notes that a dead track is still dead.
+    pub fn keep_replacement(&self, id: &str) {
+        let replaced = lock(&self.state).replaced.get(id).cloned();
+        if let Some(track) = replaced {
+            self.save_replaced(track);
+        }
     }
 
     pub fn unavailable(&self, id: &str) -> Option<Unavailable> {
@@ -709,11 +733,6 @@ fn merge(fetched: &Playlist, known: &[Track]) -> Option<Vec<Track>> {
     Some(tracks)
 }
 
-/// Whether this is what YouTube says instead of the title of a video that is gone.
-pub fn is_nameless(title: &str) -> bool {
-    ["[Deleted video]", "[Private video]"].contains(&title)
-}
-
 fn track(entry: &ytdlp::Entry) -> Track {
     let named = |name: &Option<String>| name.clone().filter(|name| !name.is_empty());
     let title = named(&entry.title).unwrap_or_else(|| "Unknown Title".into());
@@ -792,6 +811,7 @@ fn sanitize(title: &str) -> String {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::store::tests::{DAY, age};
     use fake_youtube::{Answer, YouTube, eventually, playlist};
     use proptest::prelude::*;
     use tempfile::TempDir;
@@ -1132,9 +1152,9 @@ mod tests {
             .mark_no_replacement("a1", "/liked_songs/A.m4a");
         assert!(setup.library.has_no_replacement("a1"));
         assert!(!setup.library.has_no_replacement("a2"));
-        age(&setup, 23.0 * 3600.0);
+        age(&setup.folder, 23.0 * 3600.0);
         assert!(setup.library.has_no_replacement("a1"));
-        age(&setup, 25.0 * 3600.0);
+        age(&setup.folder, 25.0 * 3600.0);
         assert!(!setup.library.has_no_replacement("a1"));
     }
 
@@ -1366,17 +1386,11 @@ mod tests {
         assert_eq!(library.peek(LIKED_SONGS).unwrap().tracks.len(), 39);
     }
 
-    /// Makes all that is saved older.
-    fn age(setup: &Setup, seconds: f64) {
-        let database = setup.folder.path().join("cache.db");
-        let database = rusqlite::Connection::open(database).unwrap();
-        let change = "UPDATE cache_entries SET entry = json_set(entry, '$.time', ?1)";
-        assert!(database.execute(change, [unix_now() - seconds]).unwrap() > 0);
-    }
-
     #[test]
     fn tracks_keep_the_names_that_youtube_forgets() {
         let setup = setup();
+        setup.youtube.set_library(&[("PL1", "Mix")], &[]);
+        setup.library.refresh_folders().unwrap();
         setup.youtube.set_playlist("PL1", &[ONE, TWO]);
         setup.library.listing(&mix()).unwrap();
         let gone = [
@@ -1388,8 +1402,10 @@ mod tests {
         // A playlist is fetched again when the saved list is too old, by a program that
         // started since.
         let names = || {
-            age(&setup, MAX_AGE_SECONDS + 1.0);
+            age(&setup.folder, 31.0 * DAY);
             let library = open(&setup.youtube, &setup.folder, PAUSE);
+            assert!(library.load_saved());
+            library.refresh_folders().unwrap();
             let listing = library.listing(&mix()).unwrap();
             let tracks = listing.tracks.iter();
             tracks
@@ -1418,24 +1434,67 @@ mod tests {
     fn a_name_can_come_from_another_folder() {
         let setup = setup();
         let library = &setup.library;
-        let gone = [("aaaaaaaaaa1", "[Deleted video]", "", 0)];
-        setup.youtube.set_playlist("PL1", &gone);
-        setup.youtube.set_playlist("PL2", &gone);
-        let unknown = "Unknown Artist - [Deleted video].m4a";
-        let listing = library.listing(&mix()).unwrap();
-        assert_eq!(names(&listing), [unknown]);
+        let lists = [("PL1", "Mix"), ("PL2", "Hits"), ("PL3", "Rock")];
+        setup.youtube.set_library(&lists, &[]);
+        library.refresh_folders().unwrap();
+        let gone = [
+            ("aaaaaaaaaa1", "[Deleted video]", "", 0),
+            ("aaaaaaaaaa2", "[Private video]", "", 0),
+        ];
+        let show = |path: &str| {
+            let listing = library.listing(&library.folder(path).unwrap()).unwrap();
+            let tracks = listing.tracks.iter();
+            tracks
+                .map(|track| track.filename.clone())
+                .collect::<Vec<_>>()
+        };
+        for id in ["PL1", "PL2"] {
+            setup.youtube.set_playlist(id, &gone);
+        }
+        let unknown = [
+            "Unknown Artist - [Deleted video].m4a",
+            "Unknown Artist - [Private video].m4a",
+        ];
+        assert_eq!(show("/playlists/Mix"), unknown);
         setup.youtube.set_playlist("LM", &[ONE]);
-        library.listing(&liked()).unwrap();
-        let hits = folder(Kind::Playlist, "PL2", "/playlists/Hits");
-        assert_eq!(
-            names(&library.listing(&hits).unwrap()),
-            ["Artist - One.m4a"]
-        );
-        // The name of a file does not change, but its song can be searched.
-        let path = format!("/playlists/Mix/{unknown}");
+        setup.youtube.set_playlist("PL3", &[TWO]);
+        show(LIKED_SONGS);
+        show("/playlists/Rock");
+        let known = ["Artist - One.m4a", "Artist - Two.m4a"];
+        assert_eq!(show("/playlists/Hits"), known);
+
+        // A file keeps its name until the next refresh, but its song can be searched.
+        assert_eq!(show("/playlists/Mix"), unknown);
+        let path = format!("/playlists/Mix/{}", unknown[0]);
         let track = library.find_track("aaaaaaaaaa1", &path).unwrap();
         assert_eq!(track.title.as_deref(), Some("One"));
-        assert_eq!(names(&library.listing(&mix()).unwrap()), [unknown]);
+        library.replace_track("aaaaaaaaaa1", &song("new1", &["B"], None));
+        assert_eq!(show("/playlists/Mix"), unknown);
+        let listing = library.refresh(&mix()).unwrap();
+        assert_eq!(names(&listing), known);
+        assert_eq!(listing.tracks[0].id, "new1");
+    }
+
+    #[test]
+    fn only_replacements_are_remembered_for_long() {
+        let setup = setup();
+        setup.library.mark_unavailable("dead", "/a", "gone");
+        let new = song("new", &["B"], None);
+        setup.library.replace_track("replaced", &new);
+        age(&setup.folder, 29.0 * DAY);
+        let library = open(&setup.youtube, &setup.folder, PAUSE);
+        assert!(library.unavailable("dead").is_some());
+        assert!(library.old_replacements().is_empty());
+        age(&setup.folder, 31.0 * DAY);
+        library.reload();
+        assert!(library.unavailable("dead").is_none());
+        assert_eq!(library.replacement("replaced"), Some(new));
+        assert_eq!(library.old_replacements(), ["replaced"]);
+        library.keep_replacement("replaced");
+        library.keep_replacement("unknown");
+        assert!(library.old_replacements().is_empty());
+        library.reload();
+        assert!(library.replacement("replaced").is_some());
     }
 
     #[test]

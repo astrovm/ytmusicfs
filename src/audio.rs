@@ -146,7 +146,7 @@ impl AudioCache {
         let mut state = lock(&self.state);
         let sizes = self.store.scan("filesize:").into_iter();
         let mut sizes: HashMap<_, _> = sizes
-            .filter_map(|(id, size)| Some((id?, size.as_u64()?)))
+            .filter_map(|(id, size)| Some((id?, size.value.as_u64()?)))
             .collect();
         let mut complete = HashMap::new();
         for file in files(&self.folder.join("audio")) {

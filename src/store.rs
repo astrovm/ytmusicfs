@@ -52,6 +52,12 @@ pub struct Saved {
     pub time: f64,
 }
 
+impl Saved {
+    pub fn is_old(&self) -> bool {
+        unix_now() - self.time >= MAX_AGE_SECONDS
+    }
+}
+
 impl Store {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let connection = Connection::open(path)?;
@@ -74,8 +80,7 @@ impl Store {
 
     /// Reads a value unless it is missing, too old, or another key's.
     pub fn get(&self, key: &str) -> Option<Saved> {
-        self.get_old(key)
-            .filter(|saved| unix_now() - saved.time < MAX_AGE_SECONDS)
+        self.get_old(key).filter(|saved| !saved.is_old())
     }
 
     /// Reads a value whatever its age.
@@ -88,10 +93,10 @@ impl Store {
             .map(|(_, saved)| saved)
     }
 
-    /// Reads every usable value whose key starts with `prefix`, with the rest of that key and
-    /// whatever its age.
+    /// Reads every value whose key starts with `prefix`, with the rest of that key and whatever
+    /// its age.
     /// Rows of the Python version give no key.
-    pub fn scan(&self, prefix: &str) -> Vec<(Option<String>, Value)> {
+    pub fn scan(&self, prefix: &str) -> Vec<(Option<String>, Saved)> {
         let connection = lock(&self.connection);
         let entries = connection
             .prepare_cached("SELECT entry FROM cache_entries WHERE substr(key, 1, ?2) = ?1")
@@ -105,7 +110,7 @@ impl Store {
             .filter_map(read)
             .map(|(path, saved)| {
                 let name = path.and_then(|path| Some(path.strip_prefix(prefix)?.to_owned()));
-                (name, saved.value)
+                (name, saved)
             })
             .collect()
     }
@@ -192,10 +197,19 @@ fn short_key(key: &str) -> String {
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests {
+pub mod tests {
     use super::*;
     use proptest::prelude::*;
     use serde_json::json;
+
+    pub const DAY: f64 = 86_400.0;
+
+    /// Makes everything that is saved in a folder this old, in seconds.
+    pub fn age(folder: &tempfile::TempDir, seconds: f64) {
+        let database = Connection::open(folder.path().join("cache.db")).unwrap();
+        let change = "UPDATE cache_entries SET entry = json_set(entry, '$.time', ?1)";
+        assert!(database.execute(change, [unix_now() - seconds]).unwrap() > 0);
+    }
 
     fn open() -> (tempfile::TempDir, Store) {
         let folder = tempfile::tempdir().unwrap();
@@ -283,7 +297,9 @@ mod tests {
             assert_eq!(store.get(key), None);
         }
         assert_eq!(store.get_old("old").unwrap().value, 5);
-        assert_eq!(store.scan("o").len(), 1);
+        let found = store.scan("o");
+        assert!(found.len() == 1 && found[0].1.is_old());
+        assert!(!store.get("python").unwrap().is_old());
     }
 
     #[test]
@@ -293,7 +309,8 @@ mod tests {
         store.set("filesizes", 11);
         let entry = format!("{{\"data\": 12, \"time\": {}}}", unix_now());
         insert(&store, "filesize:python", &entry, None);
-        let mut found = store.scan("filesize:");
+        let found = store.scan("filesize:").into_iter();
+        let mut found: Vec<_> = found.map(|(name, saved)| (name, saved.value)).collect();
         found.sort_by_key(|(name, _)| name.clone());
         assert_eq!(
             found,

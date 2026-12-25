@@ -8,7 +8,7 @@ use log::{debug, info, warn};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 use crate::api::{Api, Song};
-use crate::library::{DeadLike, Library, Track, is_nameless, parent_and_name};
+use crate::library::{DeadLike, Library, NAMELESS, Track, parent_and_name};
 use crate::streams::Streams;
 use crate::ytdlp::StreamError;
 
@@ -111,6 +111,15 @@ impl Repairer {
         }
     }
 
+    /// Looks whether a track that was replaced a long time ago plays again.
+    pub fn check_replaced(&self, id: &str) {
+        match self.plays(id) {
+            Ok(true) => self.revive(id),
+            Ok(false) => self.library.keep_replacement(id),
+            Err(error) => warn!("Failed to check a replaced track: {error:#}"),
+        }
+    }
+
     /// Looks once a day whether a dead track plays again, and for a replacement if it does not.
     pub fn check_again(&self, id: &str, path: &str) {
         if self.library.has_no_replacement(id) {
@@ -168,7 +177,7 @@ impl Repairer {
 
     /// The best match that really plays.
     fn find_replacement(&self, old_id: &str, artist: &str, title: &str) -> Result<Option<Song>> {
-        if is_nameless(title) {
+        if NAMELESS.contains(&title) {
             return Ok(None);
         }
         let songs = self.api.search(&format!("{artist} {title}"))?;
@@ -296,6 +305,7 @@ mod tests {
     use super::*;
     use crate::library::{Folder, Kind, LIKED_SONGS};
     use crate::store::Store;
+    use crate::store::tests::{DAY, age};
     use crate::ytdlp::YtDlp;
     use fake_youtube::{Answer, YouTube, search};
     use proptest::prelude::*;
@@ -310,7 +320,7 @@ mod tests {
         youtube: YouTube,
         library: Arc<Library>,
         repairer: Repairer,
-        _folder: TempDir,
+        folder: TempDir,
     }
 
     impl Setup {
@@ -349,7 +359,7 @@ mod tests {
             youtube,
             repairer: Repairer::new(api, Arc::clone(&library), Arc::new(streams)),
             library,
-            _folder: folder,
+            folder,
         }
     }
 
@@ -724,6 +734,34 @@ mod tests {
         assert_eq!(plan.checked, 2);
         assert_eq!(plan.repairs[0].song.id, "both");
         assert_eq!(plan.dead, []);
+    }
+
+    #[test]
+    fn a_replaced_track_can_play_again() {
+        let setup = setup();
+        let library = &setup.library;
+        library.replace_track(DEAD, &song("One", &["Artist"]));
+        let old = || {
+            age(&setup.folder, 31.0 * DAY);
+            library.reload();
+            assert_eq!(library.old_replacements(), [DEAD]);
+        };
+        old();
+        setup
+            .youtube
+            .set_ytdlp(DEAD, &["ERROR: Try again later".into()]);
+        setup.repairer.check_replaced(DEAD);
+        assert_eq!(library.old_replacements(), [DEAD]);
+        setup
+            .youtube
+            .set_ytdlp(DEAD, &["ERROR: Video unavailable".into()]);
+        setup.repairer.check_replaced(DEAD);
+        assert!(library.old_replacements().is_empty());
+        assert!(library.replacement(DEAD).is_some());
+        old();
+        setup.youtube.set_track(DEAD, "141", b"");
+        setup.repairer.check_replaced(DEAD);
+        assert_eq!(library.replacement(DEAD), None);
     }
 
     #[test]

@@ -186,7 +186,7 @@ ytmusicfs cache refresh
 
 When a track is dead, YTMusicFS searches for a verified playable replacement and plays that one instead, in every folder that has the track.
 That automatic repair does not change your YouTube Music account.
-Each mount checks the dead tracks again, at most once a day when nothing was found. A track that plays again comes back.
+Each mount checks the dead tracks again, at most once a day when nothing was found, and replaced tracks after 30 days. A track that plays again comes back.
 
 To also fix the liked state in your account, run:
 

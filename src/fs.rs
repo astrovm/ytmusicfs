@@ -642,6 +642,12 @@ impl Core {
                 self.repairer.check_again(&id, &path);
             }
         }
+        for id in self.library.old_replacements() {
+            if !self.wait_until_idle(number, start) {
+                return false;
+            }
+            self.repairer.check_replaced(&id);
+        }
         true
     }
 
@@ -749,6 +755,7 @@ pub mod tests {
     use super::*;
     use crate::library::LIKED_SONGS;
     use crate::logging::tests::logged;
+    use crate::store::tests::{DAY, age};
     use fake_youtube::{Answer, YouTube, audio, eventually, search};
     use tempfile::TempDir;
 
@@ -1394,6 +1401,24 @@ pub mod tests {
         names(&setup.core, "/albums/First");
         eventually("the second track", || stats.get("precache_started") > 1);
         assert!(stats.get("precache_completed") > 0);
+    }
+
+    #[test]
+    fn old_replacements_are_checked_again() {
+        let setup = setup(quick());
+        let library = &setup.core.library;
+        let song = crate::api::Song {
+            id: "a2".into(),
+            title: "One".into(),
+            artists: Vec::new(),
+            duration: None,
+        };
+        library.replace_track("a1", &song);
+        assert!(setup.core.refresh_when_idle(0, false));
+        assert_eq!(library.replacement("a1"), Some(song));
+        age(&setup.folder, 31.0 * DAY);
+        assert!(setup.core.refresh_when_idle(0, false));
+        assert_eq!(library.replacement("a1"), None);
     }
 
     #[test]

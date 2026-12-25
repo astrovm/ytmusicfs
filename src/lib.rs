@@ -1,7 +1,7 @@
 //! Mounts a YouTube Music library as a folder.
 
 // Lets coverage skip the tests themselves.
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+#![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 
 pub mod api;
 pub mod audio;

@@ -564,6 +564,9 @@ mod tests {
         ];
         assert_eq!(setup.ranges("a"), windows);
         assert_eq!(setup.youtube.calls_about("a"), 1);
+        // The other reads, and the last one too, needed nothing else.
+        assert_eq!(setup.reader.stats.get("readahead_hits"), 39 - 5);
+        assert_eq!(setup.reader.stats.get("range_cache_hits"), 0);
         // Another handle reads the same bytes from disk.
         let again = setup.open();
         let read = setup.reader.try_read(&again, 300 * KIB, size).unwrap();
@@ -754,12 +757,12 @@ mod tests {
         let setup = setup();
         let handle = setup.open();
         let end = 100 * MIB;
-        let tail = setup.reader.try_read(&handle, end - TAIL, 4096);
+        let tail = setup.reader.try_read(&handle, end - 512 * KIB, 4096);
         assert_eq!(tail, Some(Ok(Vec::new())));
         assert!(
             setup
                 .reader
-                .try_read(&handle, end - TAIL - 1, 4096)
+                .try_read(&handle, end - 512 * KIB - 1, 4096)
                 .is_none()
         );
         assert!(setup.reader.try_read(&handle, 0, 4096).is_none());
