@@ -113,7 +113,7 @@ impl Repairer {
 
     /// Looks whether a track that was replaced a long time ago plays again.
     pub fn check_replaced(&self, id: &str) {
-        match self.plays(id) {
+        match self.plays_again(id) {
             Ok(true) => self.revive(id),
             Ok(false) => self.library.keep_replacement(id),
             Err(error) => warn!("Failed to check a replaced track: {error:#}"),
@@ -125,7 +125,7 @@ impl Repairer {
         if self.library.has_no_replacement(id) {
             return;
         }
-        match self.plays(id) {
+        match self.plays_again(id) {
             Ok(true) => self.revive(id),
             Ok(false) => {
                 self.repair_track(id, path);
@@ -161,6 +161,13 @@ impl Repairer {
             song,
             dead_song,
         }))
+    }
+
+    /// Asks YouTube about a dead track now. This mount can know a stream from before another
+    /// process found it dead.
+    fn plays_again(&self, id: &str) -> Result<bool> {
+        self.streams.forget(id);
+        self.plays(id)
     }
 
     /// An error means that nobody knows, for example without a network.
@@ -762,6 +769,29 @@ mod tests {
         setup.youtube.set_track(DEAD, "141", b"");
         setup.repairer.check_replaced(DEAD);
         assert_eq!(library.replacement(DEAD), None);
+    }
+
+    #[test]
+    fn a_stream_from_before_a_track_died_proves_nothing() {
+        // Another process finds a dead track while this one still knows its stream.
+        let setup = setup();
+        let library = &setup.library;
+        let play_and_die = || {
+            setup.youtube.set_track(DEAD, "141", b"");
+            assert!(setup.repairer.streams.get(DEAD).is_ok());
+            setup
+                .youtube
+                .set_ytdlp(DEAD, &["ERROR: Video unavailable".into()]);
+        };
+        let nothing = vec![Answer::Json(search(&[]))];
+        setup.youtube.set_answers("search", nothing);
+        play_and_die();
+        setup.repairer.check_again(DEAD, PATH);
+        assert!(library.unavailable(DEAD).is_some());
+        library.replace_track(DEAD, &song("One", &["Artist"]));
+        play_and_die();
+        setup.repairer.check_replaced(DEAD);
+        assert!(library.replacement(DEAD).is_some());
     }
 
     #[test]
