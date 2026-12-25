@@ -17,7 +17,7 @@ use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use serde_json::Value;
 
-use crate::util::lock;
+use crate::util::{is_within, lock};
 
 /// The best stream YouTube Music offers, for Premium accounts only.
 pub const BEST_FORMAT: &str = "141";
@@ -156,7 +156,7 @@ impl YtDlp {
     fn refresh(&self, jar: &mut Option<Jar>) -> Result<()> {
         if jar
             .as_ref()
-            .is_some_and(|jar| jar.taken.elapsed() < COOKIE_MAX_AGE)
+            .is_some_and(|jar| is_within(jar.taken.elapsed(), COOKIE_MAX_AGE))
         {
             return Ok(());
         }
@@ -527,9 +527,9 @@ mod tests {
         let ytdlp = start(&youtube);
         ytdlp.session().unwrap();
         youtube.set_cookies(Some(&COOKIES.replace("secret-sid", "new-sid")));
-        age(&ytdlp, COOKIE_MAX_AGE - Duration::from_secs(60));
+        age(&ytdlp, Duration::from_secs(19 * 60));
         assert!(ytdlp.session().unwrap().cookies.contains("secret-sid"));
-        age(&ytdlp, Duration::from_secs(61));
+        age(&ytdlp, Duration::from_secs(60));
         assert!(ytdlp.session().unwrap().cookies.contains("new-sid"));
         assert_eq!(youtube.calls().len(), 2);
     }
@@ -664,6 +664,15 @@ mod tests {
         assert_eq!(sizes(&[failure]), (None, 1));
         assert_eq!(sizes(&[none]), (Some(0), 4));
         assert_eq!(sizes(&[playlist(&[], 0)]), (Some(0), 1));
+    }
+
+    #[test]
+    fn the_first_of_equal_partial_answers_is_used() {
+        let youtube = YouTube::new();
+        let answers = ["aaaaaaaaaa1", "aaaaaaaaaa2"].map(|id| playlist(&[(id, "", "", 1)], 9));
+        youtube.set_ytdlp("PL1", &answers);
+        let found = start(&youtube).playlist("PL1").unwrap();
+        assert_eq!(found.entries[0].id, "aaaaaaaaaa1");
     }
 
     #[test]

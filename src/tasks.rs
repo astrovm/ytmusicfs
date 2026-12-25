@@ -3,11 +3,12 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::Builder;
 use std::time::Duration;
 
 use log::error;
 
-use crate::util::{lock, spawn};
+use crate::util::{lock, start};
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -51,6 +52,15 @@ pub struct Tasks {
 impl Tasks {
     /// Runs a job as soon as its pool has room. A job is dropped, unrun, once we are stopping.
     pub fn spawn(self: &Arc<Self>, pool: Pool, job: impl FnOnce() + Send + 'static) {
+        self.spawn_on(Builder::new(), pool, job);
+    }
+
+    fn spawn_on(
+        self: &Arc<Self>,
+        thread: Builder,
+        pool: Pool,
+        job: impl FnOnce() + Send + 'static,
+    ) {
         let mut state = lock(&self.state);
         if state.stopping {
             return;
@@ -61,7 +71,7 @@ impl Tasks {
             drop(state);
             let tasks = Arc::clone(self);
             let name = format!("{pool:?}").to_lowercase();
-            let started = spawn(&name, move || tasks.work(pool));
+            let started = start(thread.name(name), move || tasks.work(pool));
             lock(&self.state).running[pool as usize] -= usize::from(!started);
         }
     }
@@ -167,6 +177,23 @@ mod tests {
         }
         tasks.spawn(Pool::Repair, move || sender.send(()).unwrap());
         receiver.recv_timeout(LONG).unwrap();
+        assert!(tasks.stop(LONG));
+    }
+
+    #[test]
+    fn a_thread_that_cannot_start_leaves_its_room_to_others() {
+        let tasks = Arc::new(Tasks::default());
+        let (sender, receiver) = mpsc::channel();
+        for number in 0..4 {
+            let sender = sender.clone();
+            // No computer has this much memory.
+            let huge = Builder::new().stack_size(usize::MAX / 4);
+            tasks.spawn_on(huge, Pool::Repair, move || sender.send(number).unwrap());
+        }
+        tasks.spawn(Pool::Repair, move || sender.send(4).unwrap());
+        for number in 0..5 {
+            assert_eq!(receiver.recv_timeout(LONG), Ok(number));
+        }
         assert!(tasks.stop(LONG));
     }
 

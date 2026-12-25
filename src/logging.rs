@@ -46,7 +46,6 @@ static RULES: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
 static LOGGER: Logger = Logger {
     output: Mutex::new(Output {
         level: LevelFilter::Off,
-        stdout: true,
         file: None,
     }),
 };
@@ -57,7 +56,6 @@ struct Logger {
 
 struct Output {
     level: LevelFilter,
-    stdout: bool,
     file: Option<File>,
 }
 
@@ -85,18 +83,12 @@ pub fn init(debug: bool, file: Option<&Path>) -> io::Result<()> {
         } else {
             LevelFilter::Info
         },
-        stdout: true,
         file,
     };
     // Fails when an earlier command in this process already installed it.
     let _installed = log::set_logger(&LOGGER);
     log::set_max_level(LevelFilter::Debug);
     Ok(())
-}
-
-/// Stops writing to the terminal, for a mount that continues in the background.
-pub fn detach() {
-    lock(&LOGGER.output).stdout = false;
 }
 
 impl Output {
@@ -139,9 +131,7 @@ impl Log for Logger {
             redact(&record.args().to_string()),
         );
         // A full disk or a closed terminal must not stop the mount.
-        if output.stdout {
-            let _written = io::stdout().write_all(line.as_bytes());
-        }
+        let _written = io::stdout().write_all(line.as_bytes());
         if let Some(file) = &mut output.file {
             let _written = file.write_all(line.as_bytes());
         }
@@ -222,11 +212,7 @@ pub mod tests {
 
     #[test]
     fn only_failures_of_other_libraries_are_logged() {
-        let output = |level| Output {
-            level,
-            stdout: false,
-            file: None,
-        };
+        let output = |level| Output { level, file: None };
         let accepts = |level, record, target: &str| {
             output(level).accepts(&Metadata::builder().level(record).target(target).build())
         };
@@ -245,7 +231,6 @@ pub mod tests {
         let logger = Logger {
             output: Mutex::new(Output {
                 level: LevelFilter::Info,
-                stdout: true,
                 file: None,
             }),
         };

@@ -123,7 +123,6 @@ pub fn leave_terminal() -> io::Result<()> {
         .open("/dev/null")?;
     std::env::set_current_dir("/")?;
     setsid()?;
-    crate::logging::detach();
     dup2_stdin(&nothing)?;
     dup2_stdout(&nothing)?;
     dup2_stderr(&nothing)?;

@@ -8,7 +8,7 @@ use log::warn;
 
 use crate::stats::Stats;
 use crate::tasks::{Pool, Tasks};
-use crate::util::lock;
+use crate::util::{is_within, lock};
 use crate::ytdlp::{Stream, StreamError, YtDlp};
 
 /// URLs work for about six hours.
@@ -67,7 +67,7 @@ impl Streams {
     fn search(&self, id: &str) -> Arc<Search> {
         let mut known = lock(&self.known);
         if let Some(found) = known.get(id)
-            && found.since.elapsed() < MAX_AGE
+            && is_within(found.since.elapsed(), MAX_AGE)
         {
             self.stats.count("stream_info_cache_hits");
             return Arc::clone(&found.search);

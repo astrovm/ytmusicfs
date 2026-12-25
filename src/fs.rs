@@ -20,7 +20,7 @@ use crate::stats::{Operation, Stats};
 use crate::store::Store;
 use crate::streams::Streams;
 use crate::tasks::{Pool, Tasks};
-use crate::util::{lock, unix_now};
+use crate::util::{is_within, lock, unix_now};
 use crate::ytdlp::YtDlp;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -712,7 +712,7 @@ impl Core {
     fn run_precache(&self) {
         let timing = self.timing();
         loop {
-            while self.stats.idle() < timing.precache_idle {
+            while is_within(self.stats.idle(), timing.precache_idle) {
                 if !self.tasks.sleep(timing.precache_poll) {
                     return;
                 }

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::api::{Api, LibraryItem, Song, join_artists, without_topic};
 use crate::store::{MAX_AGE_SECONDS, Saved, Store};
-use crate::util::{lock, system_time, unix_now};
+use crate::util::{is_within, lock, system_time, unix_now};
 use crate::ytdlp::{self, Playlist, YtDlp, is_partial};
 
 pub const PLAYLISTS: &str = "/playlists";
@@ -188,7 +188,7 @@ impl Listing {
     }
 
     fn is_current(&self) -> bool {
-        unix_now() - self.time < MAX_AGE_SECONDS
+        is_within(unix_now() - self.time, MAX_AGE_SECONDS)
     }
 }
 
@@ -317,7 +317,7 @@ impl Library {
         }
         let state = lock(&self.state);
         let pause = state.paused.get(path)?;
-        (pause.since.elapsed() < self.pause)
+        is_within(pause.since.elapsed(), self.pause)
             .then(|| pause.outcome.clone().map_err(|error| anyhow!(error)))
     }
 
@@ -514,11 +514,11 @@ impl Library {
         old.map(|(track, _)| track.id).collect()
     }
 
-    /// Notes that a dead track is still dead.
+    /// Notes that a dead track is still dead. Another process can have changed what is saved.
     pub fn keep_replacement(&self, id: &str) {
-        let replaced = lock(&self.state).replaced.get(id).cloned();
-        if let Some(track) = replaced {
-            self.save_replaced(track);
+        let key = replaced_key(id);
+        if let Some(saved) = self.store.get_old(&key) {
+            self.store.set(&key, saved.value);
         }
     }
 
@@ -608,7 +608,7 @@ impl Library {
     pub fn has_no_replacement(&self, id: &str) -> bool {
         self.store
             .get(&no_replacement_key(id))
-            .is_some_and(|saved| unix_now() - saved.time <= NO_REPLACEMENT_SECONDS)
+            .is_some_and(|saved| is_within(unix_now() - saved.time, NO_REPLACEMENT_SECONDS))
     }
 
     /// The track saved for a path, found by ID or by name.
@@ -1424,7 +1424,8 @@ mod tests {
         };
         assert_eq!(names(), expected("aaaaaaaaaa1"));
         let new = song("new1", &["B"], None);
-        setup.library.replace_track("aaaaaaaaaa1", &new);
+        // A program that does not know this folder leaves its saved list alone.
+        open(&setup.youtube, &setup.folder, PAUSE).replace_track("aaaaaaaaaa1", &new);
         // The saved list has the dead track the first time, and its replacement the second time.
         assert_eq!(names(), expected("new1"));
         assert_eq!(names(), expected("new1"));
@@ -1490,11 +1491,16 @@ mod tests {
         assert!(library.unavailable("dead").is_none());
         assert_eq!(library.replacement("replaced"), Some(new));
         assert_eq!(library.old_replacements(), ["replaced"]);
+        // Another process found a better one meanwhile.
+        let newer = song("newer", &["B"], None);
+        setup.library.replace_track("replaced", &newer);
+        age(&setup.folder, 31.0 * DAY);
         library.keep_replacement("replaced");
         library.keep_replacement("unknown");
         assert!(library.old_replacements().is_empty());
         library.reload();
-        assert!(library.replacement("replaced").is_some());
+        assert_eq!(library.replacement("replaced"), Some(newer));
+        assert_eq!(library.replacement("unknown"), None);
     }
 
     #[test]

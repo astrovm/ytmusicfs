@@ -13,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::util::{lock, unix_now};
+use crate::util::{is_within, lock, unix_now};
 
 /// Saved data older than this is fetched again.
 pub const MAX_AGE_SECONDS: f64 = 30.0 * 24.0 * 3600.0;
@@ -54,7 +54,7 @@ pub struct Saved {
 
 impl Saved {
     pub fn is_old(&self) -> bool {
-        unix_now() - self.time >= MAX_AGE_SECONDS
+        !is_within(unix_now() - self.time, MAX_AGE_SECONDS)
     }
 }
 

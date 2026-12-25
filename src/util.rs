@@ -29,13 +29,18 @@ pub fn system_time(seconds: f64) -> SystemTime {
         .unwrap_or(UNIX_EPOCH)
 }
 
+/// Whether something is younger than a limit, in any unit.
+pub fn is_within<T: PartialOrd>(age: T, limit: T) -> bool {
+    age < limit
+}
+
 /// Runs a job on its own thread. Returns whether it started; when it did not, the job is
 /// dropped.
 pub fn spawn(name: &str, job: impl FnOnce() + Send + 'static) -> bool {
     start(std::thread::Builder::new().name(name.to_owned()), job)
 }
 
-fn start(thread: std::thread::Builder, job: impl FnOnce() + Send + 'static) -> bool {
+pub fn start(thread: std::thread::Builder, job: impl FnOnce() + Send + 'static) -> bool {
     let started = thread.spawn(job);
     started
         .inspect_err(|error| error!("Failed to start a thread: {error}"))
@@ -70,6 +75,13 @@ mod tests {
         let huge = std::thread::Builder::new().stack_size(usize::MAX / 4);
         assert!(!start(huge, move || again.send(2).unwrap()));
         assert_eq!(receiver.iter().collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn a_limit_is_not_within_itself() {
+        assert!(is_within(1.9, 2.0));
+        assert!(!is_within(2.0, 2.0));
+        assert!(!is_within(Duration::MAX, Duration::ZERO));
     }
 
     #[test]
