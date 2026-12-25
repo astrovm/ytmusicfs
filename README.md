@@ -196,7 +196,7 @@ ytmusicfs repair
 
 - **Works while mounted.** The mount process detects and applies the change automatically within a few seconds without needing a remount.
 - **Only dead tracks.** It only handles tracks in `/liked_songs` that are marked unavailable or were already replaced locally.
-- **Current state first.** It fetches your liked songs again before it plans anything, and leaves a track alone when it plays again.
+- **Current state first.** It fetches your liked songs again before it plans anything. It leaves a track alone when YouTube does not list it this time, or when it plays again.
 - **Careful matching.** For each one, it searches YouTube Music by artist and title and verifies that the replacement can stream.
 - **Asks first.** It prints the exact account changes before asking for confirmation.
 - **What it changes.** If confirmed, it likes the replacement video, removes the like from the unavailable video, and updates the local cache.

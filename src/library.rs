@@ -315,13 +315,20 @@ impl Library {
     pub fn listing(&self, folder: &Folder) -> Result<Arc<Listing>> {
         self.one_at_a_time(folder, || {
             self.peek_recent(&folder.path)
-                .unwrap_or_else(|| self.fetch(folder))
+                .unwrap_or_else(|| Ok(self.fetch(folder)?.0))
         })
     }
 
     /// Fetches a folder even if its tracks are known.
     pub fn refresh(&self, folder: &Folder) -> Result<Arc<Listing>> {
-        self.one_at_a_time(folder, || self.fetch(folder))
+        Ok(self.one_at_a_time(folder, || self.fetch(folder))?.0)
+    }
+
+    /// Fetches the liked songs, and returns the IDs that are in the answer. The list of tracks
+    /// also keeps older ones when the answer is not complete.
+    pub fn current_likes(&self) -> Result<HashSet<String>> {
+        let folder = Folder::liked_songs();
+        Ok(self.one_at_a_time(&folder, || self.fetch(&folder))?.1)
     }
 
     /// Runs `action` once no other thread is fetching the folder.
@@ -339,7 +346,8 @@ impl Library {
         result
     }
 
-    fn fetch(&self, folder: &Folder) -> Result<Arc<Listing>> {
+    /// Returns the tracks of the folder and the IDs that are in the answer.
+    fn fetch(&self, folder: &Folder) -> Result<(Arc<Listing>, HashSet<String>)> {
         info!("Fetching {}", folder.path);
         let result = match folder.kind {
             Kind::Album => self.api.album(&folder.id),
@@ -353,8 +361,10 @@ impl Library {
                 return Err(error);
             }
         };
+        let ids = playlist.entries.iter().map(|entry| entry.id.clone());
+        let ids: HashSet<_> = ids.collect();
         let known = self.peek(&folder.path).unwrap_or_default();
-        let Some(tracks) = merge(&playlist, &known.tracks) else {
+        let Some(mut tracks) = merge(&playlist, &known.tracks) else {
             warn!(
                 "{} returned {} tracks; keeping {} known ones",
                 folder.path,
@@ -362,7 +372,7 @@ impl Library {
                 known.tracks.len()
             );
             self.hold(folder, Ok(Arc::clone(&known)));
-            return Ok(known);
+            return Ok((known, ids));
         };
         if self
             .folder(&folder.path)
@@ -371,11 +381,29 @@ impl Library {
             bail!("{} is another folder now", folder.path);
         }
         if folder.kind == Kind::LikedSongs {
-            self.update_likes(&playlist);
+            let count = playlist.entries.len();
+            let is_complete = playlist.total.is_none_or(|total| count >= total);
+            self.update_likes(&ids, is_complete);
         }
+        self.keep_names(&mut tracks, &known.tracks);
         let listing = self.save(&folder.path, self.with_replacements(tracks));
         info!("{} has {} tracks", folder.path, listing.tracks.len());
-        Ok(listing)
+        Ok((listing, ids))
+    }
+
+    /// Uses the known names of tracks whose name YouTube does not tell anymore.
+    fn keep_names(&self, tracks: &mut [Track], known: &[Track]) {
+        let nameless = |track: &&mut Track| track.title.as_deref().is_some_and(is_nameless);
+        for track in tracks.iter_mut().filter(nameless) {
+            let song = self.replacement(&track.id).map(|song| song.id);
+            let is_same = |known: &&Track| known.id == track.id || Some(&known.id) == song.as_ref();
+            if let Some(known) = known.iter().find(is_same) {
+                *track = Track {
+                    id: track.id.clone(),
+                    ..known.clone()
+                };
+            }
+        }
     }
 
     /// Puts replacements where YouTube still lists the dead tracks.
@@ -390,13 +418,11 @@ impl Library {
     }
 
     /// Notices likes that were removed or added somewhere else.
-    fn update_likes(&self, liked: &Playlist) {
-        // A partial answer cannot tell that a like is gone.
-        let complete = !is_partial(liked.entries.len(), liked.total);
-        let ids: HashSet<_> = liked.entries.iter().map(|entry| &entry.id).collect();
+    fn update_likes(&self, ids: &HashSet<String>, is_complete: bool) {
         for mut track in self.replaced() {
             let listed = ids.contains(&track.id);
-            if listed != track.liked && (listed || complete) {
+            // Only a complete answer can tell that a like is gone.
+            if listed != track.liked && (listed || is_complete) {
                 track.liked = listed;
                 self.save_replaced(track);
             }
@@ -669,6 +695,11 @@ fn merge(fetched: &Playlist, known: &[Track]) -> Option<Vec<Track>> {
         tracks.extend_from_slice(known);
     }
     Some(tracks)
+}
+
+/// Whether this is what YouTube says instead of the title of a video that is gone.
+pub fn is_nameless(title: &str) -> bool {
+    ["[Deleted video]", "[Private video]"].contains(&title)
 }
 
 fn track(entry: &ytdlp::Entry) -> Track {
@@ -1308,6 +1339,65 @@ mod tests {
         assert_eq!(dead_likes(library), expected);
         library.remove_like("aaaaaaaaaa1");
         assert_eq!(dead_likes(library), expected[1..]);
+    }
+
+    #[test]
+    fn a_like_that_an_answer_lacks_is_not_gone() {
+        let setup = setup();
+        let library = &setup.library;
+        let ids: Vec<_> = (0..40).map(|number| format!("id{number}")).collect();
+        let songs = ids.iter().map(|id| (id.as_str(), "Song", "Artist", 61));
+        let songs: Vec<_> = songs.collect();
+        let likes = |songs: &[fake_youtube::Track], total: usize| {
+            setup.youtube.set_ytdlp("LM", &[playlist(songs, total)]);
+            library.current_likes().unwrap().len()
+        };
+        assert_eq!(likes(&songs, 40), 40);
+        library.replace_track("id0", &song("new", &["B"], None));
+        // YouTube says that there is one more.
+        assert_eq!(likes(&songs[1..], 40), 39);
+        assert!(library.replaced()[0].liked);
+        assert_eq!(likes(&songs[1..], 39), 39);
+        assert!(!library.replaced()[0].liked);
+        // The known tracks stay, but nobody knows whether the account still likes them.
+        assert_eq!(likes(&[], 0), 0);
+        assert_eq!(library.peek(LIKED_SONGS).unwrap().tracks.len(), 39);
+    }
+
+    #[test]
+    fn tracks_keep_the_names_that_youtube_forgets() {
+        let setup = setup();
+        let library = &setup.library;
+        setup.youtube.set_playlist("PL1", &[ONE, TWO]);
+        library.listing(&mix()).unwrap();
+        let gone = [
+            ("aaaaaaaaaa1", "[Deleted video]", "", 0),
+            ("aaaaaaaaaa2", "[Private video]", "", 0),
+            ("aaaaaaaaaa3", "[Private video]", "", 0),
+        ];
+        setup.youtube.set_playlist("PL1", &gone);
+        let names = || {
+            let listing = library.refresh(&mix()).unwrap();
+            let tracks = listing.tracks.iter();
+            tracks
+                .map(|track| (track.id.clone(), track.filename.clone()))
+                .collect::<Vec<_>>()
+        };
+        let expected = |first: &str| {
+            [
+                (first.to_owned(), "Artist - One.m4a".to_owned()),
+                ("aaaaaaaaaa2".to_owned(), "Artist - Two.m4a".to_owned()),
+                (
+                    "aaaaaaaaaa3".to_owned(),
+                    "Unknown Artist - [Private video].m4a".to_owned(),
+                ),
+            ]
+        };
+        assert_eq!(names(), expected("aaaaaaaaaa1"));
+        library.replace_track("aaaaaaaaaa1", &song("new1", &["B"], None));
+        // The saved list has the dead track the first time, and its replacement the second time.
+        assert_eq!(names(), expected("new1"));
+        assert_eq!(names(), expected("new1"));
     }
 
     #[test]

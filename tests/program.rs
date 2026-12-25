@@ -329,6 +329,8 @@ fn a_signal_while_repair_asks() {
     user.youtube
         .set_answers("search", vec![Answer::Json(search(&[song]))]);
     user.youtube.set_track("new", "141", b"");
+    user.youtube
+        .set_playlist("LM", &[("dead", "One", "Artist", 61)]);
     user.succeed(&["config", "set", "browser", "brave"]);
     let store = Store::open(&user.path(".cache/ytmusicfs/cache.db")).unwrap();
     let dead =

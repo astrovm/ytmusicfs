@@ -135,6 +135,7 @@ expect_code 3 mutants scripts/mutants.sh shard 0/64
 says first 2 "$lived" '' ''
 says second 4 '' '' ''
 expect_code 4 mutants scripts/mutants.sh shard 0/64
+found missed "${lived%$'\n'}"
 says first 4 '' '' ''
 expect_code 4 mutants scripts/mutants.sh shard 0/64
 [[ $(grep -c '^mutants' "$work/calls") == 1 ]] || fail 'went on after a broken run'
@@ -209,6 +210,20 @@ mkdir "$work/tmp"
 expect_code 7 "$work/runner" bash -c 'ulimit -v; exit 7'
 grep -Fxq 8388608 "$work/output" || fail 'tests run without a memory limit'
 [[ -z $(ls -A "$work/tmp") ]] || fail 'the folder of the test was kept'
+# The tests send signals to programs, which must not ignore more of them than usual.
+expect_code 0 "$work/runner" grep SigIgn /proc/self/status
+grep -Fxq "$(grep SigIgn /proc/self/status)" "$work/output" || fail 'tests ignore signals'
+gone() {
+    for _ in {1..100}; do
+        kill -0 "$1" 2>/dev/null || return 0
+        sleep 0.05
+    done
+    fail "$2"
+}
+# shellcheck disable=SC2016
+expect_code 0 "$work/runner" bash -c 'setsid sleep 60 & echo $! >"$1"' _ "$work/started"
+gone "$(cat "$work/started")" 'a process that left the group goes on'
+rm "$work/started"
 # A test that ignores SIGTERM ends too, with everything it mounted, and nothing else.
 cat >"$work/bin/findmnt" <<'FINDMNT'
 #!/bin/bash
@@ -234,7 +249,7 @@ kill -TERM "$running" "$process"
 status=0
 wait "$running" || status=$?
 [[ $status == 143 ]] || fail "a test that was ended says $status"
-kill -0 "$process" 2>/dev/null && fail 'a test that ignores SIGTERM goes on'
+gone "$process" 'a test that ignores SIGTERM goes on'
 [[ $(cat "$work/calls") == "umount --force --lazy $folder/a
 umount --force --lazy $folder/b
 fusermount3 -uz $folder/b" ]] || fail "wrong mounts removed: $(cat "$work/calls")"

@@ -69,13 +69,17 @@ if [[ -s $results/missed.txt ]]; then
     mapfile -t missed < <(sed 's/[][\\.*^$+?(){}|]/\\&/g; s/.*/--re=^&$/' "$results/missed.txt")
     first=$(mktemp -d)
     trap 'rm -rf "$first"' EXIT
-    cp "$results"/{caught,timeout}.txt "$first"
+    cp "$results"/{missed,caught,timeout}.txt "$first"
     # Without their own mount tables (scripts/mutants-runner.sh), whole programs must be tested
     # one at a time.
     if ((${#jobs[@]})) && ! unshare --mount true 2>/dev/null; then jobs=(--jobs 1); fi
     status=0
     cargo mutants "${args[@]}" "${jobs[@]}" "${missed[@]}" || status=$?
-    [[ $status == 0 || $status == 2 || $status == 3 ]] || exit "$status"
+    if [[ $status != 0 && $status != 2 && $status != 3 ]]; then
+        # A broken run must not look like one that missed nothing.
+        cp "$first"/*.txt "$results"
+        exit "$status"
+    fi
     for list in caught timeout; do cat "$first/$list.txt" >>"$results/$list.txt"; done
 fi
 [[ ! -s $results/missed.txt ]] || exit 2

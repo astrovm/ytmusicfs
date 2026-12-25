@@ -595,12 +595,17 @@ fn repair(host: &Host, config: &Config, terminal: &mut Terminal) -> Result<u8> {
 
 fn repair_with(core: &Core, config: &Config, terminal: &mut Terminal) -> Result<u8> {
     core.library.load_saved();
+    // A mount can have changed the lists, and must notice each change of ours.
+    let trigger = config.cache_dir.join(Trigger::Repair.file_name());
+    let changed = || config::write_atomically(&trigger, b"");
+    let mut plan = Plan::default();
     if !core.library.dead_likes().is_empty() {
         // Someone can have changed the likes since they were fetched.
-        core.library
-            .refresh(&crate::library::Folder::liked_songs())?;
+        plan = core.repairer.plan(&core.library.current_likes()?);
     }
-    let plan = core.repairer.plan();
+    if plan.alive > 0 {
+        changed()?;
+    }
     let (mut repaired, mut removed) = (0, 0);
     let (mut skipped, mut failed) = (plan.skipped, plan.failed);
     let changes = plan.repairs.len() + plan.dead.len();
@@ -611,9 +616,6 @@ fn repair_with(core: &Core, config: &Config, terminal: &mut Terminal) -> Result<
         let mut answer = String::new();
         terminal.input.read_line(&mut answer)?;
         if ["y", "yes"].contains(&answer.trim().to_lowercase().as_str()) {
-            // A mount can have changed the lists since, and notices each change of ours.
-            let trigger = config.cache_dir.join(Trigger::Repair.file_name());
-            let changed = || config::write_atomically(&trigger, b"");
             for repair in &plan.repairs {
                 core.library.reload();
                 match core.repairer.apply_to_account(repair) {
@@ -773,7 +775,7 @@ fn systemctl(host: &Host, action: &str, terminal: &mut Terminal) -> Result<u8> {
 mod tests {
     use super::*;
     use crate::fs::tests::quick;
-    use fake_youtube::{Answer, YouTube, search};
+    use fake_youtube::{Answer, YouTube, playlist, search};
     use tempfile::TempDir;
 
     struct Computer {
@@ -1445,11 +1447,41 @@ mod tests {
             .collect();
         assert_eq!(targets, [json!({"videoId": "dead2"})]);
 
+        // An answer without a song does not say that the account still likes it.
+        let computer = dead_songs();
+        let youtube = &computer.youtube;
+        for songs in [&songs[1..], &[]] {
+            youtube.set_ytdlp("LM", &[playlist(songs, 3)]);
+            let output = computer.print("repair");
+            let result =
+                "Liked songs repair: checked 2, repaired 0, removed 0, skipped 2, failed 0\n";
+            assert_eq!(output, result);
+        }
+        assert!(youtube.requests("search").is_empty());
+
         // Without them, nothing is safe to change.
         let computer = dead_songs();
         computer.youtube.set_ytdlp("LM", &["ERROR: no".into()]);
         assert_eq!(computer.error("repair"), "no");
         assert!(computer.youtube.requests("search").is_empty());
+    }
+
+    #[test]
+    fn a_mount_notices_that_a_song_plays_again() {
+        let computer = dead_songs();
+        computer.youtube.set_track("dead1", "141", b"");
+        computer.youtube.set_track("dead2", "141", b"");
+        let mount = computer.host.core(&computer.config(), "brave").unwrap();
+        mount.library.load_saved();
+        assert!(mount.library.unavailable("dead1").is_some());
+        let output = computer.print("repair");
+        let result = "Liked songs repair: checked 2, repaired 0, removed 0, skipped 2, failed 0\n";
+        assert_eq!(output, result);
+        let trigger = Trigger::Repair.file_name();
+        assert!(computer.path(".cache/ytmusicfs").join(trigger).exists());
+        mount.library.reload();
+        assert!(mount.library.unavailable("dead1").is_none());
+        mount.stop();
     }
 
     #[test]
