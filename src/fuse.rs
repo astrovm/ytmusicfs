@@ -1,0 +1,725 @@
+//! Connects the kernel's requests to the library.
+//!
+//! The kernel names files by number, and one thread receives its requests. That thread only
+//! answers what is on this computer. Anything slower gets a thread of its own, so a song that
+//! is loading never blocks a folder listing.
+
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, UNIX_EPOCH};
+
+use fuser::{
+    Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, LockOwner,
+    OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, Request,
+};
+use nix::unistd::{getgid, getuid};
+
+use crate::fs::{Attributes, Core, Entry, OpenFile};
+use crate::library::parent_and_name;
+use crate::stats::Operation;
+use crate::util::{lock, spawn};
+
+/// Fills the unused fields of the answer "no such file".
+const MISSING: Attributes = Attributes {
+    is_folder: false,
+    size: 0,
+    time: UNIX_EPOCH,
+};
+
+/// The numbers of the paths the kernel has seen. A library has a limited number of paths, so
+/// they are never forgotten.
+struct Inodes {
+    paths: Vec<Arc<str>>,
+    numbers: HashMap<Arc<str>, u64>,
+}
+
+impl Inodes {
+    fn new() -> Self {
+        let mut inodes = Self {
+            paths: Vec::new(),
+            numbers: HashMap::new(),
+        };
+        inodes.number("/");
+        inodes
+    }
+
+    /// The root is 1, as the kernel expects.
+    fn number(&mut self, path: &str) -> INodeNo {
+        if let Some(&number) = self.numbers.get(path) {
+            return INodeNo(number);
+        }
+        let path: Arc<str> = path.into();
+        self.paths.push(Arc::clone(&path));
+        let number = self.paths.len() as u64;
+        self.numbers.insert(path, number);
+        INodeNo(number)
+    }
+
+    fn path(&self, number: INodeNo) -> Option<Arc<str>> {
+        let index = usize::try_from(number.0.checked_sub(1)?).ok()?;
+        self.paths.get(index).cloned()
+    }
+}
+
+/// Things the kernel holds open, by handle.
+struct Opened<T> {
+    last: u64,
+    items: HashMap<u64, Arc<T>>,
+}
+
+impl<T> Opened<T> {
+    fn new() -> Mutex<Self> {
+        Mutex::new(Self {
+            last: 0,
+            items: HashMap::new(),
+        })
+    }
+
+    fn add(&mut self, item: T) -> FileHandle {
+        self.last += 1;
+        self.items.insert(self.last, Arc::new(item));
+        FileHandle(self.last)
+    }
+
+    fn get(&self, handle: FileHandle) -> Option<Arc<T>> {
+        self.items.get(&handle.0).cloned()
+    }
+
+    fn remove(&mut self, handle: FileHandle) -> Option<Arc<T>> {
+        self.items.remove(&handle.0)
+    }
+}
+
+/// An entry of an open folder: its number, kind and name.
+type Listed = (INodeNo, FileType, String);
+
+/// What requests on other threads need too.
+struct Shared {
+    core: Arc<Core>,
+    uid: u32,
+    gid: u32,
+    inodes: Mutex<Inodes>,
+    files: Mutex<Opened<OpenFile>>,
+    folders: Mutex<Opened<Vec<Listed>>>,
+}
+
+pub struct Fuse {
+    shared: Arc<Shared>,
+}
+
+impl Shared {
+    fn attributes(&self, number: INodeNo, attributes: &Attributes) -> FileAttr {
+        let (kind, perm, nlink) = if attributes.is_folder {
+            (FileType::Directory, 0o755, 2)
+        } else {
+            (FileType::RegularFile, 0o644, 1)
+        };
+        FileAttr {
+            ino: number,
+            size: attributes.size,
+            blocks: attributes.size.div_ceil(512),
+            atime: attributes.time,
+            mtime: attributes.time,
+            ctime: attributes.time,
+            crtime: attributes.time,
+            kind,
+            perm,
+            nlink,
+            uid: self.uid,
+            gid: self.gid,
+            rdev: 0,
+            blksize: 4096,
+            flags: 0,
+        }
+    }
+
+    fn path(&self, number: INodeNo) -> Result<Arc<str>, Errno> {
+        lock(&self.inodes).path(number).ok_or(Errno::ENOENT)
+    }
+
+    /// Counts an operation, unless it is someone watching `status.json`.
+    fn used(&self, operation: Operation, path: &str) {
+        if !path.starts_with("/.ytmusicfs") {
+            self.core.stats.used(operation);
+        }
+    }
+
+    /// Adds the numbers of a folder's entries, and the two entries that every folder has.
+    fn listed(&self, path: &str, entries: Vec<Entry>) -> Vec<Listed> {
+        let mut inodes = lock(&self.inodes);
+        let parent = match parent_and_name(path).0 {
+            "" => "/",
+            parent => parent,
+        };
+        let dots = [(path, "."), (parent, "..")];
+        let mut listed = Vec::with_capacity(entries.len() + dots.len());
+        for (path, name) in dots {
+            listed.push((inodes.number(path), FileType::Directory, name.to_owned()));
+        }
+        let folder = path.trim_end_matches('/');
+        for entry in entries {
+            let number = inodes.number(&format!("{folder}/{}", entry.name));
+            let kind = if entry.is_folder {
+                FileType::Directory
+            } else {
+                FileType::RegularFile
+            };
+            listed.push((number, kind, entry.name));
+        }
+        listed
+    }
+}
+
+impl Fuse {
+    pub fn new(core: Arc<Core>) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                core,
+                uid: getuid().as_raw(),
+                gid: getgid().as_raw(),
+                inodes: Mutex::new(Inodes::new()),
+                files: Opened::new(),
+                folders: Opened::new(),
+            }),
+        }
+    }
+
+    /// Answers a request about `target`: right away when `peek` can, and otherwise from a
+    /// thread that may `wait`.
+    fn answer<C, T, R>(
+        &self,
+        reply: R,
+        target: Result<C, Errno>,
+        peek: impl FnOnce(&Shared, &C) -> Option<Result<T, nix::errno::Errno>>,
+        wait: impl FnOnce(&Shared, &C) -> Result<T, nix::errno::Errno> + Send + 'static,
+        send: impl FnOnce(&Shared, R, Result<(C, T), Errno>) + Send + 'static,
+    ) where
+        C: Send + 'static,
+        R: Send + 'static,
+    {
+        let target = match target {
+            Ok(target) => target,
+            Err(error) => return send(&self.shared, reply, Err(error)),
+        };
+        let finish = |shared: &Shared, target, result: Result<T, nix::errno::Errno>| {
+            let result = result.map(|value| (target, value));
+            send(
+                shared,
+                reply,
+                result.map_err(|error| Errno::from_i32(error as i32)),
+            );
+        };
+        if let Some(result) = peek(&self.shared, &target) {
+            return finish(&self.shared, target, result);
+        }
+        let shared = Arc::clone(&self.shared);
+        // When there is no thread, the unsent reply answers with an error by itself.
+        let _started = spawn("request", move || {
+            let result = wait(&shared, &target);
+            finish(&shared, target, result);
+        });
+    }
+}
+
+impl Filesystem for Fuse {
+    fn lookup(&self, _request: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let started = Instant::now();
+        // No name in the library has bytes that are not text.
+        let name = name.to_str().ok_or(Errno::ENOENT);
+        let path = self.shared.path(parent).and_then(|parent| {
+            let path = format!("{}/{}", parent.trim_end_matches('/'), name?);
+            self.shared.used(Operation::Getattr, &path);
+            Ok(path)
+        });
+        self.answer(
+            reply,
+            path,
+            |shared, path| shared.core.peek_attributes(path),
+            |shared, path| shared.core.attributes(path),
+            move |shared, reply, result| {
+                let (stats, timing) = (&shared.core.stats, shared.core.timing());
+                stats.spent(Operation::Getattr, started.elapsed());
+                match result {
+                    Ok((path, found)) => {
+                        let number = lock(&shared.inodes).number(&path);
+                        let attributes = shared.attributes(number, &found);
+                        reply.entry(&timing.kernel_memory, &attributes, Generation(0));
+                    }
+                    Err(Errno::ENOENT) => {
+                        // Number 0 lets the kernel remember that there is no such file.
+                        let missing = shared.attributes(INodeNo(0), &MISSING);
+                        reply.entry(&timing.kernel_missing_memory, &missing, Generation(0));
+                    }
+                    Err(error) => reply.error(error),
+                }
+            },
+        );
+    }
+
+    fn getattr(
+        &self,
+        _request: &Request,
+        number: INodeNo,
+        _handle: Option<FileHandle>,
+        reply: ReplyAttr,
+    ) {
+        let started = Instant::now();
+        let path = self.shared.path(number);
+        let path = path.inspect(|path| self.shared.used(Operation::Getattr, path));
+        self.answer(
+            reply,
+            path,
+            |shared, path| shared.core.peek_attributes(path),
+            |shared, path| shared.core.attributes(path),
+            move |shared, reply, result| {
+                let (stats, timing) = (&shared.core.stats, shared.core.timing());
+                stats.spent(Operation::Getattr, started.elapsed());
+                match result {
+                    Ok((_, found)) => {
+                        let attributes = shared.attributes(number, &found);
+                        reply.attr(&timing.kernel_memory, &attributes);
+                    }
+                    Err(error) => reply.error(error),
+                }
+            },
+        );
+    }
+
+    /// Takes the listing once, so that a refresh cannot change it while it is being read.
+    fn opendir(&self, _request: &Request, number: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+        let started = Instant::now();
+        let path = self.shared.path(number);
+        let path = path.inspect(|path| self.shared.used(Operation::Readdir, path));
+        self.answer(
+            reply,
+            path,
+            |shared, path| shared.core.peek_entries(path),
+            |shared, path| shared.core.entries(path),
+            move |shared, reply, result| {
+                let stats = &shared.core.stats;
+                stats.spent(Operation::Readdir, started.elapsed());
+                match result {
+                    Ok((path, entries)) => {
+                        let listed = shared.listed(&path, entries);
+                        let handle = lock(&shared.folders).add(listed);
+                        reply.opened(handle, FopenFlags::empty());
+                    }
+                    Err(error) => reply.error(error),
+                }
+            },
+        );
+    }
+
+    fn readdir(
+        &self,
+        _request: &Request,
+        _number: INodeNo,
+        handle: FileHandle,
+        offset: u64,
+        mut reply: ReplyDirectory,
+    ) {
+        // The kernel only sends handles that it got from us.
+        let listed = lock(&self.shared.folders).get(handle).unwrap_or_default();
+        let skipped = usize::try_from(offset).unwrap_or(usize::MAX);
+        let mut rest = (1..).zip(listed.iter()).skip(skipped);
+        // Stops when the reply is full. The kernel then asks again from there.
+        let _full = rest.any(|(next, (number, kind, name))| reply.add(*number, next, *kind, name));
+        reply.ok();
+    }
+
+    fn releasedir(
+        &self,
+        _request: &Request,
+        _number: INodeNo,
+        handle: FileHandle,
+        _flags: OpenFlags,
+        reply: ReplyEmpty,
+    ) {
+        lock(&self.shared.folders).remove(handle);
+        reply.ok();
+    }
+
+    fn open(
+        &self,
+        _request: &Request,
+        number: INodeNo,
+        _flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
+        let path = self.shared.path(number);
+        let path = path.inspect(|path| self.shared.used(Operation::Open, path));
+        self.answer(
+            reply,
+            path,
+            |shared, path| shared.core.peek_open(path),
+            |shared, path| shared.core.open(path),
+            |shared, reply, result| match result {
+                Ok((_, (file, size_may_change))) => {
+                    let handle = lock(&shared.files).add(file);
+                    let flags = if size_may_change {
+                        FopenFlags::FOPEN_DIRECT_IO
+                    } else {
+                        FopenFlags::empty()
+                    };
+                    reply.opened(handle, flags);
+                }
+                Err(error) => reply.error(error),
+            },
+        );
+    }
+
+    fn read(
+        &self,
+        _request: &Request,
+        _number: INodeNo,
+        handle: FileHandle,
+        offset: u64,
+        size: u32,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        reply: ReplyData,
+    ) {
+        let file = lock(&self.shared.files).get(handle).ok_or(Errno::EBADF);
+        let size = usize::try_from(size).unwrap_or(usize::MAX);
+        self.answer(
+            reply,
+            file,
+            |shared, file| shared.core.peek_read(file, offset, size),
+            move |shared, file| shared.core.read(file, offset, size),
+            |_, reply, result| match result {
+                Ok((_, data)) => reply.data(&data),
+                Err(error) => reply.error(error),
+            },
+        );
+    }
+
+    fn release(
+        &self,
+        _request: &Request,
+        _number: INodeNo,
+        handle: FileHandle,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        let file = lock(&self.shared.files).remove(handle);
+        let _closed = file.inspect(|file| self.shared.core.close(file));
+        reply.ok();
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::fs::Trigger;
+    use crate::fs::tests::{quick, setup};
+    use crate::mount::tests::Mounted;
+    use fake_youtube::{audio, eventually};
+    use std::fs::{self, File};
+    use std::io::{ErrorKind, Read};
+    use std::os::unix::fs::{DirEntryExt, FileExt, MetadataExt};
+    use std::path::Path;
+    use std::time::Duration;
+
+    fn names(path: &Path) -> Vec<String> {
+        let entries = fs::read_dir(path).unwrap();
+        let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        names.collect()
+    }
+
+    #[test]
+    fn folders_and_tracks_look_like_files_of_this_user() {
+        let mounted = Mounted::new(quick());
+        let track = mounted.path("playlists/Mix/Artist - Two.m4a");
+        // Before its folder was ever listed.
+        let metadata = fs::metadata(&track).unwrap();
+        assert!(metadata.is_file());
+        assert_eq!(metadata.mode() & 0o7777, 0o644);
+        assert_eq!(metadata.nlink(), 1);
+        assert_eq!(metadata.len(), 100 * 34 * 1024);
+        assert_eq!(metadata.blocks(), 100 * 34 * 2);
+        assert_eq!(metadata.uid(), getuid().as_raw());
+        assert_eq!(metadata.gid(), getgid().as_raw());
+        let folder = fs::metadata(mounted.path("playlists/Mix")).unwrap();
+        assert!(folder.is_dir());
+        assert_eq!(folder.mode() & 0o7777, 0o755);
+        assert_eq!(folder.nlink(), 2);
+        assert_eq!(folder.modified().unwrap(), metadata.modified().unwrap());
+        assert_eq!(
+            names(&mounted.path("")),
+            ["playlists", "liked_songs", "albums", ".ytmusicfs"]
+        );
+        let entries = fs::read_dir(mounted.path("playlists/Mix")).unwrap();
+        for entry in entries {
+            let entry = entry.unwrap();
+            assert!(entry.file_type().unwrap().is_file());
+            assert_eq!(entry.ino(), fs::metadata(entry.path()).unwrap().ino());
+        }
+        let parent = fs::metadata(mounted.path("playlists/Mix/..")).unwrap();
+        assert_eq!(
+            parent.ino(),
+            fs::metadata(mounted.path("playlists")).unwrap().ino()
+        );
+    }
+
+    #[test]
+    fn a_long_folder_is_listed_completely() {
+        let setup = setup(quick());
+        let ids: Vec<_> = (0..2000).map(|number| format!("t{number}")).collect();
+        let tracks: Vec<_> = ids
+            .iter()
+            .map(|id| (id.as_str(), id.as_str(), "A", 61))
+            .collect();
+        setup.youtube.set_playlist("PL1", &tracks);
+        let mounted = Mounted::with(setup);
+        let expected: Vec<_> = ids.iter().map(|id| format!("A - {id}.m4a")).collect();
+        assert_eq!(names(&mounted.path("playlists/Mix")), expected);
+        let shared = &mounted.setup.core.stats;
+        assert!(shared.get("readdir") >= 1);
+    }
+
+    #[test]
+    fn a_folder_lists_itself_and_its_parent() {
+        let mounted = Mounted::new(quick());
+        let list = |path: &str| {
+            let mut folder = nix::dir::Dir::open(
+                &mounted.path(path),
+                nix::fcntl::OFlag::O_RDONLY,
+                nix::sys::stat::Mode::empty(),
+            )
+            .unwrap();
+            let entries = folder.iter().map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name().to_str().unwrap().to_owned(), entry.ino())
+            });
+            entries.take(2).collect::<Vec<_>>()
+        };
+        let number = |path: &str| fs::metadata(mounted.path(path)).unwrap().ino();
+        let dots = |own: &str, parent: &str| {
+            [
+                (".".to_owned(), number(own)),
+                ("..".to_owned(), number(parent)),
+            ]
+        };
+        assert_eq!(list("playlists/Mix"), dots("playlists/Mix", "playlists"));
+        assert_eq!(list("playlists"), dots("playlists", ""));
+        assert_eq!(list(""), dots("", ""));
+    }
+
+    #[test]
+    fn a_track_can_be_read_to_its_real_end() {
+        let setup = setup(quick());
+        let data = audio(700_000, 1);
+        setup.youtube.set_track("a1", "141", &data);
+        let mounted = Mounted::with(setup);
+        let path = mounted.path("playlists/Mix/Artist - One.m4a");
+        let mut file = File::open(&path).unwrap();
+        // Its real size is not known yet, and is smaller than the estimate.
+        assert!(file.metadata().unwrap().len() > 700_000);
+        let mut read = Vec::new();
+        file.read_to_end(&mut read).unwrap();
+        assert!(read == data);
+        eventually("the real size", || {
+            fs::metadata(&path).unwrap().len() == 700_000
+        });
+        let core = &mounted.setup.core;
+        assert_eq!(core.stats.get("open"), 1);
+        assert!(core.stats.get("read") > 1);
+        drop(file);
+        let status = || {
+            let text = fs::read(mounted.path(".ytmusicfs/status.json")).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&text).unwrap()
+        };
+        eventually("the end of the handle", || {
+            status()["recent_handles"][0]["video_id"] == "a1"
+        });
+        // Watching the status does not count as use.
+        assert_eq!(status()["stats"]["open"], 1);
+        for name in ["getattr", "readdir", "read"] {
+            let spent = &status()["stats"][format!("{name}_total_ms")];
+            assert_eq!(spent.as_f64() > Some(0.0), name != "readdir", "{name}");
+        }
+        names(&mounted.path("playlists/Mix"));
+        assert!(status()["stats"]["readdir_total_ms"].as_f64() > Some(0.0));
+    }
+
+    #[test]
+    fn a_finished_track_is_read_from_memory_the_second_time() {
+        let mounted = Mounted::new(quick());
+        let core = &mounted.setup.core;
+        let data = audio(100_000, 1);
+        mounted.setup.youtube.set_track("a1", "141", &data);
+        let path = mounted.path("playlists/Mix/Artist - One.m4a");
+        let reads_of_two_passes = || {
+            let file = File::open(&path).unwrap();
+            let mut buffer = vec![0; 4096];
+            file.read_exact_at(&mut buffer, 0).unwrap();
+            let before = core.stats.get("read");
+            file.read_exact_at(&mut buffer, 0).unwrap();
+            assert!(buffer == data[..4096]);
+            core.stats.get("read") - before
+        };
+        assert_eq!(reads_of_two_passes(), 1);
+        // Opening its folder downloads it.
+        names(&mounted.path("playlists/Mix"));
+        eventually("the download", || core.stats.get("precache_completed") >= 1);
+        assert_eq!(reads_of_two_passes(), 0);
+    }
+
+    #[test]
+    fn a_track_that_loads_does_not_block_the_others() {
+        let setup = setup(quick());
+        setup.youtube.set_ytdlp("a1", &["HANG".into()]);
+        setup.youtube.set_track("a2", "141", &audio(5000, 1));
+        let mounted = Mounted::with(setup);
+        let slow = File::open(mounted.path("playlists/Mix/Artist - One.m4a")).unwrap();
+        let reader = std::thread::spawn(move || slow.read_at(&mut [0; 10], 0));
+        eventually("the slow track", || {
+            mounted.setup.youtube.calls_about("a1") == 1
+        });
+        let other = fs::read(mounted.path("playlists/Mix/Artist - Two.m4a")).unwrap();
+        assert_eq!(other.len(), 5000);
+        assert_eq!(names(&mounted.path("albums")), ["First"]);
+        assert!(!reader.is_finished());
+        drop(mounted);
+        assert!(reader.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn the_kernel_remembers_what_exists_and_what_does_not() {
+        let mut timing = quick();
+        timing.kernel_memory = Duration::from_secs(60);
+        let mounted = Mounted::new(timing);
+        let check = || {
+            assert!(fs::metadata(mounted.path("playlists/Mix")).is_ok());
+            let other = fs::metadata(mounted.path("playlists/Other"));
+            assert_eq!(other.unwrap_err().kind(), ErrorKind::NotFound);
+        };
+        check();
+        let asked = mounted.setup.core.stats.get("getattr");
+        check();
+        assert_eq!(mounted.setup.core.stats.get("getattr"), asked);
+    }
+
+    #[test]
+    fn the_kernel_forgets_when_it_should() {
+        let mut timing = quick();
+        timing.kernel_missing_memory = Duration::ZERO;
+        let mounted = Mounted::new(timing);
+        let check = || {
+            assert!(fs::metadata(mounted.path("playlists/Mix")).is_ok());
+            assert!(fs::metadata(mounted.path("playlists/Other")).is_err());
+        };
+        check();
+        let asked = mounted.setup.core.stats.get("getattr");
+        check();
+        let folder = mounted.setup.core.stats.get("getattr") - asked;
+        // Two lookups and one look at the attributes, and then two lookups.
+        assert_eq!(folder, 5);
+    }
+
+    #[test]
+    fn a_track_survives_a_refresh() {
+        // The kernel finds the file by its number, so nothing loads its folder first.
+        for kernel_memory in [Duration::ZERO, Duration::from_secs(60)] {
+            let mut timing = quick();
+            timing.kernel_memory = kernel_memory;
+            let mounted = Mounted::new(timing);
+            let path = mounted.path("playlists/Mix/Artist - One.m4a");
+            let file = File::open(&path).unwrap();
+            mounted.setup.trigger(Trigger::Refresh);
+            assert!(!mounted.setup.core.load().unwrap());
+            assert!(file.metadata().unwrap().is_file());
+            assert_eq!(fs::read(&path).unwrap().len(), 5000);
+        }
+    }
+
+    #[test]
+    fn a_track_that_the_kernel_remembers_can_be_gone() {
+        let mut timing = quick();
+        timing.kernel_memory = Duration::from_secs(60);
+        let mounted = Mounted::new(timing);
+        let path = mounted.path("playlists/Mix/Artist - One.m4a");
+        assert!(fs::metadata(&path).is_ok());
+        let library = &mounted.setup.core.library;
+        library.mark_unavailable("a1", "/playlists/Mix/Artist - One.m4a", "gone");
+        assert!(fs::metadata(&path).is_ok());
+        assert_eq!(File::open(&path).unwrap_err().kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_name_that_is_not_text_is_missing() {
+        use std::os::unix::ffi::OsStrExt;
+        let mounted = Mounted::new(quick());
+        let path = mounted.path("playlists").join(OsStr::from_bytes(b"\xff"));
+        assert_eq!(fs::metadata(path).unwrap_err().kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_load_gives_an_error() {
+        let setup = setup(quick());
+        setup.youtube.set_ytdlp("PL1", &["ERROR: no".into()]);
+        let mounted = Mounted::with(setup);
+        let code = |error: std::io::Error| error.raw_os_error();
+        let expected = Some(nix::errno::Errno::EIO as i32);
+        let folder = fs::read_dir(mounted.path("playlists/Mix"));
+        assert_eq!(folder.err().and_then(code), expected);
+        let track = fs::metadata(mounted.path("playlists/Mix/Artist - One.m4a"));
+        assert_eq!(track.err().and_then(code), expected);
+    }
+
+    #[test]
+    fn a_track_that_dies_while_it_is_open_is_gone() {
+        let mounted = Mounted::new(quick());
+        let path = mounted.path("playlists/Mix/Artist - One.m4a");
+        let file = File::open(&path).unwrap();
+        let library = &mounted.setup.core.library;
+        library.mark_unavailable("a1", "/playlists/Mix/Artist - One.m4a", "gone");
+        let code = |error: std::io::Error| error.raw_os_error();
+        let expected = Some(nix::errno::Errno::ENOENT as i32);
+        assert_eq!(file.metadata().err().and_then(code), expected);
+        assert_eq!(file.read_at(&mut [0], 0).err().and_then(code), expected);
+        assert_eq!(File::open(&path).err().and_then(code), expected);
+    }
+
+    #[test]
+    fn nothing_can_be_changed() {
+        let mounted = Mounted::new(quick());
+        let track = mounted.path("playlists/Mix/Artist - One.m4a");
+        let read_only = Some(nix::errno::Errno::EROFS as i32);
+        assert_eq!(
+            fs::remove_file(&track).unwrap_err().raw_os_error(),
+            read_only
+        );
+        let written = fs::write(mounted.path("new"), "");
+        assert_eq!(written.unwrap_err().raw_os_error(), read_only);
+    }
+
+    #[test]
+    fn numbers_start_at_the_root_and_stay() {
+        let mut inodes = Inodes::new();
+        assert_eq!(inodes.number("/"), INodeNo(1));
+        assert_eq!(inodes.number("/a"), INodeNo(2));
+        assert_eq!(inodes.number("/b"), INodeNo(3));
+        assert_eq!(inodes.number("/a"), INodeNo(2));
+        assert_eq!(inodes.path(INodeNo(2)).as_deref(), Some("/a"));
+        assert_eq!(inodes.path(INodeNo(0)), None);
+        assert_eq!(inodes.path(INodeNo(4)), None);
+    }
+
+    #[test]
+    fn closed_handles_are_forgotten() {
+        let opened = Opened::new();
+        let mut opened = lock(&opened);
+        let (first, second) = (opened.add("a"), opened.add("b"));
+        assert_ne!(first, second);
+        assert_eq!(opened.remove(first).as_deref(), Some(&"a"));
+        assert_eq!(opened.get(first), None);
+        assert_eq!(opened.get(second).as_deref(), Some(&"b"));
+        assert_ne!(opened.add("c"), first);
+    }
+}

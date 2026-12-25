@@ -1,0 +1,362 @@
+//! The cache database.
+//!
+//! The file, table and key format are the ones the Python version wrote, so a saved library
+//! survives an upgrade, and going back to that version keeps working too.
+
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use log::warn;
+use md5::{Digest, Md5};
+use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::util::{lock, unix_now};
+
+/// Saved data older than this is fetched again.
+pub const MAX_AGE_SECONDS: f64 = 30.0 * 24.0 * 3600.0;
+
+const MAX_KEY_LENGTH: usize = 200;
+
+/// Rows the Python version derived from others. It rebuilds them when they are missing, but
+/// would trust them after this version changed what they describe. It also saved sizes by file
+/// name, which can come to mean another track; this version saves them by video ID.
+const REMOVE_DERIVED_ROWS: &str = "
+    DROP TABLE IF EXISTS hash_mappings;
+    DROP TABLE IF EXISTS refresh_tracker;
+    DELETE FROM cache_entries WHERE entry_type IS NOT NULL
+        OR key GLOB 'valid_dir:*' OR key GLOB 'exact_path:*' OR key GLOB 'path_valid:*'
+        OR key GLOB 'valid_files:*' OR key GLOB 'video_id:*' OR key GLOB 'duration:*'
+        OR (key GLOB 'filesize:*' AND instr(entry, '\"path\":') = 0);
+";
+
+pub struct Store {
+    connection: Mutex<Connection>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Row<T> {
+    data: T,
+    time: f64,
+    /// The key before it was shortened. Rows of the Python version have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+}
+
+/// A saved value and when it was saved, in seconds since 1970.
+#[derive(Debug, PartialEq)]
+pub struct Saved {
+    pub value: Value,
+    pub time: f64,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> rusqlite::Result<Self> {
+        let connection = Connection::open(path)?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        connection.pragma_update(None, "journal_mode", "WAL")?;
+        connection.pragma_update(None, "synchronous", "NORMAL")?;
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS cache_entries (
+                key TEXT PRIMARY KEY,
+                entry TEXT,
+                entry_type TEXT CHECK(entry_type IN ('file', 'directory')),
+                metadata TEXT
+            )",
+        )?;
+        connection.execute_batch(REMOVE_DERIVED_ROWS)?;
+        Ok(Self {
+            connection: Mutex::new(connection),
+        })
+    }
+
+    /// Reads a value unless it is missing, too old, or another key's.
+    pub fn get(&self, key: &str) -> Option<Saved> {
+        let entry = lock(&self.connection)
+            .prepare_cached("SELECT entry FROM cache_entries WHERE key = ?1")
+            .and_then(|mut query| query.query_row([short_key(key)], text).optional());
+        read(or_warn(entry, "read")?)
+            .filter(|(path, _)| path.as_ref().is_none_or(|path| path == key))
+            .map(|(_, saved)| saved)
+    }
+
+    /// Reads every usable value whose key starts with `prefix`, with the rest of that key.
+    /// Rows of the Python version give no key.
+    pub fn scan(&self, prefix: &str) -> Vec<(Option<String>, Value)> {
+        let connection = lock(&self.connection);
+        let entries = connection
+            .prepare_cached("SELECT entry FROM cache_entries WHERE substr(key, 1, ?2) = ?1")
+            .and_then(|mut query| {
+                query
+                    .query_map((prefix, prefix.chars().count() as i64), text)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            });
+        or_warn(entries, "read")
+            .into_iter()
+            .filter_map(read)
+            .map(|(path, saved)| {
+                let name = path.and_then(|path| Some(path.strip_prefix(prefix)?.to_owned()));
+                (name, saved.value)
+            })
+            .collect()
+    }
+
+    pub fn set(&self, key: &str, value: impl Serialize) {
+        let row = Row {
+            data: value,
+            time: unix_now(),
+            path: Some(key.to_owned()),
+        };
+        let written = serde_json::to_string(&row)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))
+            .and_then(|entry| {
+                lock(&self.connection).execute(
+                    "INSERT OR REPLACE INTO cache_entries (key, entry) VALUES (?1, ?2)",
+                    [short_key(key), entry],
+                )
+            });
+        or_warn(written, "write");
+    }
+
+    pub fn delete(&self, key: &str) {
+        let deleted = lock(&self.connection)
+            .execute("DELETE FROM cache_entries WHERE key = ?1", [short_key(key)]);
+        or_warn(deleted, "write");
+    }
+
+    pub fn clear(&self) {
+        or_warn(
+            lock(&self.connection).execute("DELETE FROM cache_entries", []),
+            "clear",
+        );
+    }
+}
+
+/// Counts the rows of each table that exists, without changing the file.
+pub fn table_sizes(path: &Path) -> rusqlite::Result<Vec<(String, i64)>> {
+    let connection = Connection::open(path)?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    let mut sizes = Vec::new();
+    for table in ["cache_entries", "hash_mappings", "refresh_tracker"] {
+        if connection.table_exists(None, table)? {
+            let count =
+                connection.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })?;
+            sizes.push((table.to_owned(), count));
+        }
+    }
+    Ok(sizes)
+}
+
+/// The cache only saves time, so a failing disk is logged and otherwise ignored.
+fn or_warn<T: Default>(result: rusqlite::Result<T>, action: &str) -> T {
+    result.unwrap_or_else(|error| {
+        warn!("Failed to {action} the cache database: {error}");
+        T::default()
+    })
+}
+
+fn text(row: &rusqlite::Row) -> rusqlite::Result<Option<String>> {
+    row.get(0)
+}
+
+fn read(entry: Option<String>) -> Option<(Option<String>, Saved)> {
+    let row: Row<Value> = serde_json::from_str(&entry?).ok()?;
+    let saved = Saved {
+        value: row.data,
+        time: row.time,
+    };
+    (unix_now() - row.time < MAX_AGE_SECONDS).then_some((row.path, saved))
+}
+
+fn short_key(key: &str) -> String {
+    let short = key.replace('/', "_").replace('\'', "''").replace(' ', "_");
+    if short.chars().count() <= MAX_KEY_LENGTH {
+        return short;
+    }
+    let start: String = short.chars().take(30).collect();
+    let digest = Md5::digest(key.as_bytes());
+    let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{start}_{digest}")
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use serde_json::json;
+
+    fn open() -> (tempfile::TempDir, Store) {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&folder.path().join("cache.db")).unwrap();
+        (folder, store)
+    }
+
+    fn insert(store: &Store, key: &str, entry: &str, kind: Option<&str>) {
+        lock(&store.connection)
+            .execute(
+                "INSERT INTO cache_entries (key, entry, entry_type) VALUES (?1, ?2, ?3)",
+                (key, entry, kind),
+            )
+            .unwrap();
+    }
+
+    fn keys(store: &Store) -> Vec<String> {
+        let connection = lock(&store.connection);
+        let mut query = connection
+            .prepare("SELECT key FROM cache_entries ORDER BY key")
+            .unwrap();
+        let rows = query.query_map([], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn values_survive_reopening() {
+        let (folder, store) = open();
+        store.set("/a_processed", json!([1, "ü"]));
+        store.set("gone", 1);
+        store.delete("gone");
+        drop(store);
+        let store = Store::open(&folder.path().join("cache.db")).unwrap();
+        let saved = store.get("/a_processed").unwrap();
+        assert_eq!(saved.value, json!([1, "ü"]));
+        assert!((unix_now() - saved.time).abs() < 60.0);
+        assert_eq!(store.get("gone"), None);
+        store.clear();
+        assert_eq!(store.get("/a_processed"), None);
+    }
+
+    #[test]
+    fn keys_match_the_python_version() {
+        assert_eq!(short_key("/playlists/It's me"), "_playlists_It''s_me");
+        let long = format!("/playlists/It's {}_processed", "long ".repeat(60).trim());
+        assert_eq!(
+            short_key(&long),
+            "_playlists_It''s_long_long_lon_e697c14d35a8d6bc174c69d8a73a04b3"
+        );
+        assert_eq!(short_key(&"é".repeat(200)), "é".repeat(200));
+        assert_eq!(short_key(&"é".repeat(201)).chars().count(), 63);
+    }
+
+    #[test]
+    fn keys_that_shorten_alike_do_not_share_a_value() {
+        let (_folder, store) = open();
+        store.set("/playlists/a b_processed", 1);
+        assert_eq!(store.get("/playlists/a_b_processed"), None);
+        assert_eq!(store.get("/playlists/a b_processed").unwrap().value, 1);
+    }
+
+    #[test]
+    fn old_and_broken_rows_are_misses() {
+        let (_folder, store) = open();
+        let now = unix_now();
+        insert(
+            &store,
+            "python",
+            &format!("{{\"data\": 5, \"time\": {now}}}"),
+            None,
+        );
+        let old = now - MAX_AGE_SECONDS - 1.0;
+        insert(
+            &store,
+            "old",
+            &format!("{{\"data\": 5, \"time\": {old}}}"),
+            None,
+        );
+        insert(&store, "broken", "{", None);
+        lock(&store.connection)
+            .execute("INSERT INTO cache_entries (key) VALUES ('empty')", [])
+            .unwrap();
+        assert_eq!(store.get("python").unwrap().value, 5);
+        for key in ["old", "broken", "empty"] {
+            assert_eq!(store.get(key), None);
+        }
+    }
+
+    #[test]
+    fn scan_returns_names_and_values_under_a_prefix() {
+        let (_folder, store) = open();
+        store.set("filesize:abc", 10);
+        store.set("filesizes", 11);
+        let entry = format!("{{\"data\": 12, \"time\": {}}}", unix_now());
+        insert(&store, "filesize:python", &entry, None);
+        let mut found = store.scan("filesize:");
+        found.sort_by_key(|(name, _)| name.clone());
+        assert_eq!(
+            found,
+            [(None, json!(12)), (Some("abc".to_owned()), json!(10))]
+        );
+    }
+
+    #[test]
+    fn opening_removes_what_the_python_version_derived() {
+        let (folder, store) = open();
+        for key in [
+            "valid_dir:_a",
+            "exact_path:_a",
+            "path_valid:_a",
+            "valid_files:_a",
+            "video_id:_a",
+            "duration:abc",
+            "filesize:_liked_songs_A_-_B.m4a",
+        ] {
+            insert(&store, key, "{}", None);
+        }
+        insert(&store, "_a_listing_with_attrs", "{}", Some("directory"));
+        for key in ["_a_processed", "unavailable:abc"] {
+            insert(&store, key, "{}", None);
+        }
+        store.set("filesize:abcdefghijk", 5);
+        lock(&store.connection)
+            .execute_batch("CREATE TABLE hash_mappings (a); CREATE TABLE refresh_tracker (a);")
+            .unwrap();
+        drop(store);
+        let path = folder.path().join("cache.db");
+        assert_eq!(table_sizes(&path).unwrap().len(), 3);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            keys(&store),
+            ["_a_processed", "filesize:abcdefghijk", "unavailable:abc"]
+        );
+        assert_eq!(
+            table_sizes(&path).unwrap(),
+            [("cache_entries".to_owned(), 3)]
+        );
+    }
+
+    #[test]
+    fn a_broken_database_is_a_miss_and_not_a_crash() {
+        let (folder, store) = open();
+        lock(&store.connection)
+            .execute_batch("DROP TABLE cache_entries")
+            .unwrap();
+        store.set("a", 1);
+        store.delete("a");
+        store.clear();
+        assert_eq!(store.get("a"), None);
+        assert!(store.scan("a").is_empty());
+        std::fs::write(folder.path().join("text"), "not a database file, just text").unwrap();
+        assert!(Store::open(&folder.path().join("text")).is_err());
+        assert!(table_sizes(&folder.path().join("text")).is_err());
+    }
+
+    #[test]
+    fn a_value_without_a_json_form_is_not_saved() {
+        let (_folder, store) = open();
+        store.set("a", std::collections::HashMap::from([((1, 2), 3)]));
+        assert_eq!(store.get("a"), None);
+    }
+
+    proptest! {
+        #[test]
+        fn short_keys_stay_short(key in "[ -~é/' ]{0,300}") {
+            let short = short_key(&key);
+            prop_assert!(short.chars().count() <= MAX_KEY_LENGTH);
+            prop_assert!(!short.contains([' ', '/']));
+        }
+    }
+}

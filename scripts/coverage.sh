@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Runs every test, and fails when a line or one side of a branch of the program never ran.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+# Branch coverage needs a nightly compiler. Pinned, because another one can count differently.
+toolchain=nightly-2026-09-20
+report=target/coverage.json
+only_program=(--branch --ignore-filename-regex '/tests/')
+mkdir -p target
+cargo "+$toolchain" llvm-cov --locked --branch --no-report
+cargo "+$toolchain" llvm-cov report "${only_program[@]}" --json --output-path "$report"
+status=0
+cargo "+$toolchain" llvm-cov report "${only_program[@]}" \
+    --fail-uncovered-lines 0 --show-missing-lines || status=$?
+# The totals above count each compiled copy of a function on its own, such as the one in the unit
+# tests and the one in the program. A line or branch side counts here when any copy ran it.
+cargo "+$toolchain" llvm-cov report "${only_program[@]}" --lcov |
+    awk -F '[:,]' '/^DA:/ { all++; ran += $3 > 0 } END { print "Lines: " ran " of " all " covered" }'
+jq -r --arg root "$PWD/" '
+    [.data[].files[] | (.filename | ltrimstr($root)) as $file | .branches[]
+        | {place: "\($file):\(.[0]):\(.[1])", yes: .[4], no: .[5]}]
+    | group_by(.place)
+    | map({place: .[0].place, yes: (map(.yes) | add), no: (map(.no) | add)})
+    | (map([.yes, .no][]) | "Branches: \(map(select(. > 0)) | length) of \(length) covered"),
+      (.[] | select(.yes == 0) | "\(.place): never true"),
+      (.[] | select(.no == 0) | "\(.place): never false")
+' "$report" | tee target/branches.txt
+if grep -q ': never ' target/branches.txt; then status=1; fi
+exit "$status"

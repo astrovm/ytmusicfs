@@ -1,0 +1,23 @@
+//! Mounts a YouTube Music library as a folder.
+
+// Lets coverage skip the tests themselves.
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+
+pub mod api;
+pub mod audio;
+pub mod cli;
+pub mod config;
+pub mod fs;
+pub mod fuse;
+pub mod library;
+pub mod logging;
+pub mod mount;
+pub mod reader;
+pub mod repair;
+pub mod stats;
+pub mod store;
+pub mod streams;
+pub mod system;
+pub mod tasks;
+pub mod util;
+pub mod ytdlp;

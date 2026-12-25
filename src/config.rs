@@ -1,0 +1,184 @@
+//! Where settings live, and how they are read and written.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use log::warn;
+use serde_json::{Map, Value};
+
+pub const MOUNT_POINT: &str = "last_mount_point";
+pub const BROWSER: &str = "last_browser";
+
+/// Settings and mount state, as JSON objects in the user's folders.
+pub struct Config {
+    pub cache_dir: PathBuf,
+    pub config_file: PathBuf,
+    mount_state_file: PathBuf,
+}
+
+pub fn default_cache_dir(home: &Path) -> PathBuf {
+    home.join(".cache/ytmusicfs")
+}
+
+pub fn log_file(home: &Path) -> PathBuf {
+    default_cache_dir(home).join("logs/ytmusicfs.log")
+}
+
+impl Config {
+    /// Creates the folders, so later reads and writes only touch files.
+    pub fn new(home: &Path, cache_dir: Option<PathBuf>) -> io::Result<Self> {
+        let cache_dir = cache_dir.unwrap_or_else(|| default_cache_dir(home));
+        let config_dir = home.join(".config/ytmusicfs");
+        std::fs::create_dir_all(&cache_dir)?;
+        std::fs::create_dir_all(&config_dir)?;
+        Ok(Self {
+            mount_state_file: cache_dir.join("mount.json"),
+            config_file: config_dir.join("config.json"),
+            cache_dir,
+        })
+    }
+
+    pub fn load(&self) -> Map<String, Value> {
+        load(&self.config_file)
+    }
+
+    pub fn save(&self, values: &Map<String, Value>) -> io::Result<()> {
+        save(&self.config_file, values)
+    }
+
+    pub fn load_mount(&self) -> Map<String, Value> {
+        load(&self.mount_state_file)
+    }
+
+    pub fn save_mount(&self, mount_point: &Path, browser: &str) -> io::Result<()> {
+        let mut values = Map::new();
+        values.insert("mount_point".into(), mount_point.to_string_lossy().into());
+        values.insert("browser".into(), browser.into());
+        values.insert("pid".into(), std::process::id().into());
+        save(&self.mount_state_file, &values)
+    }
+
+    pub fn clear_mount(&self) {
+        // Already gone is what we want.
+        let _removed = std::fs::remove_file(&self.mount_state_file);
+    }
+}
+
+/// A saved text setting, or `None` when it is missing or empty.
+pub fn text(values: &Map<String, Value>, key: &str) -> Option<String> {
+    let value = values.get(key)?.as_str()?;
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn load(path: &Path) -> Map<String, Value> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Map::new(),
+        Err(error) => {
+            warn!(
+                "Ignoring unreadable config file {}: {error}",
+                path.display()
+            );
+            return Map::new();
+        }
+    };
+    serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+        warn!("Ignoring invalid config file {}: {error}", path.display());
+        Map::new()
+    })
+}
+
+fn save(path: &Path, values: &Map<String, Value>) -> io::Result<()> {
+    let mut text = serde_json::to_string_pretty(values)?;
+    text.push('\n');
+    write_atomically(path, text.as_bytes())
+}
+
+/// Replaces a file in one step, so a reader never sees half of it.
+pub fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut pending = path.as_os_str().to_owned();
+    pending.push(".tmp");
+    std::fs::write(&pending, bytes)?;
+    std::fs::rename(&pending, path)
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn settings_round_trip_in_the_python_layout() {
+        let home = tempfile::tempdir().unwrap();
+        let config = Config::new(home.path(), None).unwrap();
+        assert_eq!(config.cache_dir, home.path().join(".cache/ytmusicfs"));
+        assert!(config.load().is_empty());
+
+        let mut values = Map::new();
+        values.insert(MOUNT_POINT.into(), json!("/music"));
+        values.insert(BROWSER.into(), json!("brave"));
+        config.save(&values).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.path().join(".config/ytmusicfs/config.json")).unwrap(),
+            "{\n  \"last_browser\": \"brave\",\n  \"last_mount_point\": \"/music\"\n}\n"
+        );
+        assert_eq!(text(&config.load(), BROWSER).as_deref(), Some("brave"));
+    }
+
+    #[test]
+    fn text_ignores_missing_empty_and_other_types() {
+        let values = json!({"empty": "", "number": 3});
+        let values = values.as_object().unwrap();
+        for key in ["missing", "empty", "number"] {
+            assert_eq!(text(values, key), None);
+        }
+    }
+
+    #[test]
+    fn unusable_files_count_as_empty() {
+        let home = tempfile::tempdir().unwrap();
+        let config = Config::new(home.path(), Some(home.path().join("cache"))).unwrap();
+        for content in ["[1]", "{oops", ""] {
+            std::fs::write(&config.config_file, content).unwrap();
+            assert!(config.load().is_empty());
+        }
+        std::fs::remove_file(&config.config_file).unwrap();
+        std::fs::create_dir(&config.config_file).unwrap();
+        assert!(config.load().is_empty());
+    }
+
+    #[test]
+    fn mount_state_is_saved_in_the_cache_dir_and_cleared() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("other");
+        let config = Config::new(home.path(), Some(cache.clone())).unwrap();
+        config.save_mount(Path::new("/music"), "firefox").unwrap();
+        assert!(cache.join("mount.json").exists());
+        let state = config.load_mount();
+        assert_eq!(state["mount_point"], "/music");
+        assert_eq!(state["browser"], "firefox");
+        assert_eq!(state["pid"], std::process::id());
+        config.clear_mount();
+        config.clear_mount();
+        assert!(config.load_mount().is_empty());
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_old_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("file");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::create_dir(folder.path().join("file.tmp")).unwrap();
+        assert!(write_atomically(&path, b"new").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+    }
+
+    #[test]
+    fn the_log_file_does_not_follow_a_custom_cache_dir() {
+        assert_eq!(
+            log_file(Path::new("/home/me")),
+            Path::new("/home/me/.cache/ytmusicfs/logs/ytmusicfs.log")
+        );
+    }
+}
