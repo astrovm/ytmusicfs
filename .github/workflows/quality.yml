@@ -39,6 +39,19 @@ jobs:
           scripts/mutants-post.test.sh
       - name: Tests
         run: cargo test --locked
+
+  # On its own, because the optimized build takes longer than all the checks above.
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Rust toolchain
+        run: rustup show
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
         run: |
           cargo build --locked --release
@@ -71,6 +84,7 @@ jobs:
     if: ${{ always() && github.event_name == 'pull_request' }}
     needs:
       - checks
+      - build
       - coverage
     runs-on: ubuntu-26.04
     timeout-minutes: 5
