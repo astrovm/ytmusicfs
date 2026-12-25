@@ -1,0 +1,1349 @@
+//! Audio on disk: finished tracks, pieces of others, and the downloads that finish them.
+//!
+//! `audio/ID.m4a` holds a track and `audio/ID.status` says how much to trust it:
+//! `complete:FORMAT`, or `downloading:FORMAT` while it only has the start.
+//! `ranges/FORMAT/ID/START-END.part` holds pieces read before there was a download.
+
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use log::{info, warn};
+
+use crate::config::write_atomically;
+use crate::stats::Stats;
+use crate::store::Store;
+use crate::tasks::Tasks;
+use crate::util::lock;
+use crate::ytdlp::Stream;
+
+const FETCH_ATTEMPTS: u32 = 3;
+/// Larger requests are slowed down by YouTube.
+const DOWNLOAD_STEP: u64 = 10 * 1024 * 1024;
+const BUFFER_SIZE: usize = 64 * 1024;
+const MIN_AUDIO_SIZE: usize = 100;
+/// Headers from `yt-dlp` that we set ourselves.
+const OWN_HEADERS: [&str; 4] = ["accept-encoding", "content-length", "host", "range"];
+/// Best first. Pieces of a better format are preferred.
+const FORMATS: [&str; 3] = ["141", "140", "139"];
+
+#[derive(Debug, PartialEq)]
+pub enum FetchError {
+    /// The URL is no longer accepted.
+    Expired,
+    /// Unmounting, or the cache was cleared.
+    Stopped,
+    Failed(String),
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Self::Expired => formatter.write_str("the stream URL expired"),
+            Self::Stopped => formatter.write_str("stopped"),
+            Self::Failed(reason) => formatter.write_str(reason),
+        }
+    }
+}
+
+impl From<io::Error> for FetchError {
+    fn from(error: io::Error) -> Self {
+        Self::Failed(error.to_string())
+    }
+}
+
+impl From<ureq::Error> for FetchError {
+    fn from(error: ureq::Error) -> Self {
+        Self::Failed(error.to_string())
+    }
+}
+
+/// A piece of a track that is on disk.
+#[derive(Clone, Debug, PartialEq)]
+struct Piece {
+    start: u64,
+    end: u64,
+    file: PathBuf,
+}
+
+/// The pieces of a track in one format.
+#[derive(Clone, Debug, PartialEq)]
+struct Pieces {
+    format: String,
+    pieces: Vec<Piece>,
+}
+
+#[derive(Clone, Debug)]
+struct Download {
+    /// Tells it from earlier ones of the same track, which end when the cache is cleared.
+    number: u64,
+    format: String,
+    written: u64,
+}
+
+#[derive(Default)]
+struct State {
+    /// The format of each finished track.
+    complete: HashMap<String, String>,
+    sizes: HashMap<String, u64>,
+    pieces: HashMap<String, Vec<Pieces>>,
+    downloads: HashMap<String, Download>,
+    last_download: u64,
+}
+
+impl State {
+    fn current_download(&mut self, id: &str, number: u64) -> Option<&mut Download> {
+        let download = self.downloads.get_mut(id);
+        download.filter(|download| download.number == number)
+    }
+}
+
+pub struct AudioCache {
+    folder: PathBuf,
+    store: Arc<Store>,
+    http: ureq::Agent,
+    tasks: Arc<Tasks>,
+    stats: Arc<Stats>,
+    retry_delay: Duration,
+    state: Mutex<State>,
+}
+
+impl AudioCache {
+    pub fn new(
+        folder: PathBuf,
+        store: Arc<Store>,
+        tasks: Arc<Tasks>,
+        stats: Arc<Stats>,
+        retry_delay: Duration,
+    ) -> Self {
+        let timeout = Some(Duration::from_secs(30));
+        let http = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .accept_encoding("identity")
+            .timeout_connect(timeout)
+            .timeout_recv_response(timeout)
+            .timeout_per_read(timeout);
+        let cache = Self {
+            folder,
+            store,
+            http: http.build().into(),
+            tasks,
+            stats,
+            retry_delay,
+            state: Mutex::default(),
+        };
+        cache.reload();
+        cache
+    }
+
+    /// Reads which tracks are finished and how large tracks are.
+    pub fn reload(&self) {
+        // Locked, so that a download that ends now is not forgotten.
+        let mut state = lock(&self.state);
+        let sizes = self.store.scan("filesize:").into_iter();
+        let mut sizes: HashMap<_, _> = sizes
+            .filter_map(|(id, size)| Some((id?, size.value.as_u64()?)))
+            .collect();
+        let mut complete = HashMap::new();
+        for file in files(&self.folder.join("audio")) {
+            let Some(id) = name_without(&file, ".status") else {
+                continue;
+            };
+            let (Some((Status::Complete, format)), Ok(audio)) =
+                (read_status(&file), std::fs::metadata(self.audio_file(&id)))
+            else {
+                continue;
+            };
+            let size = sizes.entry(id.clone()).or_insert(audio.len());
+            if audio.len() < *size {
+                // Its end never reached the disk, for example because the power went out.
+                warn!("The cached audio of {id} is cut off");
+                continue;
+            }
+            *size = audio.len();
+            complete.insert(id, format);
+        }
+        state.sizes = sizes;
+        state.complete = complete;
+    }
+
+    fn audio_file(&self, id: &str) -> PathBuf {
+        self.folder.join("audio").join(format!("{id}.m4a"))
+    }
+
+    fn status_file(&self, id: &str) -> PathBuf {
+        self.folder.join("audio").join(format!("{id}.status"))
+    }
+
+    fn pieces_folder(&self, id: &str, format: &str) -> PathBuf {
+        self.folder.join("ranges").join(format).join(id)
+    }
+
+    /// The exact size of a track, once YouTube has told us.
+    pub fn size(&self, id: &str) -> Option<u64> {
+        lock(&self.state).sizes.get(id).copied()
+    }
+
+    pub fn set_size(&self, id: &str, size: u64) {
+        let mut state = lock(&self.state);
+        // Someone can still stream it in another format, which has another size.
+        if !state.complete.contains_key(id) {
+            let known = state.sizes.insert(id.to_owned(), size);
+            drop(state);
+            self.save_size(id, known, size);
+        }
+    }
+
+    fn save_size(&self, id: &str, known: Option<u64>, size: u64) {
+        if known != Some(size) {
+            self.store.set(&format!("filesize:{id}"), size);
+        }
+    }
+
+    pub fn is_complete(&self, id: &str) -> bool {
+        lock(&self.state).complete.contains_key(id)
+    }
+
+    pub fn is_downloading(&self, id: &str) -> bool {
+        lock(&self.state).downloads.contains_key(id)
+    }
+
+    /// Opens a finished track.
+    pub fn open(&self, id: &str) -> Option<(File, String)> {
+        let format = lock(&self.state).complete.get(id).cloned()?;
+        match File::open(self.audio_file(id)) {
+            Ok(file) => Some((file, format)),
+            Err(error) => {
+                warn!("The cached audio of {id} is gone: {error}");
+                lock(&self.state).complete.remove(id);
+                None
+            }
+        }
+    }
+
+    /// Reads from the pieces of a track, or from a download in progress. Only one format is
+    /// used when `format` is given; otherwise the answer says which one it was.
+    pub fn read(
+        &self,
+        id: &str,
+        format: Option<&str>,
+        offset: u64,
+        size: usize,
+    ) -> Option<(Vec<u8>, String)> {
+        let end = offset + size as u64;
+        let accepts = |candidate: &str| format.is_none_or(|format| format == candidate);
+        let mut state = lock(&self.state);
+        if let Some(download) = state.downloads.get(id)
+            && accepts(&download.format)
+            && end <= download.written
+        {
+            let format = download.format.clone();
+            drop(state);
+            let data = read_at(&self.audio_file(id), offset, size)?;
+            return Some((data, format));
+        }
+        let known_size = state.sizes.get(id).copied();
+        let all = state
+            .pieces
+            .entry(id.to_owned())
+            .or_insert_with(|| self.find_pieces(id));
+        let (format, piece) = all
+            .iter()
+            .filter(|pieces| accepts(&pieces.format))
+            .flat_map(|pieces| {
+                pieces
+                    .pieces
+                    .iter()
+                    .map(move |piece| (&pieces.format, piece))
+            })
+            .find(|(_, piece)| {
+                let to_the_end = Some(piece.end) == known_size && offset < piece.end;
+                piece.start <= offset && (end <= piece.end || to_the_end)
+            })
+            .map(|(format, piece)| (format.clone(), piece.clone()))?;
+        drop(state);
+        let wanted = usize::try_from(end.min(piece.end) - offset).ok()?;
+        let data = read_at(&piece.file, offset - piece.start, wanted);
+        if data.is_none() {
+            // Someone deleted the files. Look again next time.
+            lock(&self.state).pieces.remove(id);
+        }
+        data.map(|data| (data, format))
+    }
+
+    fn find_pieces(&self, id: &str) -> Vec<Pieces> {
+        let mut found: Vec<Pieces> = FORMATS
+            .iter()
+            .map(|format| Pieces {
+                format: (*format).to_owned(),
+                pieces: files(&self.pieces_folder(id, format))
+                    .into_iter()
+                    .filter_map(parse_piece)
+                    .collect(),
+            })
+            .collect();
+        // The start of a track, left by a download that did not finish. It is only looked for
+        // when the track is not complete, whatever its status says.
+        if let (Some((_, format)), Ok(audio)) = (
+            read_status(&self.status_file(id)),
+            std::fs::metadata(self.audio_file(id)),
+        ) && let Some(pieces) = found.iter_mut().find(|pieces| pieces.format == format)
+        {
+            pieces.pieces.push(Piece {
+                start: 0,
+                end: audio.len(),
+                file: self.audio_file(id),
+            });
+        }
+        found
+    }
+
+    /// Keeps bytes that were streamed, for the next time they are read.
+    pub fn keep(&self, id: &str, format: &str, offset: u64, data: &[u8]) {
+        let end = offset + data.len() as u64;
+        let folder = self.pieces_folder(id, format);
+        let piece = Piece {
+            start: offset,
+            end,
+            file: folder.join(format!("{offset}-{end}.part")),
+        };
+        let mut state = lock(&self.state);
+        if state.downloads.contains_key(id) || state.complete.contains_key(id) {
+            return;
+        }
+        let all = state
+            .pieces
+            .entry(id.to_owned())
+            .or_insert_with(|| self.find_pieces(id));
+        let Some(pieces) = all.iter_mut().find(|pieces| pieces.format == format) else {
+            return;
+        };
+        if data.is_empty() || pieces.pieces.contains(&piece) {
+            return;
+        }
+        // Under the lock, so that a finishing download cannot delete the folder in between.
+        let written =
+            std::fs::create_dir_all(&folder).and_then(|()| write_atomically(&piece.file, data));
+        match written {
+            Ok(()) => {
+                pieces.pieces.push(piece);
+                self.stats.count("range_cache_writes");
+            }
+            Err(error) => warn!("Failed to cache a part of {id}: {error}"),
+        }
+    }
+
+    /// Forgets the pieces of a track, because its stream is now in another format.
+    pub fn drop_pieces(&self, id: &str) {
+        let mut state = lock(&self.state);
+        state.pieces.remove(id);
+        for format in FORMATS {
+            remove_folder(&self.pieces_folder(id, format));
+        }
+        if !state.downloads.contains_key(id) && !state.complete.contains_key(id) {
+            let _removed = std::fs::remove_file(self.status_file(id));
+            let _removed = std::fs::remove_file(self.audio_file(id));
+        }
+    }
+
+    /// Deletes all audio.
+    pub fn clear(&self) {
+        let mut state = lock(&self.state);
+        *state = State {
+            last_download: state.last_download,
+            ..State::default()
+        };
+        for name in ["audio", "ranges"] {
+            remove_folder(&self.folder.join(name));
+        }
+    }
+
+    /// Reads a part of a stream. Fewer bytes than asked mean that the track ends there. The
+    /// number is the size of the whole track, if the server says it.
+    pub fn fetch(
+        &self,
+        id: &str,
+        stream: &Stream,
+        offset: u64,
+        size: u64,
+    ) -> Result<(Vec<u8>, Option<u64>), FetchError> {
+        self.retry(id, || {
+            let (body, total) = self.request(id, stream, offset, size)?;
+            let Some(body) = body else {
+                self.stats.count("range_416_eof");
+                return Ok((Vec::new(), total));
+            };
+            let mut data = Vec::new();
+            body.take(size).read_to_end(&mut data)?;
+            let end = offset + data.len() as u64;
+            if total.is_some_and(|total| end < total.min(offset + size)) {
+                return Err(ended_early());
+            }
+            Ok((data, total))
+        })
+    }
+
+    /// Repeats an action that failed, waiting longer each time.
+    fn retry<T>(
+        &self,
+        id: &str,
+        mut action: impl FnMut() -> Result<T, FetchError>,
+    ) -> Result<T, FetchError> {
+        let mut attempt = 1;
+        loop {
+            match action() {
+                Err(FetchError::Failed(reason)) if attempt < FETCH_ATTEMPTS => {
+                    warn!("Failed to read {id} on attempt {attempt}: {reason}");
+                    if !self.tasks.sleep(self.retry_delay * attempt) {
+                        return Err(FetchError::Stopped);
+                    }
+                    attempt += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Asks for a part of a stream. No body means that the track ends before it. The number is
+    /// the size of the whole track, if the server says it.
+    fn request(
+        &self,
+        id: &str,
+        stream: &Stream,
+        offset: u64,
+        size: u64,
+    ) -> Result<(Option<ureq::BodyReader<'static>>, Option<u64>), FetchError> {
+        let mut request = self.http.get(&stream.url);
+        for (name, value) in &stream.headers {
+            if !OWN_HEADERS.contains(&name.to_lowercase().as_str()) {
+                request = request.header(name, value);
+            }
+        }
+        let range = format!("bytes={offset}-{}", offset + size - 1);
+        let response = request.header("Range", range).call()?;
+        let header = |name| response.headers().get(name)?.to_str().ok();
+        let range_total = header("Content-Range").and_then(|range| range.rsplit('/').next());
+        let status = response.status().as_u16();
+        let total = match status {
+            200 => header("Content-Length"),
+            206 | 416 => range_total,
+            403 | 410 => return Err(FetchError::Expired),
+            _ => return Err(FetchError::Failed(format!("HTTP {status}"))),
+        };
+        let total = total.and_then(|total| total.parse().ok());
+        if let Some(total) = total {
+            self.set_size(id, total);
+        }
+        if status == 416 {
+            return Ok((None, total));
+        }
+        let mut body = response.into_body().into_reader();
+        if status == 200 {
+            // The server ignored the range and starts from the beginning.
+            io::copy(&mut body.by_ref().take(offset), &mut io::sink())?;
+        }
+        Ok((Some(body), total))
+    }
+
+    /// Downloads the rest of a track, unless it is finished or someone else is at it.
+    pub fn download(&self, id: &str, stream: &Stream) -> Result<(), FetchError> {
+        let Some((number, pieces)) = self.claim(id, &stream.format) else {
+            return Ok(());
+        };
+        let result = self.download_file(id, stream, number, &pieces);
+        let mut state = lock(&self.state);
+        if state.current_download(id, number).is_none() {
+            return Err(FetchError::Stopped);
+        }
+        state.downloads.remove(id);
+        state.pieces.remove(id);
+        let size = result?;
+        std::fs::write(self.status_file(id), format!("complete:{}", stream.format))?;
+        state.complete.insert(id.to_owned(), stream.format.clone());
+        // Again, because a refresh can have forgotten it since the first answer.
+        let known = state.sizes.insert(id.to_owned(), size);
+        for format in FORMATS {
+            remove_folder(&self.pieces_folder(id, format));
+        }
+        drop(state);
+        self.save_size(id, known, size);
+        info!("Downloaded {id} ({size} bytes)");
+        Ok(())
+    }
+
+    fn claim(&self, id: &str, format: &str) -> Option<(u64, Vec<Piece>)> {
+        let mut state = lock(&self.state);
+        if state.complete.contains_key(id) || state.downloads.contains_key(id) {
+            return None;
+        }
+        let pieces = state.pieces.remove(id);
+        let pieces = pieces.unwrap_or_else(|| self.find_pieces(id));
+        state.last_download += 1;
+        let number = state.last_download;
+        let download = Download {
+            number,
+            format: format.to_owned(),
+            written: 0,
+        };
+        state.downloads.insert(id.to_owned(), download);
+        let same_format = pieces.into_iter().find(|pieces| pieces.format == format);
+        let pieces = same_format.map(|pieces| pieces.pieces).unwrap_or_default();
+        Some((number, pieces))
+    }
+
+    fn download_file(
+        &self,
+        id: &str,
+        stream: &Stream,
+        number: u64,
+        pieces: &[Piece],
+    ) -> Result<u64, FetchError> {
+        let path = self.audio_file(id);
+        std::fs::create_dir_all(self.folder.join("audio"))?;
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .read(true)
+            .open(&path)?;
+        let status = format!("downloading:{}", stream.format);
+        let ours =
+            read_status(&self.status_file(id)).is_some_and(|(_, format)| format == stream.format);
+        if !ours {
+            file.set_len(0)?;
+        }
+        std::fs::write(self.status_file(id), status)?;
+
+        let mut written = file.metadata()?.len();
+        // Start from what was already read, as far as it has no gaps.
+        while let Some(piece) = pieces
+            .iter()
+            .find(|piece| piece.start <= written && piece.end > written)
+        {
+            let size = usize::try_from(piece.end - written).unwrap_or(0);
+            let Some(data) = read_at(&piece.file, written - piece.start, size) else {
+                break;
+            };
+            file.write_all_at(&data, written)?;
+            written = piece.end;
+        }
+        self.retry(id, || {
+            let total = self.download_rest(id, stream, &file, &mut written, number)?;
+            if total.is_some_and(|total| total != written) || !is_audio(&file) {
+                // Continuing would only add to the bad bytes.
+                file.set_len(0)?;
+                written = 0;
+                return Err(FetchError::Failed("The download is damaged".into()));
+            }
+            // On disk before the status says so.
+            file.sync_all()?;
+            Ok(written)
+        })
+    }
+
+    /// Returns the size of the whole track, if the server says it.
+    fn download_rest(
+        &self,
+        id: &str,
+        stream: &Stream,
+        file: &File,
+        written: &mut u64,
+        number: u64,
+    ) -> Result<Option<u64>, FetchError> {
+        let mut buffer = vec![0; BUFFER_SIZE];
+        self.record_progress(id, *written, number)?;
+        loop {
+            let (body, total) = self.request(id, stream, *written, DOWNLOAD_STEP)?;
+            let Some(mut body) = body else {
+                return Ok(total);
+            };
+            let before = *written;
+            loop {
+                let count = body.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                // At its place, because an earlier attempt can have written a part of it.
+                file.write_all_at(&buffer[..count], *written)?;
+                *written += count as u64;
+                self.record_progress(id, *written, number)?;
+            }
+            let received = *written - before;
+            // Without a size, a short answer is the last one.
+            if total.map_or(received < DOWNLOAD_STEP, |total| total <= *written) {
+                return Ok(total);
+            }
+            if received == 0 {
+                return Err(ended_early());
+            }
+        }
+    }
+
+    /// Lets readers use what is written so far. Fails when the download should end.
+    fn record_progress(&self, id: &str, written: u64, number: u64) -> Result<(), FetchError> {
+        let mut state = lock(&self.state);
+        let download = state.current_download(id, number);
+        let download = download.filter(|_| !self.tasks.stopping());
+        download.ok_or(FetchError::Stopped)?.written = written;
+        Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Status {
+    Complete,
+    /// The file has the start of the track.
+    Partial,
+}
+
+/// Reads a status file. `None` means that nothing is known about the audio beside it.
+fn read_status(path: &Path) -> Option<(Status, String)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let (status, format) = text.trim().split_once(':')?;
+    let status = match status {
+        "complete" => Status::Complete,
+        "downloading" | "partial" | "interrupted" => Status::Partial,
+        _ => return None,
+    };
+    Some((status, format.to_owned()))
+}
+
+fn ended_early() -> FetchError {
+    FetchError::Failed("The stream ended early".into())
+}
+
+fn parse_piece(file: PathBuf) -> Option<Piece> {
+    let name = name_without(&file, ".part")?;
+    let (start, end) = name.split_once('-')?;
+    let (start, end) = (start.parse().ok()?, end.parse().ok()?);
+    (start < end).then_some(Piece { start, end, file })
+}
+
+fn name_without(path: &Path, extension: &str) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    name.strip_suffix(extension).map(str::to_owned)
+}
+
+fn files(folder: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    entries.map(|entry| entry.path()).collect()
+}
+
+fn remove_folder(path: &Path) {
+    match std::fs::remove_dir_all(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            warn!("Failed to delete {}: {error}", path.display());
+        }
+        _ => {}
+    }
+}
+
+/// Reads exactly `size` bytes, or nothing.
+fn read_at(path: &Path, offset: u64, size: usize) -> Option<Vec<u8>> {
+    let mut data = vec![0; size];
+    let read = File::open(path).and_then(|file| file.read_exact_at(&mut data, offset));
+    read.ok().map(|()| data)
+}
+
+/// Whether a file starts like an M4A file does.
+fn is_audio(file: &File) -> bool {
+    let mut start = [0; 4096];
+    let size = file.read_at(&mut start, 0).unwrap_or(0);
+    size >= MIN_AUDIO_SIZE && start[..size].windows(4).any(|window| window == b"ftyp")
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::logging::tests::logged;
+    use fake_youtube::{Answer, YouTube, audio, eventually};
+    use std::collections::HashSet;
+    use std::time::Instant;
+    use tempfile::TempDir;
+
+    const LONG: Duration = Duration::from_secs(20);
+
+    struct Setup {
+        youtube: YouTube,
+        folder: TempDir,
+        cache: Arc<AudioCache>,
+    }
+
+    fn open(folder: &TempDir) -> Arc<AudioCache> {
+        let store = Arc::new(Store::open(&folder.path().join("cache.db")).unwrap());
+        let (tasks, stats) = (Arc::default(), Arc::default());
+        let folder = folder.path().to_owned();
+        Arc::new(AudioCache::new(folder, store, tasks, stats, Duration::ZERO))
+    }
+
+    fn setup() -> Setup {
+        let folder = tempfile::tempdir().unwrap();
+        Setup {
+            youtube: YouTube::new(),
+            cache: open(&folder),
+            folder,
+        }
+    }
+
+    impl Setup {
+        fn stream(&self, format: &str) -> Stream {
+            Stream {
+                url: format!("{}/audio/a", self.youtube.origin),
+                format: format.into(),
+                headers: vec![
+                    ("User-Agent".into(), "Player".into()),
+                    ("RANGE".into(), "bytes=7-".into()),
+                    ("Accept-Encoding".into(), "gzip".into()),
+                ],
+            }
+        }
+
+        fn serve(&self, answers: Vec<Answer>) {
+            self.youtube.set_answers("/audio/a", answers);
+        }
+
+        fn ranges(&self) -> Vec<String> {
+            let requests = self.youtube.requests("/audio/a").into_iter();
+            requests
+                .map(|request| request.headers["range"].clone())
+                .collect()
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.folder.path().join(name)
+        }
+
+        fn write(&self, name: &str, data: &[u8]) {
+            let path = self.path(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, data).unwrap();
+        }
+
+        fn has(&self, data: &[u8], format: &str) {
+            assert_eq!(std::fs::read(self.path("audio/a.m4a")).unwrap(), data);
+            let status = std::fs::read_to_string(self.path("audio/a.status")).unwrap();
+            assert_eq!(status, format!("complete:{format}"));
+            assert!(self.cache.is_complete("a"));
+            assert_eq!(self.cache.size("a"), Some(data.len() as u64));
+            assert!(!self.path("ranges/141/a").exists());
+        }
+    }
+
+    #[test]
+    fn fetch_asks_for_a_part_with_the_headers_of_the_player() {
+        let setup = setup();
+        let data = audio(5000, 1);
+        setup.serve(vec![Answer::Audio(data.clone())]);
+        let fetch = |offset, size| setup.cache.fetch("a", &setup.stream("141"), offset, size);
+        assert_eq!(setup.cache.size("a"), None);
+        let part = |from: usize, to: usize| (data[from..to].to_vec(), Some(5000));
+        assert_eq!(fetch(100, 50).unwrap(), part(100, 150));
+        assert_eq!(setup.cache.size("a"), Some(5000));
+        assert_eq!(fetch(4990, 50).unwrap(), part(4990, 5000));
+        assert_eq!(fetch(5000, 50).unwrap(), part(0, 0));
+        assert_eq!(setup.cache.stats.get("range_416_eof"), 1);
+        assert_eq!(
+            setup.ranges(),
+            ["bytes=100-149", "bytes=4990-5039", "bytes=5000-5049"]
+        );
+        let request = &setup.youtube.requests("/audio/a")[0];
+        assert_eq!(request.headers["user-agent"], "Player");
+        assert_eq!(request.headers["accept-encoding"], "identity");
+        // Another run of the program knows the size too.
+        assert_eq!(open(&setup.folder).size("a"), Some(5000));
+    }
+
+    #[test]
+    fn fetch_handles_a_server_without_ranges() {
+        let setup = setup();
+        let data = audio(5000, 1);
+        setup.serve(vec![Answer::WholeAudio(data.clone())]);
+        let part = setup.cache.fetch("a", &setup.stream("141"), 100, 50);
+        assert_eq!(part.unwrap(), (data[100..150].to_vec(), Some(5000)));
+        assert_eq!(setup.cache.size("a"), Some(5000));
+        assert_eq!(open(&setup.folder).size("a"), Some(5000));
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_deleted_is_reported() {
+        let setup = setup();
+        assert!(logged(|| remove_folder(&setup.path("missing"))).is_empty());
+        setup.write("file", b"");
+        let file = setup.path("file");
+        let lines = logged(|| remove_folder(&file));
+        let expected = format!("Failed to delete {}: ", file.display());
+        assert!(lines[0].starts_with(&expected), "{lines:?}");
+    }
+
+    #[test]
+    fn a_repeated_request_waits_longer_each_time() {
+        let setup = setup();
+        let store = Arc::new(Store::open(&setup.path("other.db")).unwrap());
+        let (tasks, stats) = (Arc::default(), Arc::default());
+        let folder = setup.path("other");
+        let delay = Duration::from_millis(100);
+        let cache = AudioCache::new(folder, store, tasks, stats, delay);
+        setup.serve(vec![Answer::Error(500, String::new())]);
+        let start = Instant::now();
+        cache.fetch("a", &setup.stream("141"), 0, 10).unwrap_err();
+        assert!(start.elapsed() >= delay * 3);
+        assert!(start.elapsed() < delay * 30);
+    }
+
+    #[test]
+    fn every_download_has_its_own_number() {
+        let setup = setup();
+        let claim = |id: &str| setup.cache.claim(id, "141").unwrap().0;
+        let first = claim("a");
+        // The first one may still run, and must notice that it is not wanted anymore.
+        setup.cache.clear();
+        let numbers = HashSet::from([first, claim("a"), claim("b")]);
+        assert_eq!(numbers.len(), 3);
+    }
+
+    #[test]
+    fn fetch_repeats_what_failed_and_reports_what_cannot_work() {
+        let setup = setup();
+        let data = audio(5000, 1);
+        let fetch = |answers| {
+            let asked = setup.ranges().len();
+            setup.serve(answers);
+            let result = setup.cache.fetch("a", &setup.stream("141"), 0, 1000);
+            (result, setup.ranges().len() - asked)
+        };
+        let error = |status| Answer::Error(status, String::new());
+        let good = || Answer::Audio(data.clone());
+        let expected = || Ok((data[..1000].to_vec(), Some(5000)));
+        assert_eq!(
+            fetch(vec![error(500), Answer::Nothing, good()]),
+            (expected(), 3)
+        );
+        let cut = Answer::CutAudio(data.clone(), 10);
+        assert_eq!(fetch(vec![cut, good()]), (expected(), 2));
+        let failed = FetchError::Failed("HTTP 500".into());
+        assert_eq!(fetch(vec![error(500)]), (Err(failed), 3));
+        assert_eq!(fetch(vec![error(403)]), (Err(FetchError::Expired), 1));
+        assert_eq!(fetch(vec![error(410)]), (Err(FetchError::Expired), 1));
+        assert!(setup.cache.tasks.stop(LONG));
+        assert_eq!(fetch(vec![error(500)]), (Err(FetchError::Stopped), 1));
+    }
+
+    #[test]
+    fn errors_have_a_text() {
+        assert_eq!(FetchError::Expired.to_string(), "the stream URL expired");
+        assert_eq!(FetchError::Stopped.to_string(), "stopped");
+        assert_eq!(
+            FetchError::from(io::Error::other("full")).to_string(),
+            "full"
+        );
+    }
+
+    #[test]
+    fn a_download_is_kept() {
+        let setup = setup();
+        // More than one request can carry.
+        let data = audio(usize::try_from(DOWNLOAD_STEP).unwrap() + 1000, 1);
+        setup.serve(vec![Answer::Audio(data.clone())]);
+        assert!(setup.cache.open("a").is_none());
+        setup.cache.download("a", &setup.stream("141")).unwrap();
+        setup.has(&data, "141");
+        assert_eq!(
+            setup.ranges(),
+            ["bytes=0-10485759", "bytes=10485760-20971519"]
+        );
+        let (_, format) = setup.cache.open("a").unwrap();
+        assert_eq!(format, "141");
+        // Once is enough.
+        setup.cache.download("a", &setup.stream("141")).unwrap();
+        assert_eq!(setup.ranges().len(), 2);
+
+        let again = open(&setup.folder);
+        assert!(again.is_complete("a"));
+        std::fs::remove_file(setup.path("audio/a.m4a")).unwrap();
+        assert!(again.open("a").is_none());
+        assert!(!again.is_complete("a"));
+        assert!(!open(&setup.folder).is_complete("a"));
+    }
+
+    #[test]
+    fn a_download_starts_from_what_is_on_disk() {
+        let data = audio(5000, 1);
+        let ask = |status: &str, start: &[u8]| {
+            let setup = setup();
+            setup.write("audio/a.m4a", start);
+            setup.write("audio/a.status", status.as_bytes());
+            setup.serve(vec![Answer::Audio(data.clone())]);
+            setup.cache.download("a", &setup.stream("141")).unwrap();
+            setup.has(&data, "141");
+            setup.ranges()[0].clone()
+        };
+        for status in ["downloading:141", "partial:141", "interrupted:141\n"] {
+            assert_eq!(ask(status, &data[..1000]), "bytes=1000-10486759");
+        }
+        for status in ["downloading:140", "failed", "failed:141", ""] {
+            assert_eq!(ask(status, &data[..1000]), "bytes=0-10485759");
+        }
+    }
+
+    #[test]
+    fn a_download_uses_the_pieces_that_were_streamed() {
+        let setup = setup();
+        let data = audio(5000, 1);
+        setup.cache.keep("a", "141", 0, &data[..1000]);
+        setup.cache.keep("a", "141", 900, &data[900..2000]);
+        // After a gap.
+        setup.cache.keep("a", "141", 2001, &data[2001..3000]);
+        setup.cache.keep("a", "140", 2000, b"another format");
+        setup.serve(vec![Answer::Audio(data.clone())]);
+        setup.cache.download("a", &setup.stream("141")).unwrap();
+        setup.has(&data, "141");
+        assert!(!setup.path("ranges/140/a").exists());
+        assert_eq!(setup.ranges(), ["bytes=2000-10487759"]);
+    }
+
+    #[test]
+    fn a_download_survives_pieces_that_disappeared() {
+        let setup = setup();
+        let data = audio(5000, 1);
+        setup.cache.keep("a", "141", 0, &data[..1000]);
+        std::fs::remove_dir_all(setup.path("ranges")).unwrap();
+        setup.serve(vec![Answer::Audio(data.clone())]);
+        setup.cache.download("a", &setup.stream("141")).unwrap();
+        setup.has(&data, "141");
+    }
+
+    #[test]
+    fn a_whole_track_on_disk_only_needs_its_size() {
+        let setup = setup();
+        let data = audio(5000, 1);
+        setup.cache.keep("a", "141", 0, &data);
+        setup.serve(vec![Answer::Audio(data.clone())]);
+        setup.cache.download("a", &setup.stream("141")).unwrap();
+        setup.has(&data, "141");
+        assert_eq!(setup.ranges(), ["bytes=5000-10490759"]);
+    }
+
+    #[test]
+    fn a_download_continues_after_a_cut() {
+        let setup = setup();
+        let data = audio(5000, 1);
+        setup.serve(vec![
+            Answer::CutAudio(data.clone(), 1000),
+            Answer::ShortAudio(data.clone(), 500),
+            Answer::Audio(data.clone()),
+        ]);
+        setup.cache.download("a", &setup.stream("141")).unwrap();
+        setup.has(&data, "141");
+        let ranges = setup.ranges();
+        assert_eq!(ranges.len(), 3);
+        // Nothing that arrived is asked for again.
+        assert_eq!(ranges[1], "bytes=1000-10486759");
+        assert_eq!(ranges[2], "bytes=1500-10487259");
+    }
+
+    #[test]
+    fn a_track_that_lost_its_end_gets_it_back() {
+        let setup = setup();
+        let data = audio(5000, 1);
+        setup.write("audio/a.m4a", &data[..3000]);
+        setup.write("audio/a.status", b"complete:141");
+        setup.cache.store.set("filesize:a", 5000);
+        setup.cache.reload();
+        let read = setup.cache.read("a", None, 1000, 2000);
+        assert_eq!(read, Some((data[1000..3000].to_vec(), "141".into())));
+        setup.serve(vec![Answer::Audio(data.clone())]);
+        setup.cache.download("a", &setup.stream("141")).unwrap();
+        setup.has(&data, "141");
+        assert_eq!(setup.ranges(), ["bytes=3000-10488759"]);
+    }
+
+    #[test]
+    fn a_refresh_does_not_cut_a_download() {
+        let setup = setup();
+        let data = audio(15_000_000, 1);
+        setup.serve(vec![Answer::Audio(data.clone())]);
+        let (cache, stream) = (Arc::clone(&setup.cache), setup.stream("141"));
+        let download = std::thread::spawn(move || cache.download("a", &stream));
+        while !download.is_finished() {
+            setup.cache.store.clear();
+            setup.cache.reload();
+        }
+        download.join().unwrap().unwrap();
+        setup.has(&data, "141");
+        // Saved too, whatever the refresh deleted.
+        setup.cache.reload();
+        assert_eq!(setup.cache.size("a"), Some(15_000_000));
+    }
+
+    #[test]
+    fn a_download_without_a_known_size_can_have_several_steps() {
+        let setup = setup();
+        // A full answer does not say whether there is more.
+        let data = audio(usize::try_from(DOWNLOAD_STEP).unwrap(), 1);
+        setup.serve(vec![Answer::UnsizedAudio(data.clone())]);
+        setup.cache.download("a", &setup.stream("141")).unwrap();
+        setup.has(&data, "141");
+        assert_eq!(setup.ranges().len(), 2);
+    }
+
+    #[test]
+    fn a_download_writes_over_what_a_failed_write_left() {
+        let setup = setup();
+        let data = audio(5000, 1);
+        setup.serve(vec![Answer::Audio(data.clone())]);
+        let (number, _) = setup.cache.claim("a", "141").unwrap();
+        // The first 1000 bytes were counted, and then the disk was full after 200 more.
+        setup.write("part", &data[..1200]);
+        let mut options = OpenOptions::new();
+        let file = options.read(true).write(true).open(setup.path("part"));
+        let file = file.unwrap();
+        let mut written = 1000;
+        let stream = setup.stream("141");
+        let rest = setup
+            .cache
+            .download_rest("a", &stream, &file, &mut written, number);
+        assert_eq!((rest, written), (Ok(Some(5000)), 5000));
+        assert!(std::fs::read(setup.path("part")).unwrap() == data);
+    }
+
+    #[test]
+    fn a_finished_track_keeps_its_size() {
+        let setup = setup();
+        let data = audio(5000, 1);
+        setup.serve(vec![Answer::Audio(data.clone())]);
+        setup.cache.download("a", &setup.stream("141")).unwrap();
+        // Someone who started earlier still streams the smaller format.
+        setup.serve(vec![Answer::Audio(audio(3000, 2))]);
+        setup
+            .cache
+            .fetch("a", &setup.stream("140"), 0, 100)
+            .unwrap();
+        setup.has(&data, "141");
+        assert_eq!(open(&setup.folder).size("a"), Some(5000));
+    }
+
+    #[test]
+    fn an_answer_that_ends_early_is_not_the_end_of_the_track() {
+        let setup = setup();
+        let data = audio(5000, 1);
+        let short = |size| Answer::ShortAudio(data.clone(), size);
+        setup.serve(vec![short(0), short(99), short(100)]);
+        let fetch = |offset, size| setup.cache.fetch("a", &setup.stream("141"), offset, size);
+        let part = |from: usize, to: usize| (data[from..to].to_vec(), Some(5000));
+        assert_eq!(fetch(1000, 100).unwrap(), part(1000, 1100));
+        assert_eq!(setup.ranges().len(), 3);
+        assert_eq!(fetch(4950, 100).unwrap(), part(4950, 5000));
+        assert_eq!(setup.ranges().len(), 4);
+        setup.serve(vec![short(0)]);
+        assert_eq!(fetch(1000, 100), Err(ended_early()));
+    }
+
+    #[test]
+    fn a_damaged_download_starts_over() {
+        let setup = setup();
+        let data = audio(5000, 1);
+        // Too long, so it cannot be this track.
+        setup.write("audio/a.m4a", &audio(6000, 2));
+        setup.write("audio/a.status", b"downloading:141");
+        setup.serve(vec![Answer::Audio(data.clone())]);
+        setup.cache.download("a", &setup.stream("141")).unwrap();
+        setup.has(&data, "141");
+        assert_eq!(setup.ranges(), ["bytes=6000-10491759", "bytes=0-10485759"]);
+    }
+
+    #[test]
+    fn a_page_is_not_audio() {
+        let setup = setup();
+        setup.serve(vec![Answer::Audio(vec![b'x'; 5000])]);
+        let result = setup.cache.download("a", &setup.stream("141"));
+        let error = FetchError::Failed("The download is damaged".into());
+        assert_eq!(result, Err(error));
+        assert!(!setup.cache.is_complete("a"));
+        assert_eq!(setup.ranges().len(), 3);
+        // Another try is allowed, and nothing bad is left.
+        setup.serve(vec![Answer::Audio(audio(5000, 1))]);
+        setup.cache.download("a", &setup.stream("141")).unwrap();
+        setup.has(&audio(5000, 1), "141");
+    }
+
+    #[test]
+    fn audio_has_a_minimum_size_and_a_mark_near_the_start() {
+        let check = |data: &[u8]| {
+            let file = tempfile::tempfile().unwrap();
+            file.write_all_at(data, 0).unwrap();
+            is_audio(&file)
+        };
+        assert!(check(&audio(100, 1)));
+        assert!(!check(&audio(99, 1)));
+        assert!(!check(b""));
+        let at = |position: usize| {
+            let mut data = vec![0; 5000];
+            data[position..position + 4].copy_from_slice(b"ftyp");
+            check(&data)
+        };
+        assert!(at(4092));
+        assert!(!at(4093));
+    }
+
+    #[test]
+    fn an_answer_without_progress_is_a_failure() {
+        let setup = setup();
+        setup.serve(vec![Answer::ShortAudio(audio(5000, 1), 0)]);
+        let result = setup.cache.download("a", &setup.stream("141"));
+        assert_eq!(
+            result,
+            Err(FetchError::Failed("The stream ended early".into()))
+        );
+        assert_eq!(setup.ranges().len(), 3);
+    }
+
+    #[test]
+    fn a_failed_download_can_be_read_and_continued() {
+        let setup = setup();
+        let data = audio(5000, 1);
+        let refused = Answer::Error(403, String::new());
+        setup.serve(vec![Answer::ShortAudio(data.clone(), 1000), refused]);
+        let result = setup.cache.download("a", &setup.stream("141"));
+        assert_eq!(result, Err(FetchError::Expired));
+        for cache in [&setup.cache, &open(&setup.folder)] {
+            let read = cache.read("a", None, 200, 300);
+            assert_eq!(read, Some((data[200..500].to_vec(), "141".into())));
+            assert_eq!(cache.read("a", None, 900, 200), None);
+        }
+    }
+
+    #[test]
+    fn a_download_can_be_read_while_it_runs() {
+        let setup = setup();
+        let data = audio(usize::try_from(DOWNLOAD_STEP).unwrap() * 3, 1);
+        setup.serve(vec![Answer::Audio(data.clone())]);
+        let wait = |cache: &AudioCache, format: Option<&str>| {
+            eventually("the start of the track", || {
+                cache.read("a", format, 0, 1000).is_some()
+            });
+        };
+        let (cache, stream) = (Arc::clone(&setup.cache), setup.stream("141"));
+        let step = usize::try_from(DOWNLOAD_STEP).unwrap();
+        setup.youtube.hold_audio(Some(step));
+        let thread = std::thread::spawn(move || cache.download("a", &stream));
+        wait(&setup.cache, Some("141"));
+        assert!(!setup.cache.is_complete("a"));
+        let read = |format, offset, size| setup.cache.read("a", format, offset, size);
+        assert_eq!(
+            read(None, 100, 50),
+            Some((data[100..150].to_vec(), "141".into()))
+        );
+        assert_eq!(read(Some("140"), 100, 50), None);
+        assert_eq!(read(None, data.len() as u64 - 50, 50), None);
+        // What was read once must not hide what came later.
+        setup.youtube.hold_audio(Some(2 * step));
+        eventually("the second part", || {
+            read(None, DOWNLOAD_STEP + 100, 50).is_some()
+        });
+        assert!(!setup.cache.is_complete("a"));
+        // A second download leaves the first alone, and streamed bytes are not needed.
+        setup.cache.download("a", &setup.stream("141")).unwrap();
+        setup.cache.keep("a", "141", 0, b"streamed");
+        assert!(!setup.path("ranges").exists());
+        setup.cache.drop_pieces("a");
+        setup.youtube.hold_audio(None);
+        thread.join().unwrap().unwrap();
+        setup.has(&data, "141");
+    }
+
+    #[test]
+    fn clearing_the_cache_ends_downloads() {
+        let setup = setup();
+        setup.write("ranges/141/b/0-3.part", b"abc");
+        let step = usize::try_from(DOWNLOAD_STEP).unwrap();
+        setup.serve(vec![Answer::Audio(audio(step * 2, 1))]);
+        setup.youtube.hold_audio(Some(step));
+        let (cache, stream) = (Arc::clone(&setup.cache), setup.stream("141"));
+        let thread = std::thread::spawn(move || cache.download("a", &stream));
+        eventually("the start of the track", || {
+            setup.cache.read("a", None, 0, 1000).is_some()
+        });
+        setup.cache.clear();
+        setup.youtube.hold_audio(None);
+        assert_eq!(thread.join().unwrap(), Err(FetchError::Stopped));
+        assert!(!setup.cache.is_complete("a"));
+        assert!(!setup.path("audio").exists());
+        assert!(!setup.path("ranges").exists());
+    }
+
+    #[test]
+    fn stopping_ends_downloads() {
+        let setup = setup();
+        setup.serve(vec![Answer::Audio(audio(5000, 1))]);
+        assert!(setup.cache.tasks.stop(LONG));
+        let result = setup.cache.download("a", &setup.stream("141"));
+        assert_eq!(result, Err(FetchError::Stopped));
+        assert!(setup.ranges().is_empty());
+    }
+
+    #[test]
+    fn pieces_answer_reads_inside_them() {
+        let setup = setup();
+        let data = audio(5000, 1);
+        setup.cache.keep("a", "141", 1000, &data[1000..2000]);
+        let read = |format, offset: usize, size| {
+            let read = setup.cache.read("a", format, offset as u64, size);
+            read.map(|(read, format)| {
+                assert_eq!(read, data[offset..offset + read.len()]);
+                (read.len(), format)
+            })
+        };
+        let whole = |size| Some((size, "141".to_owned()));
+        assert_eq!(read(None, 1000, 1000), whole(1000));
+        assert_eq!(read(Some("141"), 1500, 500), whole(500));
+        assert_eq!(read(Some("140"), 1500, 500), None);
+        assert_eq!(read(None, 999, 10), None);
+        assert_eq!(read(None, 1500, 501), None);
+        // Unless the track ends there.
+        setup.cache.set_size("a", 2000);
+        assert_eq!(read(None, 1500, 501), whole(500));
+        assert_eq!(read(None, 2000, 10), None);
+        let names = files(&setup.path("ranges/141/a"));
+        assert_eq!(names, [setup.path("ranges/141/a/1000-2000.part")]);
+    }
+
+    #[test]
+    fn a_piece_is_kept_once() {
+        let setup = setup();
+        for _ in 0..2 {
+            setup.cache.keep("a", "141", 0, b"abc");
+        }
+        setup.cache.keep("a", "141", 3, b"");
+        setup.cache.keep("a", "251", 0, b"abc");
+        assert_eq!(setup.cache.stats.get("range_cache_writes"), 1);
+        assert!(!setup.path("ranges/251").exists());
+    }
+
+    #[test]
+    fn a_full_disk_does_not_stop_the_music() {
+        let setup = setup();
+        setup.write("ranges", b"a file where a folder should be");
+        setup.cache.keep("a", "141", 0, b"abc");
+        assert_eq!(setup.cache.read("a", None, 0, 3), None);
+        assert_eq!(setup.cache.stats.get("range_cache_writes"), 0);
+    }
+
+    #[test]
+    fn a_size_that_nobody_tells_is_found_by_reading() {
+        let setup = setup();
+        let data = audio(5000, 1);
+        setup.serve(vec![Answer::UnsizedAudio(data.clone())]);
+        let part = setup.cache.fetch("a", &setup.stream("141"), 100, 50);
+        assert_eq!(part.unwrap(), (data[100..150].to_vec(), None));
+        assert_eq!(setup.cache.size("a"), None);
+        setup.cache.download("a", &setup.stream("141")).unwrap();
+        assert!(std::fs::read(setup.path("audio/a.m4a")).unwrap() == data);
+        assert!(setup.cache.is_complete("a"));
+    }
+
+    #[test]
+    fn a_part_in_an_unknown_format_is_ignored() {
+        let setup = setup();
+        setup.write("audio/a.m4a", b"abc");
+        setup.write("audio/a.status", b"partial:251");
+        assert_eq!(setup.cache.read("a", None, 0, 3), None);
+    }
+
+    #[test]
+    fn what_cannot_be_deleted_is_left_alone() {
+        let setup = setup();
+        setup.write("ranges", b"a file where a folder should be");
+        setup.cache.clear();
+        assert!(setup.path("ranges").exists());
+    }
+
+    #[test]
+    fn deleted_pieces_are_noticed() {
+        let setup = setup();
+        setup.cache.keep("a", "141", 0, b"abc");
+        let file = setup.path("ranges/141/a/0-3.part");
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(setup.cache.read("a", None, 0, 3), None);
+        setup.write("ranges/141/a/0-3.part", b"abc");
+        assert!(setup.cache.read("a", None, 0, 3).is_some());
+    }
+
+    #[test]
+    fn pieces_of_another_format_can_be_dropped() {
+        let setup = setup();
+        setup.write("ranges/140/a/0-3.part", b"abc");
+        setup.write("audio/a.m4a", b"abc");
+        setup.write("audio/a.status", b"partial:140");
+        assert!(setup.cache.read("a", None, 0, 3).is_some());
+        setup.cache.drop_pieces("a");
+        assert_eq!(setup.cache.read("a", None, 0, 3), None);
+        assert!(!setup.path("ranges/140/a").exists());
+        assert!(files(&setup.path("audio")).is_empty());
+
+        // A finished track stays.
+        setup.write("audio/b.m4a", b"abc");
+        setup.write("audio/b.status", b"complete:140");
+        setup.cache.reload();
+        setup.cache.drop_pieces("b");
+        assert!(setup.cache.open("b").is_some());
+        // Nothing to keep for a finished track.
+        setup.cache.keep("b", "140", 0, b"abc");
+        assert_eq!(setup.cache.stats.get("range_cache_writes"), 0);
+    }
+
+    #[test]
+    fn reload_trusts_complete_files_only() {
+        let setup = setup();
+        for (id, status) in [
+            ("good", "complete:141"),
+            ("new", "complete:141"),
+            ("longer", "complete:141"),
+            ("cut", "complete:141"),
+            ("half", "downloading:141"),
+            ("odd", "complete"),
+        ] {
+            setup.write(&format!("audio/{id}.m4a"), b"audio");
+            setup.write(&format!("audio/{id}.status"), status.as_bytes());
+        }
+        setup.write("audio/gone.status", b"complete:141");
+        setup.cache.store.set("filesize:good", 5);
+        setup.cache.store.set("filesize:longer", 4);
+        setup.cache.store.set("filesize:cut", 6);
+        setup.cache.store.set("filesize:other", 7);
+        setup.cache.reload();
+        let complete = |id: &&str| setup.cache.is_complete(id);
+        let all = ["good", "new", "longer", "cut", "half", "odd", "gone"];
+        let trusted: Vec<_> = all.into_iter().filter(complete).collect();
+        assert_eq!(trusted, ["good", "new", "longer"]);
+        for id in trusted {
+            assert_eq!(setup.cache.size(id), Some(5));
+        }
+        assert_eq!(setup.cache.size("cut"), Some(6));
+        assert_eq!(setup.cache.size("other"), Some(7));
+        assert_eq!(setup.cache.size("half"), None);
+    }
+
+    #[test]
+    fn piece_names_say_what_they_hold() {
+        let parse = |name: &str| {
+            let piece = parse_piece(Path::new("/x").join(name))?;
+            Some((piece.start, piece.end))
+        };
+        assert_eq!(parse("0-10.part"), Some((0, 10)));
+        for bad in [
+            "10-10.part",
+            "11-10.part",
+            "0-10.tmp",
+            "0.part",
+            "a-10.part",
+            "0-b.part",
+        ] {
+            assert_eq!(parse(bad), None, "{bad}");
+        }
+    }
+}

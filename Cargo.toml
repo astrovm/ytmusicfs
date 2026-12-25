@@ -1,0 +1,69 @@
+[workspace]
+members = ["tests/fake-youtube"]
+
+[package]
+name = "ytmusicfs"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Mount your YouTube Music library as a folder"
+license = "MIT"
+repository = "https://github.com/astrovm/ytmusicfs"
+readme = "README.md"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+fuser = "0.23.0"
+jiff = "1.1.1"
+log = "0.4.35"
+md-5 = "0.11.0"
+nix = { version = "0.32.0", features = ["fs", "process", "signal", "user"] }
+regex = "1.13.2"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha1 = "0.11.0"
+signal-hook = "0.4.6"
+tempfile = "3.27.0"
+unicode-normalization = "0.1.26"
+ureq = "3.6.0"
+
+[dev-dependencies]
+fake-youtube = { path = "tests/fake-youtube" }
+nix = { version = "0.32.0", features = ["dir"] }
+proptest = "1.12.0"
+
+[[bin]]
+name = "ytmusicfs"
+path = "src/main.rs"
+# It has none, and building an empty test program takes as long as a real one.
+test = false
+
+[[test]]
+name = "program"
+harness = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage_nightly)"] }
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+
+# For cargo-mutants, which builds the program hundreds of times.
+[profile.mutants]
+inherits = "test"
+debug = "none"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = "symbols"

@@ -1,0 +1,1684 @@
+//! The `ytmusicfs` command.
+
+use std::ffi::OsString;
+use std::fmt::Display;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command as Process, ExitCode, Stdio};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
+use log::{error, info};
+use serde_json::{Value, json};
+
+use crate::config::{self, BROWSER, Config, MOUNT_POINT};
+use crate::fs::{Core, Settings, Timing, Trigger, VERSION};
+use crate::mount::{SignalWatch, leave_terminal};
+use crate::repair::Plan;
+use crate::{logging, store, system};
+
+const JS_RUNTIMES: [&str; 4] = ["node", "bun", "deno", "qjs"];
+const MOUNT_HINT: &str = "ytmusicfs mount --mount-point ~/Music/ytmusic --browser brave";
+/// A background mount prints this once it works. The command that started it then ends.
+const READY: &str = "ytmusicfs: ready";
+
+/// The computer a command runs on. Tests use a pretend one.
+#[derive(Clone, Debug)]
+pub struct Host {
+    pub home: PathBuf,
+    pub current_dir: PathBuf,
+    /// Where programs are looked up.
+    pub path: OsString,
+    pub mountinfo: PathBuf,
+    /// The address of YouTube Music.
+    pub origin: String,
+    pub timing: Timing,
+}
+
+/// Where a command reads answers and prints results.
+pub struct Terminal<'a> {
+    pub input: &'a mut dyn BufRead,
+    pub output: &'a mut dyn Write,
+    pub errors: &'a mut dyn Write,
+}
+
+impl Terminal<'_> {
+    fn print(&mut self, line: impl Display) -> io::Result<()> {
+        writeln!(self.output, "{line}")
+    }
+
+    /// Prints what is wrong with what the user asked for.
+    fn complain(&mut self, line: impl Display) -> io::Result<()> {
+        writeln!(self.errors, "{line}")
+    }
+}
+
+#[derive(Parser)]
+#[command(
+    name = "ytmusicfs",
+    display_name = "YTMusicFS",
+    about = "YTMusicFS - Mount YouTube Music as a filesystem",
+    version,
+    disable_version_flag = true,
+    infer_long_args = true
+)]
+struct Cli {
+    /// Print the version
+    #[arg(short = 'v', long, action = ArgAction::Version)]
+    version: Option<bool>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Args)]
+struct Common {
+    /// Cache directory
+    #[arg(short, long, global = true)]
+    cache_dir: Option<PathBuf>,
+    /// Enable debug logging
+    #[arg(short, long, global = true)]
+    debug: bool,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Mount YouTube Music filesystem
+    Mount {
+        /// Mount point directory
+        #[arg(short, long)]
+        mount_point: Option<PathBuf>,
+        /// Run in foreground
+        #[arg(short, long)]
+        foreground: bool,
+        /// Browser to use for cookies (e.g., 'chrome', 'firefox', 'brave')
+        #[arg(short, long)]
+        browser: Option<String>,
+        /// Leave the terminal once the mount works
+        #[arg(long, hide = true)]
+        background_child: bool,
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Unmount YouTube Music filesystem
+    Unmount {
+        /// Mount point directory. Defaults to the active ytmusicfs mount.
+        #[arg(short, long)]
+        mount_point: Option<PathBuf>,
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Show YTMusicFS status
+    Status {
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Show or update saved config
+    Config {
+        #[command(flatten)]
+        common: Common,
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+    /// Check local setup
+    Doctor {
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Replace unavailable liked-song IDs with verified playable matches
+    Repair {
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Inspect or clear cache
+    Cache {
+        #[command(flatten)]
+        common: Common,
+        #[command(subcommand)]
+        action: CacheAction,
+    },
+    /// Show recent logs
+    Logs {
+        /// Print the last N log lines
+        #[arg(long, value_name = "N", default_value_t = 50,
+              value_parser = clap::value_parser!(u32).range(1..))]
+        tail: u32,
+        /// Print the log file path
+        #[arg(long)]
+        path: bool,
+        /// Enable debug logging
+        #[arg(short, long)]
+        debug: bool,
+    },
+    /// Manage the systemd user service
+    Service {
+        /// Enable debug logging
+        #[arg(short, long, global = true)]
+        debug: bool,
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Show saved config
+    Show,
+    /// Set saved config
+    Set { key: Setting, value: String },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Setting {
+    Browser,
+    MountPoint,
+}
+
+#[derive(Clone, Copy, Subcommand)]
+enum CacheAction {
+    /// Show cache stats
+    Stats,
+    /// Clear cache files
+    Clear,
+    /// Clear metadata cache but keep cached audio
+    Refresh,
+}
+
+#[derive(Clone, Copy, Subcommand)]
+enum ServiceAction {
+    /// Install and enable the user service without starting it
+    Install,
+    /// Start the user service
+    Start,
+    /// Stop the user service
+    Stop,
+    /// Restart the user service
+    Restart,
+    /// Show user service status
+    Status,
+}
+
+/// Runs the command this program was started with. `origin` is where YouTube Music is.
+pub fn main(origin: &str) -> ExitCode {
+    let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) else {
+        eprintln!("HOME is not set");
+        return ExitCode::FAILURE;
+    };
+    let host = Host {
+        home: home.into(),
+        current_dir: std::env::current_dir().unwrap_or_else(|_| "/".into()),
+        path: std::env::var_os("PATH").unwrap_or_default(),
+        mountinfo: "/proc/self/mountinfo".into(),
+        origin: origin.to_owned(),
+        timing: Timing::default(),
+    };
+    let mut terminal = Terminal {
+        input: &mut io::stdin().lock(),
+        output: &mut io::stdout(),
+        errors: &mut io::stderr(),
+    };
+    ExitCode::from(run(std::env::args_os().collect(), &host, &mut terminal))
+}
+
+/// Runs one command and returns its exit code.
+pub fn run(arguments: Vec<OsString>, host: &Host, terminal: &mut Terminal) -> u8 {
+    let command = match Cli::try_parse_from(&arguments) {
+        Ok(cli) => cli.command,
+        Err(error) => {
+            let stream = if error.use_stderr() {
+                &mut terminal.errors
+            } else {
+                &mut terminal.output
+            };
+            let _printed = write!(stream, "{}", error.render());
+            return u8::try_from(error.exit_code()).unwrap_or(2);
+        }
+    };
+    if let Err(error) = command.start_logging(host) {
+        // The log cannot say it.
+        let _printed = terminal.complain(format!("Failed to open the log: {error:#}"));
+        return 1;
+    }
+    command
+        .run(&arguments, host, terminal)
+        .unwrap_or_else(|error| {
+            error!("{error:#}");
+            1
+        })
+}
+
+impl Command {
+    fn start_logging(&self, host: &Host) -> Result<()> {
+        // `logs` should not add lines to what it shows, and a mount in the foreground leaves
+        // its lines to whoever started it.
+        let (debug, to_file) = match self {
+            Self::Mount {
+                foreground, common, ..
+            } => (common.debug, !foreground),
+            Self::Unmount { common, .. }
+            | Self::Status { common }
+            | Self::Config { common, .. }
+            | Self::Doctor { common }
+            | Self::Repair { common }
+            | Self::Cache { common, .. } => (common.debug, true),
+            Self::Logs { debug, .. } => (*debug, false),
+            Self::Service { debug, .. } => (*debug, true),
+        };
+        let file = config::log_file(&host.home);
+        logging::init(debug, to_file.then_some(&file))
+            .with_context(|| format!("Failed to write {}", file.display()))
+    }
+
+    fn run(self, arguments: &[OsString], host: &Host, terminal: &mut Terminal) -> Result<u8> {
+        let config = |common: Common| {
+            let folder = common.cache_dir.map(|path| host.resolve(&path));
+            Config::new(&host.home, folder).context("Failed to create the config folders")
+        };
+        match self {
+            Self::Mount {
+                foreground: false,
+                background_child: false,
+                ..
+            } => mount_in_background(arguments, terminal),
+            Self::Mount {
+                mount_point,
+                browser,
+                background_child,
+                common,
+                ..
+            } => mount(
+                host,
+                &config(common)?,
+                mount_point,
+                browser,
+                background_child,
+            ),
+            Self::Unmount {
+                mount_point,
+                common,
+            } => unmount(host, &config(common)?, mount_point),
+            Self::Status { common } => status(host, &config(common)?, terminal),
+            Self::Config { common, action } => settings(host, &config(common)?, action, terminal),
+            Self::Doctor { common } => doctor(host, &config(common)?, terminal),
+            Self::Repair { common } => repair(host, &config(common)?, terminal),
+            Self::Cache { common, action } => cache(host, &config(common)?, action, terminal),
+            Self::Logs { tail, path, .. } => {
+                logs(&config::log_file(&host.home), tail, path, terminal)
+            }
+            Self::Service { action, .. } => service(host, action, terminal),
+        }
+    }
+}
+
+impl Host {
+    fn resolve(&self, path: &Path) -> PathBuf {
+        system::resolve(path, &self.home, &self.current_dir)
+    }
+
+    fn active_mount(&self) -> Option<PathBuf> {
+        system::active_mounts(&self.mountinfo).into_iter().next()
+    }
+
+    fn core(&self, config: &Config, browser: &str) -> Result<Arc<Core>> {
+        let ytdlp = system::which("yt-dlp", &self.path).context(
+            "Missing yt-dlp in PATH. Install it: https://github.com/yt-dlp/yt-dlp/wiki/Installation",
+        )?;
+        Core::new(Settings {
+            cache_dir: config.cache_dir.clone(),
+            browser: browser.to_owned(),
+            origin: self.origin.clone(),
+            ytdlp,
+            timing: self.timing.clone(),
+        })
+    }
+}
+
+/// Starts the mount as another process, shows what it prints, and ends once it works.
+fn mount_in_background(arguments: &[OsString], terminal: &mut Terminal) -> Result<u8> {
+    let program = std::env::current_exe()?;
+    let mut child = Process::new(program)
+        .args(arguments.iter().skip(1))
+        .arg("--background-child")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let output = child.stdout.take().context("No output from the mount")?;
+    for line in BufReader::new(output).lines() {
+        let line = line?;
+        if line == READY {
+            return Ok(0);
+        }
+        // The mount goes on when nobody reads this.
+        let _printed = terminal.print(line);
+    }
+    let code = child.wait()?.code();
+    Ok(code.and_then(|code| u8::try_from(code).ok()).unwrap_or(1))
+}
+
+fn mount(
+    host: &Host,
+    config: &Config,
+    mount_point: Option<PathBuf>,
+    browser: Option<String>,
+    background: bool,
+) -> Result<u8> {
+    info!("YTMusicFS version {VERSION}");
+    let mut saved = config.load();
+    let mount_point = mount_point.or_else(|| config::text(&saved, MOUNT_POINT).map(PathBuf::from));
+    let browser = browser.or_else(|| config::text(&saved, BROWSER));
+    let (Some(mount_point), Some(browser)) = (mount_point, browser) else {
+        bail!("Missing mount settings. Run: {MOUNT_HINT}");
+    };
+    if let Some(active) = host.active_mount() {
+        bail!(
+            "YTMusicFS is already mounted at {}. Run: ytmusicfs unmount",
+            active.display()
+        );
+    }
+    let mount_point = host.resolve(&mount_point);
+    std::fs::create_dir_all(&mount_point)
+        .with_context(|| format!("Failed to create {}", mount_point.display()))?;
+
+    let core = host.core(config, &browser)?;
+    let result = (|| {
+        let signals = SignalWatch::start(&core)?;
+        let refresh_folders = core.load()?;
+        info!("Mounting at {}", mount_point.display());
+        signals.serve(&core, &mount_point, || {
+            saved.insert(MOUNT_POINT.into(), json!(mount_point.to_string_lossy()));
+            saved.insert(BROWSER.into(), json!(browser));
+            let settings = config.save(&saved);
+            let mount = config.save_mount(&mount_point, &browser);
+            for error in [settings, mount].into_iter().filter_map(Result::err) {
+                error!("Failed to save the settings: {error}");
+            }
+            core.start(refresh_folders);
+            if background {
+                // Fails when whoever started this is gone.
+                let _printed = writeln!(io::stdout(), "{READY}");
+                if let Err(error) = leave_terminal() {
+                    error!("Failed to leave the terminal: {error}");
+                }
+            }
+        })?;
+        anyhow::Ok(())
+    })();
+    core.stop();
+    config.clear_mount("pid", &json!(std::process::id()));
+    result.context("Mount failed")?;
+    info!("Unmounted {}", mount_point.display());
+    Ok(0)
+}
+
+fn unmount(host: &Host, config: &Config, mount_point: Option<PathBuf>) -> Result<u8> {
+    let active = system::active_mounts(&host.mountinfo);
+    let forget = |path: &Path| config.clear_mount("mount_point", &json!(path.to_string_lossy()));
+    let mount_point = match mount_point {
+        Some(path) => host.resolve(&path),
+        None => {
+            let saved = config::text(&config.load_mount(), "mount_point").map(PathBuf::from);
+            let (saved, ended): (Vec<_>, Vec<_>) =
+                saved.into_iter().partition(|path| active.contains(path));
+            ended.iter().for_each(|path| forget(path));
+            let first = saved.first().or(active.first()).cloned();
+            first.context("No active ytmusicfs mount found.")?
+        }
+    };
+    if !active.contains(&mount_point) {
+        forget(&mount_point);
+        bail!("No active mount at {}", mount_point.display());
+    }
+    let program = system::unmount_program(&host.path)
+        .context("Missing fusermount or fusermount3 in PATH.")?;
+    system::unmount(&program, &mount_point).context("Unmount failed")?;
+    forget(&mount_point);
+    info!("Unmounted {}", mount_point.display());
+    Ok(0)
+}
+
+fn saved_or_not_set(values: &serde_json::Map<String, Value>, key: &str) -> String {
+    config::text(values, key).unwrap_or_else(|| "not set".into())
+}
+
+fn status(host: &Host, config: &Config, terminal: &mut Terminal) -> Result<u8> {
+    let saved = config.load();
+    terminal.print(format!("Version: {VERSION}"))?;
+    terminal.print(format!("Cache dir: {}", config.cache_dir.display()))?;
+    terminal.print(format!("Config file: {}", config.config_file.display()))?;
+    let [mount_point, browser] = [MOUNT_POINT, BROWSER].map(|key| saved_or_not_set(&saved, key));
+    terminal.print(format!("Saved mount point: {mount_point}"))?;
+    terminal.print(format!("Saved browser: {browser}"))?;
+    let stale = config::text(&config.load_mount(), "mount_point");
+    let mount = match (host.active_mount(), stale) {
+        (Some(active), _) => active.display().to_string(),
+        (None, Some(stale)) => {
+            config.clear_mount("mount_point", &json!(stale));
+            format!("none (cleared stale {stale})")
+        }
+        (None, None) => "none".into(),
+    };
+    terminal.print(format!("Active mount: {mount}"))?;
+    Ok(0)
+}
+
+fn settings(
+    host: &Host,
+    config: &Config,
+    action: ConfigAction,
+    terminal: &mut Terminal,
+) -> Result<u8> {
+    let mut saved = config.load();
+    let ConfigAction::Set { key, value } = action else {
+        let [mount_point, browser] =
+            [MOUNT_POINT, BROWSER].map(|key| saved_or_not_set(&saved, key));
+        terminal.print(format!("mount-point: {mount_point}"))?;
+        terminal.print(format!("browser: {browser}"))?;
+        terminal.print(format!("config-file: {}", config.config_file.display()))?;
+        return Ok(0);
+    };
+    let (name, key, value) = match key {
+        Setting::Browser => ("browser", BROWSER, value),
+        Setting::MountPoint => {
+            let path = host.resolve(Path::new(&value));
+            let path = path.to_string_lossy().into_owned();
+            ("mount-point", MOUNT_POINT, path)
+        }
+    };
+    saved.insert(key.into(), json!(value));
+    config.save(&saved)?;
+    terminal.print(format!("Saved {name}: {value}"))?;
+    Ok(0)
+}
+
+fn doctor(host: &Host, config: &Config, terminal: &mut Terminal) -> Result<u8> {
+    let has = |program| system::which(program, &host.path).is_some();
+    let checks = [
+        ("fusermount", system::unmount_program(&host.path).is_some()),
+        ("yt-dlp", has("yt-dlp")),
+        ("js runtime", JS_RUNTIMES.into_iter().any(has)),
+        (
+            "cache dir writable",
+            tempfile::tempfile_in(&config.cache_dir).is_ok(),
+        ),
+    ];
+    for (name, works) in checks {
+        let result = if works { "ok" } else { "missing" };
+        terminal.print(format!("{name}: {result}"))?;
+    }
+    Ok(u8::from(checks.iter().any(|(_, works)| !works)))
+}
+
+fn cache(host: &Host, config: &Config, action: CacheAction, terminal: &mut Terminal) -> Result<u8> {
+    let folder = &config.cache_dir;
+    let (name, trigger, audio): (_, _, &[&str]) = match action {
+        CacheAction::Stats => return cache_stats(folder, terminal),
+        CacheAction::Clear => ("clear", Trigger::Clear, &["audio", "ranges"]),
+        CacheAction::Refresh => ("refresh", Trigger::Refresh, &[]),
+    };
+    if let Some(active) = host.active_mount() {
+        let ours = config::text(&config.load_mount(), "mount_point").map(PathBuf::from);
+        let (is_ours, active) = (ours.as_ref() == Some(&active), active.display());
+        if !is_ours {
+            terminal.complain(format!(
+                "The mount at {active} does not use the cache in {}. Give its --cache-dir, or \
+                 unmount first.",
+                folder.display()
+            ))?;
+            return Ok(1);
+        }
+        config::write_atomically(&folder.join(trigger.file_name()), b"")?;
+        terminal.print(format!("Cache {name}: trigger sent to mount at {active}"))?;
+        return Ok(0);
+    }
+    let files = [
+        Trigger::Clear.file_name(),
+        Trigger::Refresh.file_name(),
+        "cache.db",
+        "cache.db-wal",
+        "cache.db-shm",
+    ];
+    let mut removed = 0;
+    for file in files {
+        removed += removed_one(std::fs::remove_file(folder.join(file)))?;
+    }
+    for name in audio {
+        removed += removed_one(std::fs::remove_dir_all(folder.join(name)))?;
+    }
+    let from = folder.display();
+    terminal.print(format!("Cache {name}: removed {removed} files from {from}"))?;
+    Ok(0)
+}
+
+/// Counts what was deleted. What did not exist does not count.
+fn removed_one(result: io::Result<()>) -> io::Result<u32> {
+    match result {
+        Ok(()) => Ok(1),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error),
+    }
+}
+
+fn cache_stats(folder: &Path, terminal: &mut Terminal) -> Result<u8> {
+    let database = folder.join("cache.db");
+    let Ok(metadata) = std::fs::metadata(&database) else {
+        terminal.print(format!("Cache database: missing ({})", database.display()))?;
+        return Ok(0);
+    };
+    terminal.print(format!("Cache database: {}", database.display()))?;
+    terminal.print(format!("Size: {} bytes", metadata.len()))?;
+    for (table, rows) in store::table_sizes(&database)? {
+        terminal.print(format!("{table}: {rows}"))?;
+    }
+    let audio = std::fs::read_dir(folder.join("audio"));
+    let sizes: Vec<u64> = audio
+        .into_iter()
+        .flatten()
+        .filter_map(|file| file.ok()?.metadata().ok())
+        .filter(std::fs::Metadata::is_file)
+        .map(|metadata| metadata.len())
+        .collect();
+    terminal.print(format!("audio_files: {}", sizes.len()))?;
+    terminal.print(format!("audio_size: {} bytes", sizes.iter().sum::<u64>()))?;
+    Ok(0)
+}
+
+fn repair(host: &Host, config: &Config, terminal: &mut Terminal) -> Result<u8> {
+    let browser = config::text(&config.load(), BROWSER)
+        .context("Missing browser setting. Run: ytmusicfs config set browser brave")?;
+    let core = host.core(config, &browser)?;
+    let result = SignalWatch::start(&core)
+        .map_err(Into::into)
+        .and_then(|_signals| repair_with(&core, config, terminal));
+    core.stop();
+    result
+}
+
+fn repair_with(core: &Core, config: &Config, terminal: &mut Terminal) -> Result<u8> {
+    core.library.load_saved();
+    // A mount can have changed the lists meanwhile, and must notice each change of ours.
+    let current = || {
+        core.library.reload();
+        &core.repairer
+    };
+    let trigger = config.cache_dir.join(Trigger::Repair.file_name());
+    let changed = || config::write_atomically(&trigger, b"");
+    let mut plan = Plan::default();
+    if !core.library.dead_likes().is_empty() {
+        // Someone can have changed the likes since they were fetched.
+        plan = core.repairer.plan(&core.library.current_likes()?);
+    }
+    for id in &plan.alive {
+        current().revive(id);
+        changed()?;
+    }
+    let (mut repaired, mut removed) = (0, 0);
+    let (mut skipped, mut failed) = (plan.skipped, plan.failed);
+    let changes = plan.repairs.len() + plan.dead.len();
+    if changes > 0 {
+        terminal.print(describe(&plan))?;
+        write!(terminal.output, "Apply these account changes? [y/N] ")?;
+        terminal.output.flush()?;
+        let mut answer = String::new();
+        terminal.input.read_line(&mut answer)?;
+        if ["y", "yes"].contains(&answer.trim().to_lowercase().as_str()) {
+            for repair in &plan.repairs {
+                match current().apply_to_account(repair) {
+                    Ok(()) => {
+                        repaired += 1;
+                        changed()?;
+                    }
+                    Err(error) => {
+                        error!("Failed to repair {}: {error:#}", repair.path);
+                        failed += 1;
+                    }
+                }
+            }
+            for (id, path) in &plan.dead {
+                match current().remove_from_account(id, path) {
+                    Ok(()) => {
+                        removed += 1;
+                        changed()?;
+                    }
+                    Err(error) => {
+                        error!("Failed to remove {path}: {error:#}");
+                        failed += 1;
+                    }
+                }
+            }
+        } else {
+            skipped += changes;
+            terminal.print("Repair cancelled. No account changes applied.")?;
+        }
+    }
+    let checked = plan.checked;
+    let removals = format!("removed {removed}, skipped {skipped}, failed {failed}");
+    let result = format!("checked {checked}, repaired {repaired}, {removals}");
+    terminal.print(format!("Liked songs repair: {result}"))?;
+    Ok(u8::from(failed > 0))
+}
+
+fn describe(plan: &Plan) -> String {
+    let mut lines = Vec::new();
+    if !plan.repairs.is_empty() {
+        lines.push("Planned liked-song account changes:".to_owned());
+    }
+    for repair in &plan.repairs {
+        lines.push(format!("- {}", repair.old_title));
+        lines.push(format!("  unlike: {}", repair.old_id));
+        lines.push(format!(
+            "  like:   {} ({})",
+            repair.song.id, repair.song.title
+        ));
+    }
+    if !plan.dead.is_empty() {
+        lines.push("Planned removals (no replacement found):".to_owned());
+    }
+    for (id, path) in &plan.dead {
+        lines.push(format!("- {path}"));
+        lines.push(format!("  unlike: {id}"));
+    }
+    lines.join("\n")
+}
+
+fn logs(file: &Path, tail: u32, only_path: bool, terminal: &mut Terminal) -> Result<u8> {
+    let Ok(text) = std::fs::read(file) else {
+        terminal.complain(format!("No log file found at {}", file.display()))?;
+        return Ok(1);
+    };
+    if only_path {
+        terminal.print(file.display())?;
+        return Ok(0);
+    }
+    let text = String::from_utf8_lossy(&text);
+    let mut lines: Vec<_> = text.lines().rev().take(usize::try_from(tail)?).collect();
+    lines.reverse();
+    for line in lines {
+        terminal.print(line)?;
+    }
+    Ok(0)
+}
+
+fn service(host: &Host, action: ServiceAction, terminal: &mut Terminal) -> Result<u8> {
+    match action {
+        ServiceAction::Install => install_service(host, terminal),
+        ServiceAction::Start => systemctl(host, "start", terminal),
+        ServiceAction::Stop => systemctl(host, "stop", terminal),
+        ServiceAction::Restart => systemctl(host, "restart", terminal),
+        ServiceAction::Status => systemctl(host, "status", terminal),
+    }
+}
+
+fn install_service(host: &Host, terminal: &mut Terminal) -> Result<u8> {
+    let saved = Config::new(&host.home, None)?.load();
+    if config::text(&saved, MOUNT_POINT).is_none() || config::text(&saved, BROWSER).is_none() {
+        terminal.complain(format!("Missing saved mount settings. Run: {MOUNT_HINT}"))?;
+        return Ok(1);
+    }
+    let folder = host.home.join(".config/systemd/user");
+    let file = folder.join("ytmusicfs.service");
+    std::fs::create_dir_all(&folder)?;
+    let program = std::env::current_exe()?;
+    std::fs::write(
+        &file,
+        service_file(&program.to_string_lossy(), &host.path.to_string_lossy()),
+    )?;
+    terminal.print(format!("Installed {}", file.display()))?;
+    match systemctl(host, "daemon-reload", terminal)? {
+        0 => systemctl(host, "enable", terminal),
+        code => Ok(code),
+    }
+}
+
+/// The service gets today's `PATH`, because systemd's own does not have the folders where
+/// `yt-dlp` and JavaScript runtimes usually are.
+fn service_file(program: &str, path: &str) -> String {
+    let quote = |text: &str| {
+        let text = text.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{}\"", text.replace('%', "%%"))
+    };
+    // systemd replaces variables in arguments, but not in the name of the program.
+    let program = quote(program);
+    let path = quote(&format!("PATH={path}"));
+    format!(
+        "[Unit]\n\
+         Description=YTMusicFS mount\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         Environment={path}\n\
+         ExecStart={program} mount --foreground\n\
+         ExecStop={program} unmount\n\
+         Restart=on-failure\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n"
+    )
+}
+
+fn systemctl(host: &Host, action: &str, terminal: &mut Terminal) -> Result<u8> {
+    let Some(program) = system::which("systemctl", &host.path) else {
+        terminal.complain("Missing systemctl in PATH.")?;
+        return Ok(1);
+    };
+    let mut command = Process::new(program);
+    command.args(["--user", action]);
+    if action != "daemon-reload" {
+        command.arg("ytmusicfs.service");
+    }
+    if let Err(error) = system::run(&mut command) {
+        terminal.complain(format!("systemctl {action} failed: {error:#}"))?;
+        return Ok(1);
+    }
+    terminal.print(format!("systemctl {action}: ok"))?;
+    Ok(0)
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::fs::tests::quick;
+    use fake_youtube::{Answer, YouTube, playlist, search};
+    use tempfile::TempDir;
+
+    struct Computer {
+        youtube: YouTube,
+        home: TempDir,
+        host: Host,
+    }
+
+    /// What a command returned, printed, and printed as errors.
+    type Outcome = (std::result::Result<u8, String>, String, String);
+
+    impl Computer {
+        fn new() -> Self {
+            let youtube = YouTube::new();
+            let home = tempfile::tempdir().unwrap();
+            let host = Host {
+                home: home.path().to_owned(),
+                current_dir: home.path().to_owned(),
+                path: youtube.programs().into(),
+                mountinfo: home.path().join("mountinfo"),
+                origin: youtube.origin.clone(),
+                timing: quick(),
+            };
+            Self {
+                youtube,
+                home,
+                host,
+            }
+        }
+
+        fn answer(&self, line: &str, input: &str) -> Outcome {
+            let arguments: Vec<_> = std::iter::once("ytmusicfs")
+                .chain(line.split_whitespace())
+                .map(OsString::from)
+                .collect();
+            let (mut output, mut errors) = (Vec::new(), Vec::new());
+            let mut terminal = Terminal {
+                input: &mut input.as_bytes(),
+                output: &mut output,
+                errors: &mut errors,
+            };
+            let command = Cli::try_parse_from(&arguments).unwrap().command;
+            let result = command.run(&arguments, &self.host, &mut terminal);
+            (
+                result.map_err(|error| format!("{error:#}")),
+                String::from_utf8(output).unwrap(),
+                String::from_utf8(errors).unwrap(),
+            )
+        }
+
+        fn run(&self, line: &str) -> Outcome {
+            self.answer(line, "")
+        }
+
+        /// Runs a command that prints something and works.
+        fn print(&self, line: &str) -> String {
+            let (code, output, errors) = self.run(line);
+            assert_eq!((code, errors), (Ok(0), String::new()), "{line}");
+            output
+        }
+
+        fn error(&self, line: &str) -> String {
+            let (result, output, _) = self.run(line);
+            assert_eq!(output, "");
+            result.unwrap_err()
+        }
+
+        fn path(&self, path: &str) -> PathBuf {
+            self.home.path().join(path)
+        }
+
+        fn display(&self, path: &str) -> String {
+            self.path(path).display().to_string()
+        }
+
+        fn write(&self, path: &str, text: &str) {
+            let path = self.path(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+
+        /// Pretends that there is a mount.
+        fn set_mounted(&self, path: &str) {
+            let line = format!(
+                "90 30 0:70 / {} ro,nosuid shared:1 - fuse ytmusicfs ro\n",
+                self.display(path)
+            );
+            self.write("mountinfo", &line);
+            let mount = json!({"mount_point": self.path(path)}).to_string();
+            self.write(".cache/ytmusicfs/mount.json", &mount);
+        }
+
+        fn config(&self) -> Config {
+            Config::new(self.home.path(), None).unwrap()
+        }
+    }
+
+    /// Runs the whole command, as a user would, and returns its code and both texts.
+    fn whole(arguments: &[&str]) -> (u8, String, String) {
+        whole_on(&Computer::new(), arguments)
+    }
+
+    fn whole_on(computer: &Computer, arguments: &[&str]) -> (u8, String, String) {
+        let arguments = arguments.iter().map(OsString::from).collect();
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        let mut terminal = Terminal {
+            input: &mut io::empty(),
+            output: &mut output,
+            errors: &mut errors,
+        };
+        let code = run(arguments, &computer.host, &mut terminal);
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (code, text(output), text(errors))
+    }
+
+    #[test]
+    fn the_command_line_is_valid() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn help_and_version_go_to_the_output_and_mistakes_to_the_errors() {
+        let version = format!("YTMusicFS {VERSION}\n");
+        for option in ["-v", "--version"] {
+            let result = whole(&["ytmusicfs", option]);
+            assert_eq!(result, (0, version.clone(), String::new()));
+        }
+        let (code, output, errors) = whole(&["ytmusicfs", "--help"]);
+        assert_eq!((code, errors.as_str()), (0, ""));
+        for command in [
+            "mount", "unmount", "status", "config", "doctor", "repair", "cache", "logs", "service",
+        ] {
+            assert!(output.contains(&format!("\n  {command} ")), "{command}");
+        }
+        assert!(!output.contains("background-child"));
+        for mistake in [
+            ["config", "set", "browser"].as_slice(),
+            &["config", "set", "color", "red"],
+            &["logs", "--tail", "0"],
+            &["cache"],
+            &["nonsense"],
+        ] {
+            let arguments = [&["ytmusicfs"], mistake].concat();
+            let (code, output, errors) = whole(&arguments);
+            assert_eq!((code, output.as_str()), (2, ""), "{mistake:?}");
+            assert!(
+                errors.contains("--help") || errors.contains("Usage:"),
+                "{errors}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_command_ends_with_1() {
+        let (code, output, errors) = whole(&["ytmusicfs", "unmount"]);
+        assert_eq!((code, output.as_str(), errors.as_str()), (1, "", ""));
+        assert_eq!(whole(&["ytmusicfs", "doctor"]).0, 1);
+        assert_eq!(whole(&["ytmusicfs", "status"]).0, 0);
+        let (code, _, errors) = whole(&["ytmusicfs", "service", "start"]);
+        assert_eq!((code, errors.as_str()), (1, "Missing systemctl in PATH.\n"));
+    }
+
+    #[test]
+    fn a_command_that_cannot_log_does_not_run() {
+        let computer = Computer::new();
+        computer.write(".cache", "a file where a folder should be");
+        let (code, output, errors) = whole_on(&computer, &["ytmusicfs", "status"]);
+        assert_eq!((code, output.as_str()), (1, ""));
+        assert!(errors.starts_with("Failed to open the log: "), "{errors}");
+        // `logs` does not write there.
+        let (code, _, errors) = whole_on(&computer, &["ytmusicfs", "logs"]);
+        assert_eq!(code, 1);
+        assert!(errors.starts_with("No log file found at"));
+    }
+
+    #[test]
+    fn options_work_before_and_after_a_nested_command() {
+        let computer = Computer::new();
+        let expected = "Cache database: missing (";
+        for line in [
+            "cache --cache-dir other stats",
+            "cache stats -c other --debug",
+            "cache stats --cache other",
+        ] {
+            let output = computer.print(line);
+            assert!(output.starts_with(expected), "{output}");
+            assert!(
+                output.contains(&computer.display("other/cache.db")),
+                "{output}"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_are_shown_and_changed() {
+        let computer = Computer::new();
+        let file = computer.display(".config/ytmusicfs/config.json");
+        assert_eq!(
+            computer.print("config show"),
+            format!("mount-point: not set\nbrowser: not set\nconfig-file: {file}\n")
+        );
+        assert_eq!(
+            computer.print("config set browser firefox"),
+            "Saved browser: firefox\n"
+        );
+        let music = computer.display("music");
+        for value in ["music", "~/music"] {
+            assert_eq!(
+                computer.print(&format!("config set mount-point {value}")),
+                format!("Saved mount-point: {music}\n")
+            );
+        }
+        assert_eq!(
+            computer.print("config show"),
+            format!("mount-point: {music}\nbrowser: firefox\nconfig-file: {file}\n")
+        );
+    }
+
+    #[test]
+    fn status_shows_settings_and_the_mount() {
+        let computer = Computer::new();
+        let cache = computer.display(".cache/ytmusicfs");
+        let file = computer.display(".config/ytmusicfs/config.json");
+        let start = format!("Version: {VERSION}\nCache dir: {cache}\nConfig file: {file}\n");
+        assert_eq!(
+            computer.print("status"),
+            format!(
+                "{start}Saved mount point: not set\nSaved browser: not set\nActive mount: none\n"
+            )
+        );
+        computer.print("config set browser brave");
+        computer.print("config set mount-point /music");
+        let config = computer.config();
+        config.save_mount(Path::new("/old"), "brave").unwrap();
+        let start = format!("{start}Saved mount point: /music\nSaved browser: brave\n");
+        assert_eq!(
+            computer.print("status"),
+            format!("{start}Active mount: none (cleared stale /old)\n")
+        );
+        assert_eq!(
+            computer.print("status"),
+            format!("{start}Active mount: none\n")
+        );
+        config.save_mount(Path::new("/old"), "brave").unwrap();
+        computer.set_mounted("music");
+        let music = computer.display("music");
+        let expected = format!("{start}Active mount: {music}\n");
+        assert_eq!(computer.print("status"), expected);
+        assert!(!config.load_mount().is_empty());
+    }
+
+    #[test]
+    fn mount_explains_what_is_missing() {
+        let computer = Computer::new();
+        let hint = "Missing mount settings. Run: ytmusicfs mount --mount-point ~/Music/ytmusic \
+                    --browser brave";
+        assert_eq!(computer.error("mount -f"), hint);
+        assert_eq!(computer.error("mount -f -b brave"), hint);
+        assert_eq!(computer.error("mount -f -m music"), hint);
+
+        computer.set_mounted("other");
+        let other = computer.display("other");
+        assert_eq!(
+            computer.error("mount -f -m music -b brave"),
+            format!("YTMusicFS is already mounted at {other}. Run: ytmusicfs unmount")
+        );
+        // Nothing was created for a mount that cannot work.
+        assert!(!computer.path("music").exists());
+
+        std::fs::remove_file(computer.path("mountinfo")).unwrap();
+        computer.write("file", "");
+        let error = computer.error("mount -f -m file/music -b brave");
+        let music = computer.display("file/music");
+        assert!(
+            error.starts_with(&format!("Failed to create {music}: ")),
+            "{error}"
+        );
+        std::fs::remove_file(computer.youtube.ytdlp()).unwrap();
+        let error = computer.error("mount -f -m music -b brave");
+        assert!(error.starts_with("Missing yt-dlp in PATH. Install it: https://"));
+    }
+
+    #[test]
+    fn a_mount_that_fails_changes_no_settings() {
+        let computer = Computer::new();
+        computer.print("config set mount-point music");
+        computer.print("config set browser firefox");
+        let before = computer.print("config show");
+        computer.youtube.set_cookies(None);
+        let error = computer.error("mount -f -m other -b brave");
+        assert_eq!(
+            error,
+            "Mount failed: Failed to read cookies from brave: You must provide at least one URL."
+        );
+        let error = computer.error("mount -f");
+        assert!(error.contains("cookies from firefox"), "{error}");
+        assert_eq!(computer.print("config show"), before);
+        assert!(computer.config().load_mount().is_empty());
+    }
+
+    #[test]
+    fn a_mistake_does_not_forget_the_mount() {
+        let computer = Computer::new();
+        computer.set_mounted("music");
+        let saved = computer.config().load_mount();
+        assert!(
+            computer
+                .error("unmount -m typo")
+                .starts_with("No active mount at ")
+        );
+        assert_eq!(computer.config().load_mount(), saved);
+        // Another one ended without saying so.
+        computer.write("mountinfo", "");
+        assert!(
+            computer
+                .error("unmount -m music")
+                .starts_with("No active mount at ")
+        );
+        assert!(computer.config().load_mount().is_empty());
+    }
+
+    #[test]
+    fn unmount_finds_the_mount() {
+        let computer = Computer::new();
+        let config = computer.config();
+        let save = |path: &str| config.save_mount(&computer.path(path), "brave").unwrap();
+        save("old");
+        assert_eq!(
+            computer.error("unmount"),
+            "No active ytmusicfs mount found."
+        );
+        assert!(config.load_mount().is_empty());
+
+        computer.set_mounted("music");
+        save("old");
+        let other = computer.display("other");
+        assert_eq!(
+            computer.error("unmount -m other"),
+            format!("No active mount at {other}")
+        );
+        assert!(!config.load_mount().is_empty());
+
+        assert_eq!(
+            computer.error("unmount"),
+            "Missing fusermount or fusermount3 in PATH."
+        );
+        assert!(config.load_mount().is_empty());
+        computer.youtube.add_program("fusermount3");
+        let music = computer.display("music");
+        for line in [
+            "unmount",
+            "unmount -m music",
+            "unmount --mount-point ~/music",
+        ] {
+            save("music");
+            assert_eq!(computer.print(line), "");
+            let calls = computer.youtube.calls();
+            assert_eq!(calls.last().unwrap(), &format!("fusermount3 -u {music}"));
+            assert!(config.load_mount().is_empty());
+        }
+        assert_eq!(computer.youtube.calls().len(), 3);
+
+        save("music");
+        computer
+            .youtube
+            .fail_program("fusermount3", "Device or resource busy");
+        assert_eq!(
+            computer.error("unmount"),
+            "Unmount failed: Device or resource busy"
+        );
+        assert!(!config.load_mount().is_empty());
+    }
+
+    #[test]
+    fn unmount_prefers_the_mount_of_this_cache_folder() {
+        let computer = Computer::new();
+        computer.youtube.add_program("fusermount3");
+        let line = |path: &str| {
+            let path = computer.display(path);
+            format!("90 30 0:70 / {path} ro shared:1 - fuse ytmusicfs ro\n")
+        };
+        computer.write("mountinfo", &(line("first") + &line("second")));
+        let config = computer.config();
+        config
+            .save_mount(&computer.path("second"), "brave")
+            .unwrap();
+        computer.print("unmount");
+        computer.print("unmount");
+        let calls = computer.youtube.calls();
+        assert!(calls[0].ends_with("/second") && calls[1].ends_with("/first"));
+    }
+
+    #[test]
+    fn doctor_checks_programs_and_the_cache() {
+        let computer = Computer::new();
+        let (code, output, _) = computer.run("doctor");
+        assert_eq!(code, Ok(1));
+        assert_eq!(
+            output,
+            "fusermount: missing\nyt-dlp: ok\njs runtime: missing\ncache dir writable: ok\n"
+        );
+        computer.youtube.add_program("fusermount");
+        computer.youtube.add_program("bun");
+        assert_eq!(
+            computer.print("doctor"),
+            "fusermount: ok\nyt-dlp: ok\njs runtime: ok\ncache dir writable: ok\n"
+        );
+        std::fs::remove_file(computer.youtube.ytdlp()).unwrap();
+        let (code, output, _) = computer.run("doctor");
+        assert_eq!(code, Ok(1));
+        assert!(output.contains("yt-dlp: missing\n"));
+    }
+
+    #[test]
+    fn a_cache_folder_that_is_read_only_is_reported() {
+        let computer = Computer::new();
+        // Nobody can write there, whoever runs the test.
+        let (code, output, _) = computer.run("doctor -c /proc/self");
+        assert_eq!(code, Ok(1));
+        assert!(output.contains("cache dir writable: missing\n"), "{output}");
+        let error = computer.error("status -c /proc/self/no");
+        assert!(error.starts_with("Failed to create the config folders: "));
+    }
+
+    #[test]
+    fn cache_stats_count_everything() {
+        let computer = Computer::new();
+        let database = computer.display(".cache/ytmusicfs/cache.db");
+        assert_eq!(
+            computer.print("cache stats"),
+            format!("Cache database: missing ({database})\n")
+        );
+        let store = store::Store::open(Path::new(&database)).unwrap();
+        store.set("a", 1);
+        store.set("b", 2);
+        let size = std::fs::metadata(&database).unwrap().len();
+        let start = format!("Cache database: {database}\nSize: {size} bytes\ncache_entries: 2\n");
+        assert_eq!(
+            computer.print("cache stats"),
+            format!("{start}audio_files: 0\naudio_size: 0 bytes\n")
+        );
+        computer.write(".cache/ytmusicfs/audio/a.m4a", "12345");
+        computer.write(".cache/ytmusicfs/audio/a.status", "123");
+        computer.write(".cache/ytmusicfs/audio/folder/x", "123");
+        assert_eq!(
+            computer.print("cache stats"),
+            format!("{start}audio_files: 2\naudio_size: 8 bytes\n")
+        );
+    }
+
+    #[test]
+    fn a_cache_without_a_mount_is_deleted_right_away() {
+        let computer = Computer::new();
+        let fill = || {
+            for name in [
+                "cache.db",
+                "cache.db-wal",
+                "cache.db-shm",
+                ".clear_trigger",
+                ".refresh_trigger",
+                "audio/a.m4a",
+                "ranges/141/a/0-1.part",
+                "mount.json",
+            ] {
+                computer.write(&format!(".cache/ytmusicfs/{name}"), "x");
+            }
+        };
+        let left = || {
+            let folder = std::fs::read_dir(computer.path(".cache/ytmusicfs")).unwrap();
+            let names = folder.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+            let mut names: Vec<_> = names.collect();
+            names.sort();
+            names
+        };
+        let folder = computer.display(".cache/ytmusicfs");
+        fill();
+        assert_eq!(
+            computer.print("cache refresh"),
+            format!("Cache refresh: removed 5 files from {folder}\n")
+        );
+        assert_eq!(left(), ["audio", "mount.json", "ranges"]);
+        fill();
+        assert_eq!(
+            computer.print("cache clear"),
+            format!("Cache clear: removed 7 files from {folder}\n")
+        );
+        assert_eq!(left(), ["mount.json"]);
+        assert_eq!(
+            computer.print("cache clear"),
+            format!("Cache clear: removed 0 files from {folder}\n")
+        );
+        std::fs::create_dir(computer.path(".cache/ytmusicfs/cache.db")).unwrap();
+        assert!(computer.run("cache clear").0.is_err());
+    }
+
+    #[test]
+    fn a_mount_clears_its_own_cache() {
+        let computer = Computer::new();
+        computer.set_mounted("music");
+        computer.write(".cache/ytmusicfs/cache.db", "x");
+        let music = computer.display("music");
+        for (name, trigger) in [("clear", Trigger::Clear), ("refresh", Trigger::Refresh)] {
+            assert_eq!(
+                computer.print(&format!("cache {name}")),
+                format!("Cache {name}: trigger sent to mount at {music}\n")
+            );
+            let file = computer.path(".cache/ytmusicfs").join(trigger.file_name());
+            std::fs::remove_file(file).unwrap();
+        }
+        assert!(computer.path(".cache/ytmusicfs/cache.db").exists());
+    }
+
+    #[test]
+    fn a_mount_does_not_clear_another_cache() {
+        let computer = Computer::new();
+        computer.set_mounted("music");
+        computer.write("other/cache.db", "x");
+        let (code, output, errors) = computer.run("cache clear --cache-dir other");
+        assert_eq!((code, output.as_str()), (Ok(1), ""));
+        let (music, other) = (computer.display("music"), computer.display("other"));
+        let start = format!("The mount at {music} does not use the cache in {other}. ");
+        assert!(errors.starts_with(&start), "{errors}");
+        assert!(computer.path("other/cache.db").exists());
+        assert!(!computer.path("other/.clear_trigger").exists());
+    }
+
+    /// A liked song that can be replaced, one that cannot, and one that fails.
+    fn dead_songs() -> Computer {
+        let computer = Computer::new();
+        let youtube = &computer.youtube;
+        computer.print("config set browser brave");
+        let songs = [
+            ("dead1", "One", "Artist", 61),
+            ("dead2", "Two", "Artist", 62),
+            ("fine", "Three", "Artist", 63),
+        ];
+        youtube.set_playlist("LM", &songs);
+        let core = computer.host.core(&computer.config(), "brave").unwrap();
+        let liked = crate::library::Folder::liked_songs();
+        core.library.listing(&liked).unwrap();
+        for (id, name) in [("dead1", "One"), ("dead2", "Two")] {
+            let path = format!("/liked_songs/Artist - {name}.m4a");
+            core.library.mark_unavailable(id, &path, "gone");
+        }
+        core.library.mark_no_replacement("dead2", "");
+        core.stop();
+        youtube.set_track("new1", "141", b"");
+        let found = Answer::Json(search(&[("new1", "One", "Artist", 61)]));
+        let nothing = Answer::Json(search(&[]));
+        youtube.set_answers("search", vec![found, nothing]);
+        for key in ["like/like", "like/removelike"] {
+            youtube.set_answers(key, vec![Answer::Json(json!({}))]);
+        }
+        computer
+    }
+
+    const PLAN: &str = "Planned liked-song account changes:\n\
+                        - One\n  unlike: dead1\n  like:   new1 (One)\n\
+                        Planned removals (no replacement found):\n\
+                        - /liked_songs/Artist - Two.m4a\n  unlike: dead2\n\
+                        Apply these account changes? [y/N] ";
+
+    fn liked(computer: &Computer) -> Vec<String> {
+        let core = computer.host.core(&computer.config(), "brave").unwrap();
+        let listing = core.library.peek("/liked_songs").unwrap();
+        listing
+            .tracks
+            .iter()
+            .map(|track| track.id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn repair_changes_the_account_after_a_yes() {
+        for answer in ["y\n", " YES \n"] {
+            let computer = dead_songs();
+            let (code, output, errors) = computer.answer("repair", answer);
+            assert_eq!((code, errors), (Ok(0), String::new()));
+            let result =
+                "Liked songs repair: checked 2, repaired 1, removed 1, skipped 0, failed 0\n";
+            assert_eq!(output, format!("{PLAN}{result}"));
+            assert_eq!(liked(&computer), ["new1", "fine"]);
+            assert_eq!(computer.youtube.requests("like/like").len(), 1);
+            assert_eq!(computer.youtube.requests("like/removelike").len(), 2);
+            let trigger = Trigger::Repair.file_name();
+            assert!(computer.path(".cache/ytmusicfs").join(trigger).exists());
+        }
+    }
+
+    /// Changes something while the user thinks.
+    struct Meanwhile<'a>(Option<&'a dyn Fn()>);
+
+    impl io::Read for Meanwhile<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let Some(change) = self.0.take() else {
+                return Ok(0);
+            };
+            change();
+            buffer[..2].copy_from_slice(b"y\n");
+            Ok(2)
+        }
+    }
+
+    #[test]
+    fn repair_keeps_what_the_mount_changed_meanwhile() {
+        let computer = dead_songs();
+        let youtube = &computer.youtube;
+        youtube.set_library(&[("PL1", "Mix")], &[]);
+        youtube.set_playlist("PL1", &[("dead1", "One", "Artist", 61)]);
+        let mount = computer.host.core(&computer.config(), "brave").unwrap();
+        mount.load().unwrap();
+        let folders = mount.library.folders();
+        mount.library.listing(&folders[1]).unwrap();
+        let trigger = computer
+            .path(".cache/ytmusicfs")
+            .join(Trigger::Repair.file_name());
+        let refresh = || {
+            assert!(!trigger.exists());
+            let songs = [
+                ("brandnew", "New", "Artist", 60),
+                ("dead1", "One", "Artist", 61),
+                ("dead2", "Two", "Artist", 62),
+                ("fine", "Three", "Artist", 63),
+            ];
+            youtube.set_playlist("LM", &songs);
+            mount.library.refresh(&folders[0]).unwrap();
+        };
+        let mut terminal = Terminal {
+            input: &mut io::BufReader::new(Meanwhile(Some(&refresh))),
+            output: &mut Vec::new(),
+            errors: &mut Vec::new(),
+        };
+        let code = repair(&computer.host, &computer.config(), &mut terminal).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(liked(&computer), ["brandnew", "new1", "fine"]);
+        assert!(trigger.exists());
+        // The playlist has the dead track too, and YouTube goes on listing it there.
+        mount.library.reload();
+        let playing = |tracks: &crate::library::Listing| tracks.tracks[0].id.clone();
+        let saved = mount.library.peek("/playlists/Mix").unwrap();
+        assert_eq!(playing(&saved), "new1");
+        let fetched = mount.library.refresh(&folders[1]).unwrap();
+        assert_eq!(playing(&fetched), "new1");
+        assert_eq!(mount.library.dead_likes(), []);
+        mount.stop();
+    }
+
+    #[test]
+    fn repair_asks_for_the_current_likes_first() {
+        let computer = dead_songs();
+        let youtube = &computer.youtube;
+        // One of the likes was removed on another device.
+        let songs = [
+            ("dead2", "Two", "Artist", 62),
+            ("fine", "Three", "Artist", 63),
+        ];
+        youtube.set_playlist("LM", &songs);
+        youtube.set_answers("search", vec![Answer::Json(search(&[]))]);
+        let (code, output, _) = computer.answer("repair", "y\n");
+        assert_eq!(code, Ok(0));
+        assert!(
+            output.contains("checked 1, repaired 0, removed 1,"),
+            "{output}"
+        );
+        let targets = youtube.requests("like/removelike").into_iter();
+        let targets: Vec<_> = targets
+            .map(|request| request.body["target"].clone())
+            .collect();
+        assert_eq!(targets, [json!({"videoId": "dead2"})]);
+
+        // An answer without a song does not say that the account still likes it.
+        let computer = dead_songs();
+        let youtube = &computer.youtube;
+        for songs in [&songs[1..], &[]] {
+            youtube.set_ytdlp("LM", &[playlist(songs, 3)]);
+            let output = computer.print("repair");
+            let result =
+                "Liked songs repair: checked 2, repaired 0, removed 0, skipped 2, failed 0\n";
+            assert_eq!(output, result);
+        }
+        assert!(youtube.requests("search").is_empty());
+
+        // Without them, nothing is safe to change.
+        let computer = dead_songs();
+        computer.youtube.set_ytdlp("LM", &["ERROR: no".into()]);
+        assert_eq!(computer.error("repair"), "no");
+        assert!(computer.youtube.requests("search").is_empty());
+    }
+
+    #[test]
+    fn a_mount_notices_that_a_song_plays_again() {
+        let computer = dead_songs();
+        computer.youtube.set_track("dead1", "141", b"");
+        computer.youtube.set_track("dead2", "141", b"");
+        let mount = computer.host.core(&computer.config(), "brave").unwrap();
+        mount.library.load_saved();
+        assert!(mount.library.unavailable("dead1").is_some());
+        let output = computer.print("repair");
+        let result = "Liked songs repair: checked 2, repaired 0, removed 0, skipped 2, failed 0\n";
+        assert_eq!(output, result);
+        let trigger = Trigger::Repair.file_name();
+        assert!(computer.path(".cache/ytmusicfs").join(trigger).exists());
+        mount.library.reload();
+        assert!(mount.library.unavailable("dead1").is_none());
+        mount.stop();
+    }
+
+    #[test]
+    fn repair_changes_nothing_without_a_yes() {
+        for answer in ["", "\n", "n\n", "yep\n"] {
+            let computer = dead_songs();
+            let (code, output, _) = computer.answer("repair", answer);
+            assert_eq!(code, Ok(0));
+            let result = "Repair cancelled. No account changes applied.\n\
+                 Liked songs repair: checked 2, repaired 0, removed 0, skipped 2, failed 0\n";
+            assert_eq!(output, format!("{PLAN}{result}"));
+            assert_eq!(liked(&computer), ["dead1", "dead2", "fine"]);
+            assert!(computer.youtube.requests("like/like").is_empty());
+            assert!(computer.youtube.requests("like/removelike").is_empty());
+            let trigger = Trigger::Repair.file_name();
+            assert!(!computer.path(".cache/ytmusicfs").join(trigger).exists());
+        }
+    }
+
+    #[test]
+    fn repair_goes_on_after_a_failure() {
+        let computer = dead_songs();
+        let refused = Answer::Error(400, String::new());
+        computer
+            .youtube
+            .set_answers("like/like", vec![refused.clone()]);
+        let (code, output, _) = computer.answer("repair", "y\n");
+        assert_eq!(code, Ok(1));
+        assert!(
+            output.ends_with("repaired 0, removed 1, skipped 0, failed 1\n"),
+            "{output}"
+        );
+        assert_eq!(liked(&computer), ["dead1", "fine"]);
+
+        let computer = dead_songs();
+        computer
+            .youtube
+            .set_answers("like/removelike", vec![refused]);
+        let (code, output, _) = computer.answer("repair", "y\n");
+        assert_eq!(code, Ok(1));
+        assert!(
+            output.ends_with("repaired 0, removed 0, skipped 0, failed 2\n"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn a_plan_only_mentions_what_it_has() {
+        let song = crate::api::Song {
+            id: "new".into(),
+            title: "New".into(),
+            artists: Vec::new(),
+            duration: None,
+        };
+        let repair = crate::repair::Repair {
+            old_id: "old".into(),
+            path: "/old".into(),
+            old_title: "Old".into(),
+            song,
+            dead_song: None,
+        };
+        let repairs = Plan {
+            repairs: vec![repair],
+            ..Plan::default()
+        };
+        assert_eq!(
+            describe(&repairs),
+            "Planned liked-song account changes:\n- Old\n  unlike: old\n  like:   new (New)"
+        );
+        let dead = Plan {
+            dead: vec![("old".into(), "/old".into())],
+            ..Plan::default()
+        };
+        assert_eq!(
+            describe(&dead),
+            "Planned removals (no replacement found):\n- /old\n  unlike: old"
+        );
+    }
+
+    #[test]
+    fn repair_asks_only_when_there_is_something_to_change() {
+        let computer = Computer::new();
+        assert_eq!(
+            computer.error("repair"),
+            "Missing browser setting. Run: ytmusicfs config set browser brave"
+        );
+        computer.print("config set browser brave");
+        assert_eq!(
+            computer.print("repair"),
+            "Liked songs repair: checked 0, repaired 0, removed 0, skipped 0, failed 0\n"
+        );
+        let computer = dead_songs();
+        let nothing = Answer::Json(search(&[]));
+        let refused = Answer::Error(400, String::new());
+        computer
+            .youtube
+            .set_answers("search", vec![nothing, refused]);
+        let (code, output, _) = computer.run("repair");
+        assert_eq!(code, Ok(1));
+        assert_eq!(
+            output,
+            "Liked songs repair: checked 2, repaired 0, removed 0, skipped 1, failed 1\n"
+        );
+    }
+
+    #[test]
+    fn logs_show_the_last_lines() {
+        let computer = Computer::new();
+        let file = computer.display(".cache/ytmusicfs/logs/ytmusicfs.log");
+        let (code, output, errors) = computer.run("logs");
+        assert_eq!((code, output.as_str()), (Ok(1), ""));
+        assert_eq!(errors, format!("No log file found at {file}\n"));
+        let lines: Vec<_> = (1..=60).map(|number| format!("line {number}\n")).collect();
+        computer.write(".cache/ytmusicfs/logs/ytmusicfs.log", &lines.concat());
+        assert_eq!(computer.print("logs"), lines[10..].concat());
+        assert_eq!(computer.print("logs --tail 2"), "line 59\nline 60\n");
+        assert_eq!(computer.print("logs --tail 99 --debug"), lines.concat());
+        assert_eq!(computer.print("logs --path"), format!("{file}\n"));
+    }
+
+    #[test]
+    fn a_service_is_installed_and_enabled() {
+        let computer = Computer::new();
+        let fails = || {
+            let (code, output, errors) = computer.run("service install");
+            assert_eq!((code, output.as_str()), (Ok(1), ""));
+            assert!(errors.starts_with("Missing saved mount settings. Run: ytmusicfs mount"));
+        };
+        fails();
+        computer.print("config set mount-point music");
+        fails();
+        computer.print("config set browser brave");
+        computer.youtube.add_program("systemctl");
+        let file = computer.display(".config/systemd/user/ytmusicfs.service");
+        assert_eq!(
+            computer.print("service install"),
+            format!("Installed {file}\nsystemctl daemon-reload: ok\nsystemctl enable: ok\n")
+        );
+        assert_eq!(
+            computer.youtube.calls(),
+            [
+                "systemctl --user daemon-reload",
+                "systemctl --user enable ytmusicfs.service"
+            ]
+        );
+        let text = std::fs::read_to_string(&file).unwrap();
+        let program = std::env::current_exe().unwrap();
+        let start = format!("ExecStart=\"{}\" mount --foreground\n", program.display());
+        assert!(text.contains(&start), "{text}");
+        let path = computer.host.path.to_string_lossy();
+        assert!(text.contains(&format!("Environment=\"PATH={path}\"\n")));
+
+        computer.youtube.fail_program("systemctl", "no bus");
+        let (code, output, errors) = computer.run("service install");
+        assert_eq!((code, output), (Ok(1), format!("Installed {file}\n")));
+        assert_eq!(errors, "systemctl daemon-reload failed: no bus\n");
+    }
+
+    #[test]
+    fn a_service_file_survives_special_characters() {
+        assert_eq!(
+            service_file("/a b/$x%\"\\", "/bin:/100%"),
+            "[Unit]\n\
+             Description=YTMusicFS mount\n\
+             \n\
+             [Service]\n\
+             Type=simple\n\
+             Environment=\"PATH=/bin:/100%%\"\n\
+             ExecStart=\"/a b/$x%%\\\"\\\\\" mount --foreground\n\
+             ExecStop=\"/a b/$x%%\\\"\\\\\" unmount\n\
+             Restart=on-failure\n\
+             \n\
+             [Install]\n\
+             WantedBy=default.target\n"
+        );
+    }
+
+    #[test]
+    fn a_service_can_be_controlled() {
+        let computer = Computer::new();
+        let (code, _, errors) = computer.run("service start");
+        assert_eq!(
+            (code, errors.as_str()),
+            (Ok(1), "Missing systemctl in PATH.\n")
+        );
+        computer.youtube.add_program("systemctl");
+        for action in ["start", "stop", "restart", "status"] {
+            assert_eq!(
+                computer.print(&format!("service {action}")),
+                format!("systemctl {action}: ok\n")
+            );
+            let calls = computer.youtube.calls();
+            let expected = format!("systemctl --user {action} ytmusicfs.service");
+            assert_eq!(calls.last(), Some(&expected));
+        }
+    }
+}
