@@ -180,11 +180,11 @@ ytmusicfs cache refresh
 
 - **`cache clear`** removes metadata and cached audio.
 - **`cache refresh`** removes metadata only and keeps cached audio.
-- **Works while mounted.** The mount process detects and applies the change automatically within a few seconds.
+- **Works while mounted.** The mount process detects and applies the change automatically within a few seconds. If you mounted with `--cache-dir`, give the same one here.
 
 ### Repair dead liked songs
 
-When `/liked_songs` contains a dead backing video ID, YTMusicFS tries to repair the local cached path automatically by searching for a verified playable replacement.
+When a track is dead, YTMusicFS searches for a verified playable replacement and plays that one instead, in every folder that has the track.
 That automatic repair does not change your YouTube Music account.
 
 To also fix the liked state in your account, run:
@@ -194,11 +194,12 @@ ytmusicfs repair
 ```
 
 - **Works while mounted.** The mount process detects and applies the change automatically within a few seconds without needing a remount.
-- **Only unavailable tracks.** It only handles tracks already marked unavailable in `/liked_songs`.
+- **Only dead tracks.** It only handles tracks in `/liked_songs` that are marked unavailable or were already replaced locally.
 - **Careful matching.** For each one, it searches YouTube Music by artist and title and verifies that the replacement can stream.
 - **Asks first.** It prints the exact account changes before asking for confirmation.
 - **What it changes.** If confirmed, it likes the replacement video, removes the like from the unavailable video, and updates the local cache.
-- **Safe on failure.** It skips weak matches and reports failed API calls instead of changing your account.
+- **Tracks without a replacement.** When a second search finds none either, it offers to remove the like and the track.
+- **Safe on failure.** It skips weak matches and reports failed API calls. A network error or a rate limit never counts as a dead track.
 
 ### Logs
 
@@ -358,6 +359,6 @@ Every Saturday it also runs a quarter of all the code and lists what lived in th
 "Missed mutants" issue.
 It never blocks a merge: a lived change is a lead, not a failure.
 It uses [cargo-mutants](https://mutants.rs), set up in `.cargo/mutants.toml` and driven by
-`scripts/mutants.sh`. Changes that no test can notice are listed there, each with the reason.
+`scripts/mutants.sh`. Changes that no test can notice go into that file, each with the reason.
 
 </details>

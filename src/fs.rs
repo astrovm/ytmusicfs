@@ -126,7 +126,7 @@ pub struct Entry {
 pub enum OpenFile {
     /// `status.json` as it was when it was opened.
     Status(Vec<u8>),
-    Track(Handle),
+    Track(Box<Handle>),
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -140,6 +140,9 @@ struct Prefetch {
 
 #[derive(Clone, Serialize)]
 struct Refresh {
+    /// Which refresh this is about.
+    #[serde(skip)]
+    number: u64,
     running: bool,
     phase: &'static str,
     last_started: Option<u64>,
@@ -168,8 +171,6 @@ pub struct Core {
     tasks: Arc<Tasks>,
     pub stats: Arc<Stats>,
     refresh: Mutex<Refresh>,
-    /// Held during a refresh, so that a second one waits for its turn.
-    refresh_turn: Mutex<()>,
     precache: Mutex<Precache>,
 }
 
@@ -228,6 +229,7 @@ impl Core {
             tasks,
             stats,
             refresh: Mutex::new(Refresh {
+                number: 0,
                 running: false,
                 phase: "idle",
                 last_started: None,
@@ -236,7 +238,6 @@ impl Core {
                 backoffs: 0,
                 playlist_prefetch: Prefetch::default(),
             }),
-            refresh_turn: Mutex::default(),
             precache: Mutex::default(),
         }))
     }
@@ -414,22 +415,35 @@ impl Core {
         self.wait_for(path, || self.peek_entries(path))
     }
 
-    /// Opens a file. The flag says that its size may still change, so the kernel must ask us
-    /// for every read instead of trusting the size it knows.
-    pub fn peek_open(&self, path: &str) -> Option<Result<(OpenFile, bool), Errno>> {
+    /// Opens a file. The number is its size, if that cannot change anymore.
+    pub fn peek_open(&self, path: &str) -> Option<Result<(OpenFile, Option<u64>), Errno>> {
         if path == STATUS {
-            return Some(Ok((OpenFile::Status(self.status()), true)));
+            return Some(Ok((OpenFile::Status(self.status()), None)));
         }
         let track = self.peek_track(path)?;
-        Some(track.map(|(_, track)| {
-            let handle = Handle::new(path, &track.id, self.track_size(&track));
+        Some(track.map(|(listing, track)| {
             let complete = self.audio.is_complete(&track.id);
-            (OpenFile::Track(handle), !complete)
+            let size = self.track_size(&track);
+            let handle = Handle::new(path, &track.id, size, listing.time());
+            (OpenFile::Track(Box::new(handle)), complete.then_some(size))
         }))
     }
 
-    pub fn open(&self, path: &str) -> Result<(OpenFile, bool), Errno> {
+    pub fn open(&self, path: &str) -> Result<(OpenFile, Option<u64>), Errno> {
         self.wait_for(path, || self.peek_open(path))
+    }
+
+    /// An open file goes on, even when its path is gone.
+    pub fn open_attributes(&self, file: &OpenFile) -> Attributes {
+        let (size, time) = match file {
+            OpenFile::Status(data) => (data.len() as u64, SystemTime::now()),
+            OpenFile::Track(handle) => (self.reader.size(handle), handle.time),
+        };
+        Attributes {
+            is_folder: false,
+            size,
+            time,
+        }
     }
 
     /// Always the first attempt, so this is where a read is counted.
@@ -521,15 +535,20 @@ impl Core {
         true
     }
 
+    /// Starts a refresh, which ends an earlier one.
     fn spawn_refresh(self: &Arc<Self>, refresh_folders: bool) {
+        let number = {
+            let mut refresh = lock(&self.refresh);
+            refresh.number += 1;
+            refresh.number
+        };
         let core = Arc::clone(self);
         self.tasks.spawn(Pool::Service, move || {
-            let _turn = lock(&core.refresh_turn);
             if refresh_folders && let Err(error) = core.library.refresh_folders() {
                 warn!("Failed to refresh the library: {error:#}");
             }
-            if !core.refresh_when_idle() {
-                core.set_refresh(|refresh| {
+            if !core.refresh_when_idle(number) {
+                core.set_refresh(number, |refresh| {
                     refresh.running = false;
                     refresh.phase = "idle";
                     refresh.last_result = Some("cancelled during shutdown".into());
@@ -539,20 +558,27 @@ impl Core {
         });
     }
 
-    fn set_refresh(&self, change: impl FnOnce(&mut Refresh)) {
-        change(&mut lock(&self.refresh));
+    /// Changes the status of a refresh. Returns false when a later one has replaced it.
+    fn set_refresh(&self, number: u64, change: impl FnOnce(&mut Refresh)) -> bool {
+        let mut refresh = lock(&self.refresh);
+        let current = refresh.number == number;
+        if current {
+            change(&mut refresh);
+        }
+        current
     }
 
-    /// Fetches the large lists once the mount is quiet. Returns false when we are stopping.
-    fn refresh_when_idle(&self) -> bool {
-        self.set_refresh(|refresh| {
+    /// Fetches the large lists once the mount is quiet. Returns false when it has to end early.
+    fn refresh_when_idle(&self, number: u64) -> bool {
+        self.set_refresh(number, |refresh| {
             refresh.phase = "scheduled";
             refresh.last_result = Some("waiting for idle filesystem".into());
         });
-        if !self.tasks.sleep(self.timing().refresh_delay) || !self.wait_until_idle() {
+        let start = Instant::now() + self.timing().refresh_delay;
+        if !self.wait_until_idle(number, start) {
             return false;
         }
-        self.set_refresh(|refresh| {
+        self.set_refresh(number, |refresh| {
             refresh.running = true;
             refresh.phase = "liked_songs";
             refresh.last_started = Some(unix_seconds());
@@ -562,38 +588,52 @@ impl Core {
         if let Err(error) = self.library.refresh(&Folder::liked_songs()) {
             result = format!("failed: {error:#}");
         }
-        self.repairer.repair_liked_songs();
-        if !self.prefetch() {
+        for track in self.library.unavailable_liked_songs() {
+            if !self.wait_until_idle(number, start) {
+                return false;
+            }
+            let path = track.path.unwrap_or_default();
+            self.repairer.repair_track(&track.id, &path);
+        }
+        if !self.prefetch(number, start) {
             return false;
         }
-        self.set_refresh(|refresh| {
+        self.set_refresh(number, |refresh| {
             refresh.running = false;
             refresh.phase = "idle";
             refresh.last_finished = Some(unix_seconds());
             refresh.last_result = Some(result);
-        });
-        true
+        })
     }
 
-    fn wait_until_idle(&self) -> bool {
+    /// Waits until `start`, and then until nobody uses the mount. Returns false when the
+    /// refresh should end.
+    fn wait_until_idle(&self, number: u64, start: Instant) -> bool {
         let timing = self.timing();
-        while self.stats.idle() < timing.refresh_idle {
-            self.set_refresh(|refresh| {
-                refresh.backoffs += 1;
-                refresh.last_result = Some("backing off for filesystem activity".into());
+        loop {
+            let started = Instant::now() >= start;
+            let ready = started && self.stats.idle() >= timing.refresh_idle;
+            let current = self.set_refresh(number, |refresh| {
+                if started && !ready {
+                    refresh.backoffs += 1;
+                    refresh.last_result = Some("backing off for filesystem activity".into());
+                }
             });
-            if !self.tasks.sleep(timing.refresh_backoff) {
+            if !current || self.tasks.stopping() {
                 return false;
             }
+            if ready {
+                return true;
+            }
+            self.tasks.sleep(timing.refresh_backoff);
         }
-        !self.tasks.stopping()
     }
 
     /// Fetches the playlists and albums that were never opened.
-    fn prefetch(&self) -> bool {
+    fn prefetch(&self, number: u64, start: Instant) -> bool {
         let mut folders = self.library.folders();
         folders.retain(|folder| folder.kind != Kind::LikedSongs);
-        self.set_refresh(|refresh| {
+        self.set_refresh(number, |refresh| {
             refresh.phase = "playlist_prefetch";
             refresh.playlist_prefetch = Prefetch {
                 queued: folders.len(),
@@ -601,18 +641,18 @@ impl Core {
             };
         });
         for folder in folders {
-            if !self.wait_until_idle() {
+            if !self.wait_until_idle(number, start) {
                 return false;
             }
             if self.library.peek(&folder.path).is_some() {
-                self.set_refresh(|refresh| refresh.playlist_prefetch.skipped += 1);
+                self.set_refresh(number, |refresh| refresh.playlist_prefetch.skipped += 1);
                 continue;
             }
-            self.set_refresh(|refresh| {
+            self.set_refresh(number, |refresh| {
                 refresh.playlist_prefetch.current = Some(folder.name.clone());
             });
             let fetched = self.library.listing(&folder).is_ok();
-            self.set_refresh(|refresh| {
+            self.set_refresh(number, |refresh| {
                 let prefetch = &mut refresh.playlist_prefetch;
                 prefetch.current = None;
                 if fetched {
@@ -850,8 +890,8 @@ pub mod tests {
         let path = "/playlists/Mix/Artist - One.m4a";
         assert!(setup.core.peek_attributes(path).is_none());
         assert!(setup.core.peek_open(path).is_none());
-        let (file, size_may_change) = setup.core.open(path).unwrap();
-        assert!(size_may_change);
+        let (file, final_size) = setup.core.open(path).unwrap();
+        assert_eq!(final_size, None);
         assert!(setup.core.peek_read(&file, 0, 4096).is_none());
         assert_eq!(setup.core.read(&file, 0, 4096).unwrap(), data[..4096]);
         let rest = setup.core.peek_read(&file, 4096, 4096).unwrap();
@@ -862,7 +902,7 @@ pub mod tests {
         assert_eq!(status["recent_handles"][0]["path"], path);
         assert!(status["stats"]["read_total_ms"].as_f64().unwrap() > 0.0);
         assert!(setup.core.reader.precache("a1", path));
-        assert!(!setup.core.open(path).unwrap().1);
+        assert_eq!(setup.core.open(path).unwrap().1, Some(5000));
     }
 
     #[test]
@@ -951,8 +991,8 @@ pub mod tests {
     fn status_json_tells_what_the_mount_does() {
         let setup = setup(quick());
         let core = &setup.core;
-        let (file, size_may_change) = core.open(STATUS).unwrap();
-        assert!(size_may_change);
+        let (file, final_size) = core.open(STATUS).unwrap();
+        assert_eq!(final_size, None);
         let text = core.read(&file, 0, 1 << 20).unwrap();
         assert_eq!(text.last(), Some(&b'\n'));
         assert_eq!(core.read(&file, 5, 10).unwrap(), text[5..15]);
@@ -1140,6 +1180,8 @@ pub mod tests {
     fn stopping_ends_a_refresh_in_the_middle() {
         let setup = setup(quick());
         setup.youtube.set_ytdlp("LM", &["HANG".into()]);
+        let library = &setup.core.library;
+        library.mark_unavailable("a1", "/liked_songs/Artist - One.m4a", "gone");
         setup.core.start(false);
         eventually("the refresh", || setup.youtube.calls_about("LM") == 1);
         assert_eq!(status(&setup.core)["refresh"]["phase"], "liked_songs");
@@ -1148,6 +1190,7 @@ pub mod tests {
         setup.core.stop();
         assert!(start.elapsed() < LONG);
         assert_eq!(setup.youtube.calls_about("PL1"), 0);
+        assert!(setup.youtube.requests("search").is_empty());
         assert_eq!(status(&setup.core)["refresh"]["phase"], "idle");
     }
 
@@ -1173,6 +1216,76 @@ pub mod tests {
             names(core, "/playlists/Mix") == ["Artist - Three.m4a"]
         });
         core.stop();
+    }
+
+    #[test]
+    fn a_request_does_not_wait_for_a_quiet_mount() {
+        let mut timing = quick();
+        timing.refresh_idle = NEVER;
+        let setup = setup(timing);
+        let core = &setup.core;
+        core.start(false);
+        setup.youtube.set_playlist("PL2", &[]);
+        // More requests than there are threads.
+        for number in 0..8 {
+            let name = format!("New {number}");
+            setup
+                .youtube
+                .set_library(&[("PL1", "Mix"), ("PL2", &name)], &[]);
+            setup.trigger(Trigger::Refresh);
+            eventually("the new library", || {
+                names(core, "/playlists") == ["Mix", &name]
+            });
+        }
+        names(core, "/playlists/Mix");
+        eventually("a download", || core.stats.get("precache_completed") >= 1);
+        assert_eq!(status(core)["refresh"]["phase"], "scheduled");
+        assert_eq!(setup.youtube.calls_about("LM"), 0);
+        core.stop();
+    }
+
+    #[test]
+    fn a_later_refresh_replaces_the_earlier_one() {
+        let setup = setup(quick());
+        let core = &setup.core;
+        lock(&core.refresh).number = 2;
+        assert!(!core.set_refresh(1, |refresh| refresh.running = true));
+        assert!(!core.refresh_when_idle(1));
+        assert_eq!(status(core)["refresh"]["running"], false);
+        assert!(core.refresh_when_idle(2));
+        assert_eq!(status(core)["refresh"]["last_result"], "ok");
+        core.stop();
+        assert!(!core.refresh_when_idle(2));
+    }
+
+    #[test]
+    fn stopping_ends_a_wait_for_a_quiet_mount() {
+        let mut timing = quick();
+        timing.precache_idle = NEVER;
+        let setup = setup(timing);
+        names(&setup.core, "/playlists/Mix");
+        eventually("the wait", || {
+            status(&setup.core)["precache"]["active"] == true
+        });
+        // Without a stop, this waits until `precache_idle` is over.
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| setup.core.run_precache());
+            setup.core.stop();
+            waiting.join().unwrap();
+        });
+        assert_eq!(setup.core.stats.get("precache_started"), 0);
+    }
+
+    #[test]
+    fn stopping_ends_repairs_and_prefetching() {
+        let setup = setup(quick());
+        let core = &setup.core;
+        core.library
+            .mark_unavailable("a1", "/liked_songs/Artist - One.m4a", "gone");
+        core.tasks.stop(LONG);
+        assert!(!core.refresh_when_idle(0));
+        assert!(!core.prefetch(0, Instant::now()));
+        assert!(setup.youtube.requests("search").is_empty());
     }
 
     #[test]

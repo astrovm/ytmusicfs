@@ -18,7 +18,7 @@ use crate::mount::{SignalWatch, leave_terminal};
 use crate::repair::Plan;
 use crate::{logging, store, system};
 
-const JS_RUNTIMES: [&str; 5] = ["node", "bun", "deno", "qjs", "quickjs"];
+const JS_RUNTIMES: [&str; 4] = ["node", "bun", "deno", "qjs"];
 const MOUNT_HINT: &str = "ytmusicfs mount --mount-point ~/Music/ytmusic --browser brave";
 /// A background mount prints this once it works. The command that started it then ends.
 const READY: &str = "ytmusicfs: ready";
@@ -234,9 +234,13 @@ pub fn run(arguments: Vec<OsString>, host: &Host, terminal: &mut Terminal) -> u8
             return u8::try_from(error.exit_code()).unwrap_or(2);
         }
     };
+    if let Err(error) = command.start_logging(host) {
+        // The log cannot say it.
+        let _printed = terminal.complain(format!("Failed to open the log: {error:#}"));
+        return 1;
+    }
     command
-        .start_logging(host)
-        .and_then(|()| command.run(&arguments, host, terminal))
+        .run(&arguments, host, terminal)
         .unwrap_or_else(|error| {
             error!("{error:#}");
             1
@@ -344,7 +348,8 @@ fn mount_in_background(arguments: &[OsString], terminal: &mut Terminal) -> Resul
         if line == READY {
             return Ok(0);
         }
-        terminal.print(line)?;
+        // The mount goes on when nobody reads this.
+        let _printed = terminal.print(line);
     }
     let code = child.wait()?.code();
     Ok(code.and_then(|code| u8::try_from(code).ok()).unwrap_or(1))
@@ -382,15 +387,15 @@ fn mount(
         signals.serve(&core, &mount_point, || {
             saved.insert(MOUNT_POINT.into(), json!(mount_point.to_string_lossy()));
             saved.insert(BROWSER.into(), json!(browser));
-            let recorded = config
-                .save(&saved)
-                .and_then(|()| config.save_mount(&mount_point, &browser));
-            if let Err(error) = recorded {
+            let settings = config.save(&saved);
+            let mount = config.save_mount(&mount_point, &browser);
+            for error in [settings, mount].into_iter().filter_map(Result::err) {
                 error!("Failed to save the settings: {error}");
             }
             core.start(refresh_folders);
             if background {
-                println!("{READY}");
+                // Fails when whoever started this is gone.
+                let _printed = writeln!(io::stdout(), "{READY}");
                 if let Err(error) = leave_terminal() {
                     error!("Failed to leave the terminal: {error}");
                 }
@@ -510,8 +515,17 @@ fn cache(host: &Host, config: &Config, action: CacheAction, terminal: &mut Termi
         CacheAction::Refresh => ("refresh", Trigger::Refresh, &[]),
     };
     if let Some(active) = host.active_mount() {
+        let ours = config::text(&config.load_mount(), "mount_point").map(PathBuf::from);
+        let (is_ours, active) = (ours.as_ref() == Some(&active), active.display());
+        if !is_ours {
+            terminal.complain(format!(
+                "The mount at {active} does not use the cache in {}. Give its --cache-dir, or \
+                 unmount first.",
+                folder.display()
+            ))?;
+            return Ok(1);
+        }
         config::write_atomically(&folder.join(trigger.file_name()), b"")?;
-        let active = active.display();
         terminal.print(format!("Cache {name}: trigger sent to mount at {active}"))?;
         return Ok(0);
     }
@@ -571,7 +585,9 @@ fn repair(host: &Host, config: &Config, terminal: &mut Terminal) -> Result<u8> {
     let browser = config::text(&config.load(), BROWSER)
         .context("Missing browser setting. Run: ytmusicfs config set browser brave")?;
     let core = host.core(config, &browser)?;
-    let result = repair_with(&core, config, terminal);
+    let result = SignalWatch::start(&core)
+        .map_err(Into::into)
+        .and_then(|_signals| repair_with(&core, config, terminal));
     core.stop();
     result
 }
@@ -699,7 +715,8 @@ fn service_file(program: &str, path: &str) -> String {
         let text = text.replace('\\', "\\\\").replace('"', "\\\"");
         format!("\"{}\"", text.replace('%', "%%"))
     };
-    let program = quote(program).replace('$', "$$");
+    // systemd replaces variables in arguments, but not in the name of the program.
+    let program = quote(program);
     let path = quote(&format!("PATH={path}"));
     format!(
         "[Unit]\n\
@@ -829,6 +846,8 @@ mod tests {
                 self.display(path)
             );
             self.write("mountinfo", &line);
+            let mount = json!({"mount_point": self.path(path)}).to_string();
+            self.write(".cache/ytmusicfs/mount.json", &mount);
         }
 
         fn config(&self) -> Config {
@@ -907,7 +926,8 @@ mod tests {
         let computer = Computer::new();
         computer.write(".cache", "a file where a folder should be");
         let (code, output, errors) = whole_on(&computer, &["ytmusicfs", "status"]);
-        assert_eq!((code, output.as_str(), errors.as_str()), (1, "", ""));
+        assert_eq!((code, output.as_str()), (1, ""));
+        assert!(errors.starts_with("Failed to open the log: "), "{errors}");
         // `logs` does not write there.
         let (code, _, errors) = whole_on(&computer, &["ytmusicfs", "logs"]);
         assert_eq!(code, 1);
@@ -1229,6 +1249,20 @@ mod tests {
         assert!(computer.path(".cache/ytmusicfs/cache.db").exists());
     }
 
+    #[test]
+    fn a_mount_does_not_clear_another_cache() {
+        let computer = Computer::new();
+        computer.set_mounted("music");
+        computer.write("other/cache.db", "x");
+        let (code, output, errors) = computer.run("cache clear --cache-dir other");
+        assert_eq!((code, output.as_str()), (Ok(1), ""));
+        let (music, other) = (computer.display("music"), computer.display("other"));
+        let start = format!("The mount at {music} does not use the cache in {other}. ");
+        assert!(errors.starts_with(&start), "{errors}");
+        assert!(computer.path("other/cache.db").exists());
+        assert!(!computer.path("other/.clear_trigger").exists());
+    }
+
     /// A liked song that can be replaced, one that cannot, and one that fails.
     fn dead_songs() -> Computer {
         let computer = Computer::new();
@@ -1454,8 +1488,8 @@ mod tests {
              [Service]\n\
              Type=simple\n\
              Environment=\"PATH=/bin:/100%%\"\n\
-             ExecStart=\"/a b/$$x%%\\\"\\\\\" mount --foreground\n\
-             ExecStop=\"/a b/$$x%%\\\"\\\\\" unmount\n\
+             ExecStart=\"/a b/$x%%\\\"\\\\\" mount --foreground\n\
+             ExecStop=\"/a b/$x%%\\\"\\\\\" unmount\n\
              Restart=on-failure\n\
              \n\
              [Install]\n\

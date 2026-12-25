@@ -86,9 +86,19 @@ impl<T> Opened<T> {
         self.items.get(&handle.0).cloned()
     }
 
+    fn find(&self, accept: impl Fn(&T) -> bool) -> Option<Arc<T>> {
+        self.items.values().find(|item| accept(item)).cloned()
+    }
+
     fn remove(&mut self, handle: FileHandle) -> Option<Arc<T>> {
         self.items.remove(&handle.0)
     }
+}
+
+/// An open file, and the number of its path.
+struct Open {
+    number: INodeNo,
+    file: OpenFile,
 }
 
 /// An entry of an open folder: its number, kind and name.
@@ -100,7 +110,9 @@ struct Shared {
     uid: u32,
     gid: u32,
     inodes: Mutex<Inodes>,
-    files: Mutex<Opened<OpenFile>>,
+    files: Mutex<Opened<Open>>,
+    /// The last size of each file that the kernel was told.
+    sizes: Mutex<HashMap<INodeNo, u64>>,
     folders: Mutex<Opened<Vec<Listed>>>,
 }
 
@@ -109,7 +121,9 @@ pub struct Fuse {
 }
 
 impl Shared {
+    /// Describes a file to the kernel.
     fn attributes(&self, number: INodeNo, attributes: &Attributes) -> FileAttr {
+        lock(&self.sizes).insert(number, attributes.size);
         let (kind, perm, nlink) = if attributes.is_folder {
             (FileType::Directory, 0o755, 2)
         } else {
@@ -132,6 +146,16 @@ impl Shared {
             blksize: 4096,
             flags: 0,
         }
+    }
+
+    /// A file that is open keeps its attributes when its folder forgets it.
+    fn open_attributes(&self, number: INodeNo, handle: Option<FileHandle>) -> Option<Attributes> {
+        let open = {
+            let files = lock(&self.files);
+            let same = || files.find(|open| open.number == number);
+            handle.and_then(|handle| files.get(handle)).or_else(same)?
+        };
+        Some(self.core.open_attributes(&open.file))
     }
 
     fn path(&self, number: INodeNo) -> Result<Arc<str>, Errno> {
@@ -180,6 +204,7 @@ impl Fuse {
                 gid: getgid().as_raw(),
                 inodes: Mutex::new(Inodes::new()),
                 files: Opened::new(),
+                sizes: Mutex::default(),
                 folders: Opened::new(),
             }),
         }
@@ -261,7 +286,7 @@ impl Filesystem for Fuse {
         &self,
         _request: &Request,
         number: INodeNo,
-        _handle: Option<FileHandle>,
+        handle: Option<FileHandle>,
         reply: ReplyAttr,
     ) {
         let started = Instant::now();
@@ -270,7 +295,10 @@ impl Filesystem for Fuse {
         self.answer(
             reply,
             path,
-            |shared, path| shared.core.peek_attributes(path),
+            |shared, path| {
+                let open = shared.open_attributes(number, handle).map(Ok);
+                open.or_else(|| shared.core.peek_attributes(path))
+            },
             |shared, path| shared.core.attributes(path),
             move |shared, reply, result| {
                 let (stats, timing) = (&shared.core.stats, shared.core.timing());
@@ -355,14 +383,17 @@ impl Filesystem for Fuse {
             path,
             |shared, path| shared.core.peek_open(path),
             |shared, path| shared.core.open(path),
-            |shared, reply, result| match result {
-                Ok((_, (file, size_may_change))) => {
-                    let handle = lock(&shared.files).add(file);
-                    let flags = if size_may_change {
-                        FopenFlags::FOPEN_DIRECT_IO
-                    } else {
+            move |shared, reply, result| match result {
+                Ok((_, (file, final_size))) => {
+                    // The kernel stops at the size it knows. When that one is not right, it
+                    // must ask us for every read.
+                    let known = lock(&shared.sizes).get(&number).copied();
+                    let flags = if final_size.is_some() && final_size == known {
                         FopenFlags::empty()
+                    } else {
+                        FopenFlags::FOPEN_DIRECT_IO
                     };
+                    let handle = lock(&shared.files).add(Open { number, file });
                     reply.opened(handle, flags);
                 }
                 Err(error) => reply.error(error),
@@ -386,8 +417,8 @@ impl Filesystem for Fuse {
         self.answer(
             reply,
             file,
-            |shared, file| shared.core.peek_read(file, offset, size),
-            move |shared, file| shared.core.read(file, offset, size),
+            |shared, open| shared.core.peek_read(&open.file, offset, size),
+            move |shared, open| shared.core.read(&open.file, offset, size),
             |_, reply, result| match result {
                 Ok((_, data)) => reply.data(&data),
                 Err(error) => reply.error(error),
@@ -406,7 +437,7 @@ impl Filesystem for Fuse {
         reply: ReplyEmpty,
     ) {
         let file = lock(&self.shared.files).remove(handle);
-        let _closed = file.inspect(|file| self.shared.core.close(file));
+        let _closed = file.inspect(|open| self.shared.core.close(&open.file));
         reply.ok();
     }
 }
@@ -639,6 +670,56 @@ mod tests {
     }
 
     #[test]
+    fn an_open_track_goes_on_when_its_folder_is_gone() {
+        let mounted = Mounted::new(quick());
+        let core = &mounted.setup.core;
+        let data = audio(1_000_000, 1);
+        mounted.setup.youtube.set_track("a1", "141", &data);
+        let path = mounted.path("playlists/Mix/Artist - One.m4a");
+        names(&mounted.path("playlists/Mix"));
+        eventually("the download", || core.stats.get("precache_completed") >= 1);
+        let mut file = File::open(&path).unwrap();
+        let mut start = vec![0; 500_000];
+        file.read_exact(&mut start).unwrap();
+        mounted.setup.trigger(Trigger::Refresh);
+        core.load().unwrap();
+        mounted
+            .setup
+            .youtube
+            .set_ytdlp("PL1", &["ERROR: no".into()]);
+        assert!(fs::metadata(&path).is_err());
+        let mut rest = Vec::new();
+        file.read_to_end(&mut rest).unwrap();
+        assert!([start, rest].concat() == data);
+        assert_eq!(file.metadata().unwrap().len(), 1_000_000);
+        // Another file is still looked up.
+        assert!(fs::metadata(mounted.path("playlists")).unwrap().is_dir());
+    }
+
+    #[test]
+    fn a_track_that_was_listed_too_small_is_read_completely() {
+        let mut timing = quick();
+        timing.kernel_memory = Duration::from_secs(60);
+        let setup = setup(timing);
+        // Without a duration, there is only a guess.
+        setup
+            .youtube
+            .set_playlist("PL1", &[("a1", "One", "Artist", 0)]);
+        let data = audio(3_000_000, 1);
+        setup.youtube.set_track("a1", "141", &data);
+        let mounted = Mounted::with(setup);
+        let core = &mounted.setup.core;
+        let path = mounted.path("playlists/Mix/Artist - One.m4a");
+        assert_eq!(fs::metadata(&path).unwrap().len(), 1024 * 1024);
+        names(&mounted.path("playlists/Mix"));
+        eventually("the download", || core.stats.get("precache_completed") == 1);
+        let mut read = Vec::new();
+        File::open(&path).unwrap().read_to_end(&mut read).unwrap();
+        assert_eq!(read.len(), data.len());
+        assert!(read == data);
+    }
+
+    #[test]
     fn a_track_that_the_kernel_remembers_can_be_gone() {
         let mut timing = quick();
         timing.kernel_memory = Duration::from_secs(60);
@@ -649,6 +730,26 @@ mod tests {
         library.mark_unavailable("a1", "/playlists/Mix/Artist - One.m4a", "gone");
         assert!(fs::metadata(&path).is_ok());
         assert_eq!(File::open(&path).unwrap_err().kind(), ErrorKind::NotFound);
+    }
+
+    /// Such a handle names a file without opening it, so the kernel asks about the path.
+    #[test]
+    fn a_track_can_be_asked_about_after_its_folder_is_gone() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mounted = Mounted::new(quick());
+        let core = &mounted.setup.core;
+        let mut options = fs::OpenOptions::new();
+        options.read(true).custom_flags(nix::libc::O_PATH);
+        let path = mounted.path("playlists/Mix/Artist - One.m4a");
+        let file = options.open(path).unwrap();
+        mounted.setup.trigger(Trigger::Refresh);
+        core.load().unwrap();
+        assert!(core.library.peek("/playlists/Mix").is_none());
+        assert!(file.metadata().unwrap().is_file());
+        assert!(core.library.peek("/playlists/Mix").is_some());
+        let path = "/playlists/Mix/Artist - One.m4a";
+        core.library.mark_unavailable("a1", path, "gone");
+        assert_eq!(file.metadata().unwrap_err().kind(), ErrorKind::NotFound);
     }
 
     #[test]
@@ -681,7 +782,8 @@ mod tests {
         library.mark_unavailable("a1", "/playlists/Mix/Artist - One.m4a", "gone");
         let code = |error: std::io::Error| error.raw_os_error();
         let expected = Some(nix::errno::Errno::ENOENT as i32);
-        assert_eq!(file.metadata().err().and_then(code), expected);
+        assert!(file.metadata().is_ok());
+        assert_eq!(fs::metadata(&path).err().and_then(code), expected);
         assert_eq!(file.read_at(&mut [0], 0).err().and_then(code), expected);
         assert_eq!(File::open(&path).err().and_then(code), expected);
     }

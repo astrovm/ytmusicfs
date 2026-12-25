@@ -4,14 +4,17 @@
 //! a server's address is in the environment, it is `ytmusicfs` with that server.
 
 use std::fs;
+use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output, Stdio};
 
-use fake_youtube::{YouTube, audio, eventually};
+use fake_youtube::{Answer, YouTube, audio, eventually, search};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
+use serde_json::json;
 use tempfile::TempDir;
+use ytmusicfs::store::Store;
 
 const ORIGIN: &str = "YTMUSICFS_TEST_ORIGIN";
 
@@ -19,7 +22,7 @@ fn main() -> ExitCode {
     if let Ok(origin) = std::env::var(ORIGIN) {
         return ytmusicfs::cli::main(&origin);
     }
-    let tests: [(&str, fn()); 8] = [
+    let tests: [(&str, fn()); 11] = [
         ("the_installed_program_works", the_installed_program_works),
         ("a_background_mount", a_background_mount),
         ("a_mount_that_fails", a_mount_that_fails),
@@ -28,7 +31,13 @@ fn main() -> ExitCode {
             a_mount_without_settings_file,
         ),
         ("a_mount_that_cannot_leave", a_mount_that_cannot_leave),
+        (
+            "a_mount_outlives_its_first_reader",
+            a_mount_outlives_its_first_reader,
+        ),
         ("a_signal_unmounts", a_signal_unmounts),
+        ("an_ignored_signal", an_ignored_signal),
+        ("a_signal_while_repair_asks", a_signal_while_repair_asks),
         ("a_signal_before_the_mount", a_signal_before_the_mount),
         (
             "a_signal_does_not_wait_for_a_paused_player",
@@ -246,9 +255,11 @@ fn a_mount_that_cannot_leave() {
     let mut command = user.command(&arguments);
     let mut child = command
         .process_group(0)
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
+    // Nobody reads that it is ready either.
+    drop(child.stdout.take());
     eventually("the mount", || user.is_mounted());
     eventually("the message", || {
         user.log()
@@ -274,15 +285,90 @@ fn a_signal_unmounts() {
     }
 }
 
-fn a_signal_before_the_mount() {
+/// For example `ytmusicfs mount | head -1`.
+fn a_mount_outlives_its_first_reader() {
     let user = User::new();
-    user.youtube.set_cookies(Some("HANG\n"));
-    let mut command = user.command(&["mount", "-f", "-m", "music", "-b", "brave"]);
+    let mut command = user.command(&["mount", "-m", "music", "-b", "brave"]);
+    let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+    drop(child.stdout.take());
+    assert!(child.wait().unwrap().success());
+    assert!(user.is_mounted());
+    let track = user.path("music/playlists/Mix/Artist - One.m4a");
+    assert!(fs::read(track).unwrap() == audio(700_000, 1));
+    user.succeed(&["unmount"]);
+}
+
+/// `nohup` starts a program that way.
+fn an_ignored_signal() {
+    let user = User::new();
+    let script = r#"trap "" HUP; exec "$0" mount -f -m music -b brave"#;
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", script])
+        .arg(std::env::current_exe().unwrap())
+        .env_clear()
+        .current_dir(user.home.path());
+    for (name, value) in user.command(&[]).get_envs() {
+        command.env(name, value.unwrap());
+    }
     let mut child = command.stdout(Stdio::null()).spawn().unwrap();
-    eventually("the browser", || !user.youtube.calls().is_empty());
-    kill(Pid::from_raw(child.id().cast_signed()), Signal::SIGTERM).unwrap();
-    assert_eq!(child.wait().unwrap().code(), Some(128 + 15));
+    eventually("the mount", || user.is_mounted());
+    let pid = Pid::from_raw(child.id().cast_signed());
+    kill(pid, Signal::SIGHUP).unwrap();
+    let track = user.path("music/playlists/Mix/Artist - One.m4a");
+    assert!(fs::read(track).unwrap() == audio(700_000, 1));
+    assert!(child.try_wait().unwrap().is_none());
+    kill(pid, Signal::SIGTERM).unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+fn a_signal_while_repair_asks() {
+    let user = User::new();
+    let song = ("new", "One", "Artist", 61);
+    user.youtube
+        .set_answers("search", vec![Answer::Json(search(&[song]))]);
+    user.youtube.set_track("new", "141", b"");
+    user.succeed(&["config", "set", "browser", "brave"]);
+    let store = Store::open(&user.path(".cache/ytmusicfs/cache.db")).unwrap();
+    let dead =
+        json!({"videoId": "dead", "path": "/liked_songs/Artist - One.m4a", "reason": "gone"});
+    store.set("unavailable:dead", &dead);
+    drop(store);
+    let mut command = user.command(&["repair"]);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Waiting for the program would close this, which is an answer too.
+    let input = child.stdin.take();
+    let mut text = Vec::new();
+    let mut output = child.stdout.take().unwrap();
+    while !text.ends_with(b"? [y/N] ") {
+        let mut byte = [0];
+        let count = output.read(&mut byte).unwrap();
+        assert_eq!(count, 1, "{}", String::from_utf8_lossy(&text));
+        text.push(byte[0]);
+    }
+    assert_eq!(user.cookie_folders(), 1);
+    kill(Pid::from_raw(child.id().cast_signed()), Signal::SIGINT).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(128 + 2));
     assert_eq!(user.cookie_folders(), 0);
+    drop(input);
+}
+
+fn a_signal_before_the_mount() {
+    // Several times, because its threads end in any order.
+    for _ in 0..10 {
+        let user = User::new();
+        user.youtube.set_cookies(Some("HANG\n"));
+        let mut command = user.command(&["mount", "-f", "-m", "music", "-b", "brave"]);
+        let mut child = command.stdout(Stdio::null()).spawn().unwrap();
+        eventually("the browser", || !user.youtube.calls().is_empty());
+        kill(Pid::from_raw(child.id().cast_signed()), Signal::SIGTERM).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(128 + 15));
+        assert_eq!(user.cookie_folders(), 0);
+    }
 }
 
 fn a_signal_does_not_wait_for_a_paused_player() {

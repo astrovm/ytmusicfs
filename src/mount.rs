@@ -34,7 +34,11 @@ pub struct SignalWatch {
 
 impl SignalWatch {
     pub fn start(core: &Arc<Core>) -> io::Result<Self> {
-        let mut signals = Signals::new([SIGHUP, SIGINT, SIGTERM])?;
+        let ignored = ignored_signals(&std::fs::read_to_string("/proc/self/status")?);
+        let mut wanted = vec![SIGHUP, SIGINT, SIGTERM];
+        // `nohup` and similar programs ask to go on after them.
+        wanted.retain(|signal| ignored >> (signal - 1) & 1 == 0);
+        let mut signals = Signals::new(wanted)?;
         let watch = Self {
             signals: signals.handle(),
             mount: Arc::default(),
@@ -46,15 +50,17 @@ impl SignalWatch {
             .spawn(move || {
                 for signal in signals.forever() {
                     info!("Received signal {signal}");
-                    if let Some(mount) = lock(&mount).as_mut() {
-                        let result = mount.unmounter.unmount();
-                        std::thread::sleep(GRACE);
-                        // Usually the program has ended by now.
-                        let _sent = mount.ended.send(result);
-                    } else {
+                    let mut current = lock(&mount);
+                    let Some(mut mount) = current.take() else {
+                        // Still locked, so that dropping the watch waits for this.
                         core.stop();
                         std::process::exit(128 + signal);
-                    }
+                    };
+                    drop(current);
+                    let result = mount.unmounter.unmount();
+                    std::thread::sleep(GRACE);
+                    // Usually the program has ended by now.
+                    let _sent = mount.ended.send(result);
                 }
             })?;
         Ok(watch)
@@ -93,9 +99,20 @@ impl SignalWatch {
 }
 
 impl Drop for SignalWatch {
+    /// After a signal, the program ends with the code of the signal. What its end broke must
+    /// not end the program first.
     fn drop(&mut self) {
         self.signals.close();
+        let _ended = lock(&self.mount);
     }
+}
+
+/// The signals this program was started to ignore, one bit for each.
+fn ignored_signals(status: &str) -> u64 {
+    let mut lines = status.lines();
+    let mask = lines.find_map(|line| line.strip_prefix("SigIgn:"));
+    mask.and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+        .unwrap_or(0)
 }
 
 /// Lets go of the terminal, for a mount that continues in the background.
@@ -159,6 +176,30 @@ pub mod tests {
         pub fn path(&self, path: &str) -> PathBuf {
             self.folder.path().join(path)
         }
+    }
+
+    #[test]
+    fn signals_that_were_ignored_stay_ignored() {
+        assert_eq!(
+            ignored_signals("SigBlk:\t0\nSigIgn:\t0000000000001001\n"),
+            0x1001
+        );
+        assert_eq!(ignored_signals("SigIgn:\tx\n"), 0);
+        assert_eq!(ignored_signals(""), 0);
+    }
+
+    /// Until a signal has ended the program, nothing else may end it with another code.
+    #[test]
+    fn the_end_of_a_watch_waits_for_a_signal() {
+        let setup = setup(quick());
+        let watch = SignalWatch::start(&setup.core).unwrap();
+        let mount = Arc::clone(&watch.mount);
+        let handling_a_signal = lock(&mount);
+        let end = std::thread::spawn(move || drop(watch));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!end.is_finished());
+        drop(handling_a_signal);
+        end.join().unwrap();
     }
 
     impl Drop for Mounted {

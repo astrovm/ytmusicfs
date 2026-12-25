@@ -12,6 +12,7 @@ if [[ ${1:-} != --inside ]]; then
     mkdir -p "$scratch"
     nice -n 10 podman build -t "$image" -f "$repo/scripts/Containerfile.test" "$repo/scripts"
     exec nice -n 10 podman run --rm --cpus "${CARGO_BUILD_JOBS:-4}" --memory 12g \
+        --pids-limit 16384 \
         --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
         --volume "$repo:/app" --volume "$scratch:/tmp" \
         --env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" \
@@ -44,7 +45,15 @@ case "$mode" in
         lint
         scripts/coverage.sh
         ;;
-    mutants) scripts/mutants.sh "$@" ;;
+    mutants)
+        status=0
+        scripts/mutants.sh "$@" || status=$?
+        # A test that was killed while it read its own mount waits for that mount forever, and
+        # the container waits for the test.
+        findmnt --raw --noheadings --output TARGET --source ytmusicfs |
+            while read -r folder; do umount --force --lazy "$folder"; done
+        exit "$status"
+        ;;
     *)
         echo "Unknown check: $mode" >&2
         exit 2

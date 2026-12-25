@@ -91,7 +91,9 @@ fn load(path: &Path) -> Map<String, Value> {
 fn save(path: &Path, values: &Map<String, Value>) -> io::Result<()> {
     let mut text = serde_json::to_string_pretty(values)?;
     text.push('\n');
-    write_atomically(path, text.as_bytes())
+    // Someone's settings can be a link to a file elsewhere, which should stay a link.
+    let real = std::fs::canonicalize(path);
+    write_atomically(real.as_deref().unwrap_or(path), text.as_bytes())
 }
 
 /// Replaces a file in one step, so a reader never sees half of it.
@@ -107,6 +109,20 @@ pub fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_link_to_the_settings_stays_a_link() {
+        let home = tempfile::tempdir().unwrap();
+        let config = Config::new(home.path(), None).unwrap();
+        let real = home.path().join("dotfiles.json");
+        std::fs::write(&real, "{}").unwrap();
+        std::os::unix::fs::symlink(&real, &config.config_file).unwrap();
+        let mut values = Map::new();
+        values.insert(BROWSER.into(), "brave".into());
+        config.save(&values).unwrap();
+        assert!(config.config_file.is_symlink());
+        assert_eq!(load(&real), values);
+    }
 
     #[test]
     fn settings_round_trip_in_the_python_layout() {

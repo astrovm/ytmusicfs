@@ -56,7 +56,10 @@ esac
 # GitHub shuts the runner down, which loses every mutant in the part. With one, the
 # test aborts and the mutant counts as caught. Only test programs get the limit,
 # not rustc. 8 GiB is half of a hosted runner.
+# The tests handle SIGTERM, which is how cargo-mutants ends a test that hangs. `timeout` passes
+# it on and kills what is left 5 seconds later.
 if command -v prlimit >/dev/null; then
-    export "CARGO_TARGET_$(uname -m | tr '[:lower:]' '[:upper:]')_UNKNOWN_LINUX_GNU_RUNNER=prlimit --as=$((8 << 30))"
+    runner="timeout --foreground --kill-after=5 1h prlimit --as=$((8 << 30))"
+    export "CARGO_TARGET_$(uname -m | tr '[:lower:]' '[:upper:]')_UNKNOWN_LINUX_GNU_RUNNER=$runner"
 fi
 cargo mutants "${args[@]}"

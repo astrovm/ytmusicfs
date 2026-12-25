@@ -3,13 +3,14 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use log::{debug, info, warn};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 use crate::api::{Api, Song};
-use crate::library::{Library, Track, Unavailable, parent_and_name};
+use crate::library::{Library, Track, parent_and_name};
 use crate::streams::Streams;
+use crate::ytdlp::StreamError;
 
 /// The score of the same title. The same artist adds 3 more.
 const SAME_TITLE: usize = 5;
@@ -54,13 +55,16 @@ impl Repairer {
     /// Looks for replacements of every unavailable liked song.
     pub fn plan(&self) -> Plan {
         let mut plan = Plan::default();
-        for track in self.library.unavailable_liked_songs() {
+        let dead = self.library.unavailable_liked_songs().into_iter();
+        let dead = dead.map(|track| (track.id, track.path.unwrap_or_default(), None));
+        let replaced = self.library.replaced_liked_songs().into_iter();
+        let replaced = replaced.map(|track| (track.id, track.path, Some(track.song)));
+        for (id, path, song) in dead.chain(replaced) {
             plan.checked += 1;
-            let path = track.path.clone().unwrap_or_default();
-            let searched_before = self.library.has_no_replacement(&track.id);
-            match self.plan_one(&track) {
+            let searched_before = self.library.has_no_replacement(&id);
+            match self.plan_one(&id, &path, song) {
                 Ok(Some(repair)) => plan.repairs.push(repair),
-                Ok(None) if searched_before => plan.dead.push((track.id, path)),
+                Ok(None) if searched_before => plan.dead.push((id, path)),
                 Ok(None) => plan.skipped += 1,
                 Err(error) => {
                     warn!("Failed to repair {path}: {error:#}");
@@ -71,25 +75,40 @@ impl Repairer {
         plan
     }
 
-    fn plan_one(&self, unavailable: &Unavailable) -> Result<Option<Repair>> {
-        let id = &unavailable.id;
-        let path = unavailable.path.clone().unwrap_or_default();
-        let track = self.library.find_track(id, &path);
-        let Some((artist, title)) = artist_and_title(track.as_ref(), &path) else {
+    /// `known` is the song that this library plays already.
+    fn plan_one(&self, id: &str, path: &str, known: Option<Song>) -> Result<Option<Repair>> {
+        let track = self.library.find_track(id, path);
+        let Some((artist, title)) = artist_and_title(track.as_ref(), path) else {
             info!("Skipping {path}: its artist and title are unknown");
             return Ok(None);
         };
-        let Some(song) = self.find_replacement(id, &artist, &title)? else {
+        let song = match known {
+            Some(song) if self.plays(&song)? => Some(song),
+            _ => self.find_replacement(id, &artist, &title)?,
+        };
+        let Some(song) = song else {
             info!("No replacement found for {path}");
-            self.library.mark_no_replacement(id, &path);
+            self.library.mark_no_replacement(id, path);
             return Ok(None);
         };
         Ok(Some(Repair {
-            old_id: id.clone(),
-            path,
+            old_id: id.to_owned(),
+            path: path.to_owned(),
             old_title: title,
             song,
         }))
+    }
+
+    /// An error means that nobody knows, for example without a network.
+    fn plays(&self, song: &Song) -> Result<bool> {
+        match self.streams.get(&song.id) {
+            Ok(_) => Ok(true),
+            Err(StreamError::Unavailable(reason)) => {
+                debug!("Skipping candidate {}: {reason}", song.id);
+                Ok(false)
+            }
+            Err(StreamError::Failed(reason)) => Err(anyhow!("{}: {reason}", song.id)),
+        }
     }
 
     /// The best match that really plays.
@@ -103,13 +122,15 @@ impl Repairer {
             .collect();
         // A stable sort keeps the search's order among equals.
         scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        let mut unknown = None;
         for (_, song) in scored {
-            match self.streams.get(&song.id) {
-                Ok(_) => return Ok(Some(song)),
-                Err(error) => debug!("Skipping candidate {}: {error}", song.id),
+            match self.plays(&song) {
+                Ok(true) => return Ok(Some(song)),
+                Ok(false) => {}
+                Err(error) => unknown = Some(error),
             }
         }
-        Ok(None)
+        unknown.map_or(Ok(None), Err)
     }
 
     /// Uses a replacement in the local library only.
@@ -122,18 +143,13 @@ impl Repairer {
         );
     }
 
-    /// Finds and uses a replacement for a track someone is trying to play.
+    /// Finds and uses a replacement for a dead track, without changing the YouTube account.
     pub fn repair_track(&self, id: &str, path: &str) -> Option<String> {
         if self.library.has_no_replacement(id) {
             debug!("Not looking for a replacement of {id} again today");
             return None;
         }
-        let track = Unavailable {
-            id: id.to_owned(),
-            path: Some(path.to_owned()),
-            reason: None,
-        };
-        let repair = self.plan_one(&track).unwrap_or_else(|error| {
+        let repair = self.plan_one(id, path, None).unwrap_or_else(|error| {
             warn!("Failed to repair {path}: {error:#}");
             None
         })?;
@@ -141,18 +157,12 @@ impl Repairer {
         Some(repair.song.id)
     }
 
-    /// Repairs the unavailable liked songs, without changing the YouTube account.
-    pub fn repair_liked_songs(&self) {
-        for track in self.library.unavailable_liked_songs() {
-            self.repair_track(&track.id, &track.path.unwrap_or_default());
-        }
-    }
-
     /// Likes the replacement and removes the like of the dead track.
     pub fn apply_to_account(&self, repair: &Repair) -> Result<()> {
         self.api.like(&repair.song.id)?;
         self.api.remove_like(&repair.old_id)?;
         self.apply_locally(repair);
+        self.library.forget(&repair.old_id);
         Ok(())
     }
 
@@ -323,7 +333,7 @@ mod tests {
             .youtube
             .set_answers("search", vec![Answer::Json(results)]);
         assert_eq!(setup.repairer.repair_track(DEAD, PATH), None);
-        setup.repairer.repair_liked_songs();
+        assert_eq!(setup.repairer.repair_track(DEAD, PATH), None);
         assert_eq!(setup.youtube.requests("search").len(), 1);
         assert_eq!(ids(&setup.library), [DEAD]);
     }
@@ -340,9 +350,52 @@ mod tests {
         setup
             .youtube
             .set_answers("search", vec![Answer::Json(results)]);
+        // Nobody knows whether this one plays, so it is not "no replacement" either.
+        setup.youtube.set_ytdlp(
+            "good",
+            &["ERROR: Sign in to confirm you’re not a bot".into()],
+        );
+        assert_eq!(setup.repairer.repair_track(DEAD, PATH), None);
+        assert!(!setup.library.has_no_replacement(DEAD));
+        let plan = setup.repairer.plan();
+        assert_eq!((plan.checked, plan.failed, plan.skipped), (1, 1, 0));
         setup.youtube.set_track("good", "141", b"");
-        setup.repairer.repair_liked_songs();
+        let repaired = setup.repairer.repair_track(DEAD, PATH);
+        assert_eq!(repaired.as_deref(), Some("good"));
         assert_eq!(ids(&setup.library), ["good"]);
+    }
+
+    #[test]
+    fn a_local_repair_can_still_reach_the_account() {
+        let setup = setup();
+        let find = |id: &str| {
+            let results = search(&[(id, "One", "Artist", 61)]);
+            setup
+                .youtube
+                .set_answers("search", vec![Answer::Json(results)]);
+        };
+        find("good");
+        setup.youtube.set_track("good", "141", b"");
+        setup.repairer.repair_track(DEAD, PATH).unwrap();
+        let plan = setup.repairer.plan();
+        assert_eq!(plan.checked, 1);
+        assert_eq!(plan.repairs[0].old_id, DEAD);
+        assert_eq!(plan.repairs[0].song.id, "good");
+        assert_eq!(setup.youtube.requests("search").len(), 1);
+
+        // That one is gone by now.
+        find("better");
+        setup.youtube.set_track("better", "141", b"");
+        setup
+            .youtube
+            .set_ytdlp("good", &["ERROR: Video unavailable".into()]);
+        setup.repairer.streams.forget("good");
+        let plan = setup.repairer.plan();
+        assert_eq!(plan.repairs[0].old_id, DEAD);
+        assert_eq!(plan.repairs[0].song.id, "better");
+        setup.repairer.apply_to_account(&plan.repairs[0]).unwrap();
+        assert_eq!(ids(&setup.library), ["better"]);
+        assert_eq!(setup.repairer.plan(), Plan::default());
     }
 
     #[test]

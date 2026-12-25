@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use log::{debug, warn};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 
@@ -28,7 +29,7 @@ pub struct LibraryItem {
 }
 
 /// A song found by a search.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Song {
     pub id: String,
     pub title: String,
@@ -311,7 +312,8 @@ fn parse_song(item: &Value) -> Option<Song> {
         id: play_button_id(item)?,
         title: first_text(item)?,
         artists: artists.map(|name| (*name).to_owned()).collect(),
-        duration: groups.flatten().find_map(|text| parse_duration(text)),
+        // The last one, because an album can be called "4:44".
+        duration: groups.flatten().rev().find_map(|text| parse_duration(text)),
     })
 }
 
@@ -567,6 +569,17 @@ mod tests {
         youtube.set_answers("MPREb_1", vec![Answer::Json(json!({}))]);
         let error = api.album("MPREb_1").unwrap_err();
         assert_eq!(error.to_string(), "Unexpected response for album MPREb_1");
+    }
+
+    #[test]
+    fn an_album_can_look_like_a_duration() {
+        let youtube = YouTube::new();
+        let results = fake_youtube::search(&[("aaaaaaaaaa1", "Smile", "First", 290)]);
+        let results = results.to_string().replace("An album", "4:44");
+        let results = serde_json::from_str(&results).unwrap();
+        youtube.set_answers("search", vec![Answer::Json(results)]);
+        let songs = start(&youtube).search("smile").unwrap();
+        assert_eq!(songs[0].duration, Some(290));
     }
 
     #[test]

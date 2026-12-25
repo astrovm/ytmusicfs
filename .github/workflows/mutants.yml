@@ -42,7 +42,7 @@ jobs:
     name: Mutants / Changed code
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-26.04
-    timeout-minutes: 120
+    timeout-minutes: 350
     permissions:
       contents: read
       pull-requests: write

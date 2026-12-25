@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -33,6 +35,8 @@ const UNAVAILABLE: [&str; 3] = [
     "This video is not available",
     "This video is unavailable",
 ];
+/// YouTube also says "unavailable" to someone who asks too often.
+const RATE_LIMITED: [&str; 2] = ["try again later", "rate-limited"];
 
 /// What an API request needs from the browser's session.
 #[derive(Clone, Debug, PartialEq)]
@@ -111,7 +115,10 @@ impl YtDlp {
         Ok(Self {
             program,
             browser: browser.to_owned(),
-            folder: tempfile::Builder::new().prefix("ytmusicfs-").tempdir()?,
+            folder: tempfile::Builder::new()
+                .prefix("ytmusicfs-")
+                .permissions(Permissions::from_mode(0o700))
+                .tempdir()?,
             files: AtomicU64::new(0),
             jar: Mutex::default(),
             children: Mutex::default(),
@@ -342,7 +349,8 @@ impl YtDlp {
             .map_err(|error| StreamError::Failed(format!("{error:#}")))?;
         parse_stream(&output.stdout).ok_or_else(|| {
             let reason = complaint(&output);
-            if UNAVAILABLE.iter().any(|text| reason.contains(text)) {
+            let says = |texts: &[&str]| texts.iter().any(|text| reason.contains(text));
+            if says(&UNAVAILABLE) && !says(&RATE_LIMITED) {
                 StreamError::Unavailable(reason)
             } else {
                 StreamError::Failed(reason)
@@ -356,12 +364,17 @@ pub fn is_partial(count: usize, total: Option<usize>) -> bool {
     total.is_some_and(|total| count * 100 < total * 95)
 }
 
-/// The last error `yt-dlp` printed.
+/// The last error `yt-dlp` printed, such as `ERROR: Video unavailable` about a video or
+/// `yt-dlp: error: no such option: --new` about its arguments.
 fn complaint(output: &Output) -> String {
     let text = String::from_utf8_lossy(&output.stderr);
     text.lines()
         .rev()
-        .find_map(|line| line.trim().strip_prefix("ERROR: "))
+        .find_map(|line| {
+            let line = line.trim();
+            let about_arguments = || Some(line.split_once(": error: ")?.1);
+            line.strip_prefix("ERROR: ").or_else(about_arguments)
+        })
         .map_or_else(
             || format!("yt-dlp gave no result ({})", output.status),
             str::to_owned,
@@ -542,6 +555,49 @@ mod tests {
         let missing = YtDlp::new("/missing/yt-dlp".into(), "brave").unwrap();
         let error = missing.session().unwrap_err();
         assert!(format!("{error:#}").starts_with("Failed to run /missing/yt-dlp"));
+    }
+
+    #[test]
+    fn nobody_else_can_read_the_cookies() {
+        let youtube = YouTube::new();
+        let ytdlp = start(&youtube);
+        ytdlp.session().unwrap();
+        let folder = std::fs::metadata(ytdlp.folder.path()).unwrap();
+        assert_eq!(folder.permissions().mode() & 0o7777, 0o700);
+    }
+
+    #[test]
+    fn a_rate_limit_does_not_mean_that_a_track_is_gone() {
+        let youtube = YouTube::new();
+        let ytdlp = start(&youtube);
+        let limits = [
+            "Video unavailable. This content isn't available, try again later",
+            "Video unavailable. Your account has been rate-limited by YouTube for up to an hour",
+        ];
+        for reason in limits {
+            youtube.set_ytdlp("a", &[format!("ERROR: [youtube] a: {reason}")]);
+            let expected = StreamError::Failed(format!("[youtube] a: {reason}"));
+            assert_eq!(ytdlp.stream("a"), Err(expected));
+        }
+    }
+
+    #[test]
+    fn a_complaint_can_be_about_a_video_or_the_arguments() {
+        let say = |text: &str| {
+            let mut command = Command::new("/bin/sh");
+            complaint(
+                &command
+                    .args(["-c", "echo \"$0\" >&2", text])
+                    .output()
+                    .unwrap(),
+            )
+        };
+        assert_eq!(say("WARNING: x\nERROR: Gone: error: y\n"), "Gone: error: y");
+        assert_eq!(
+            say("Usage: yt-dlp [OPTIONS]\n\nyt-dlp: error: no such option: --new\n"),
+            "no such option: --new"
+        );
+        assert_eq!(say("Hello"), "yt-dlp gave no result (exit status: 0)");
     }
 
     #[test]
@@ -776,5 +832,7 @@ mod tests {
         *lock(&ytdlp.jar) = None;
         let error = ytdlp.playlist("PL1").unwrap_err();
         assert_eq!(error.to_string(), "Shutting down");
+        let error = ytdlp.stream("a").unwrap_err();
+        assert!(matches!(error, StreamError::Failed(text) if text == "Shutting down"));
     }
 }

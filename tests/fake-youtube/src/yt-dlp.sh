@@ -9,11 +9,13 @@ if [ "$4" = --cookies-from-browser ]; then
         # The real one refuses to start from an empty file.
         [ -e "$last" ] && exit 3
         read -r first < "$folder/cookies.txt"
-        [ "$first" = HANG ] && sleep 1000
+        [ "$first" = HANG ] && sleep 100
         cat "$folder/cookies.txt" > "$last"
     fi
     echo "Usage: yt-dlp [OPTIONS] URL [URL...]" >&2
-    echo "ERROR: You must provide at least one URL." >&2
+    echo >&2
+    echo "yt-dlp: error: You must provide at least one URL." >&2
+    echo "Type yt-dlp --help to see a list of all options." >&2
     exit 2
 fi
 
@@ -35,7 +37,7 @@ fi
 : > "$answers/$number.used"
 read -r first < "$answers/$number"
 case $first in
-HANG) sleep 1000 ;;
+HANG) sleep 100 ;;
 ERROR:*)
     cat "$answers/$number" >&2
     echo null

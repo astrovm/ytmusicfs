@@ -3,8 +3,8 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
+use std::time::{Duration, Instant, SystemTime};
 
 use log::{info, warn};
 use nix::errno::Errno;
@@ -55,7 +55,6 @@ impl Buffer {
 }
 
 struct State {
-    id: String,
     /// The format of the bytes this handle returned. Another one would not fit them.
     format: Option<String>,
     file: Option<File>,
@@ -74,7 +73,12 @@ struct State {
 /// An open track.
 pub struct Handle {
     path: String,
+    id: String,
+    /// The video to play instead, found while the track was open.
+    replacement: OnceLock<String>,
     estimated_size: u64,
+    /// When its folder was fetched.
+    pub time: SystemTime,
     opened: Instant,
     state: Mutex<State>,
 }
@@ -92,13 +96,15 @@ pub struct Reader {
 }
 
 impl Handle {
-    pub fn new(path: &str, id: &str, estimated_size: u64) -> Self {
+    pub fn new(path: &str, id: &str, estimated_size: u64, time: SystemTime) -> Self {
         Self {
             path: path.to_owned(),
+            id: id.to_owned(),
+            replacement: OnceLock::new(),
             estimated_size,
+            time,
             opened: Instant::now(),
             state: Mutex::new(State {
-                id: id.to_owned(),
                 format: None,
                 file: None,
                 stream: None,
@@ -112,6 +118,10 @@ impl Handle {
                 read_ranges: Vec::new(),
             }),
         }
+    }
+
+    fn id(&self) -> &str {
+        self.replacement.get().unwrap_or(&self.id)
     }
 }
 
@@ -158,6 +168,12 @@ impl Reader {
         }
     }
 
+    /// The size of an open track. It never waits, not even for a read.
+    pub fn size(&self, handle: &Handle) -> u64 {
+        let known = self.audio.size(handle.id());
+        known.unwrap_or(handle.estimated_size)
+    }
+
     /// Reads without waiting for the network. `None` means that [`Self::read`] has to.
     pub fn try_read(
         &self,
@@ -188,7 +204,7 @@ impl Reader {
         if let Some(error) = state.error {
             return Some(Err(error));
         }
-        let known_size = self.audio.size(&state.id);
+        let known_size = self.audio.size(handle.id());
         if known_size.is_some_and(|known| offset >= known) {
             return Some(Ok(Vec::new()));
         }
@@ -198,7 +214,7 @@ impl Reader {
             return Some(Ok(data));
         }
         if state.file.is_none()
-            && let Some((file, format)) = self.audio.open(&state.id)
+            && let Some((file, format)) = self.audio.open(handle.id())
             && state.format.as_ref().is_none_or(|ours| *ours == format)
         {
             state.file = Some(file);
@@ -208,13 +224,14 @@ impl Reader {
             return Some(read_up_to(file, offset, size));
         }
         let format = state.format.as_deref();
-        if let Some((data, format)) = self.audio.read(&state.id, format, offset, size) {
+        if let Some((data, format)) = self.audio.read(handle.id(), format, offset, size) {
             self.stats.count("range_cache_hits");
             state.format = Some(format);
             return Some(Ok(data));
         }
         let file_size = known_size.unwrap_or(handle.estimated_size);
-        if state.stream.is_none() && offset >= MIN_TAIL_START && offset + TAIL >= file_size {
+        let unused = state.format.is_none() && !self.audio.is_downloading(handle.id());
+        if unused && offset >= MIN_TAIL_START && offset + TAIL >= file_size {
             // Not worth finding a stream for a track nobody is playing yet.
             self.stats.count("probe_eof_skips");
             return Some(Ok(Vec::new()));
@@ -230,13 +247,13 @@ impl Reader {
         size: usize,
     ) -> Result<Vec<u8>, Errno> {
         let window = state.next_window(offset, size);
-        let mut stream = self.stream(&handle.path, state)?;
-        let mut result = self.audio.fetch(&state.id, &stream, offset, window);
+        let mut stream = self.stream(handle, state)?;
+        let mut result = self.audio.fetch(handle.id(), &stream, offset, window);
         if result == Err(FetchError::Expired) {
-            self.streams.forget(&state.id);
+            self.streams.forget(handle.id());
             state.stream = None;
-            stream = self.stream(&handle.path, state)?;
-            result = self.audio.fetch(&state.id, &stream, offset, window);
+            stream = self.stream(handle, state)?;
+            result = self.audio.fetch(handle.id(), &stream, offset, window);
         }
         let data = result.map_err(|error| {
             warn!("Failed to read {}: {error}", handle.path);
@@ -244,46 +261,46 @@ impl Reader {
         })?;
         let answer = data[..size.min(data.len())].to_vec();
         state.streamed += data.len() as u64;
-        self.audio.keep(&state.id, &stream.format, offset, &data);
+        self.audio.keep(handle.id(), &stream.format, offset, &data);
         state.buffers.truncate(BUFFERS - 1);
         state.buffers.push_front(Buffer {
             start: offset,
-            at_end: self.audio.size(&state.id) == Some(offset + data.len() as u64),
+            at_end: self.audio.size(handle.id()) == Some(offset + data.len() as u64),
             data,
         });
         if state.streamed >= DOWNLOAD_AFTER && !state.downloading {
             state.downloading = true;
-            self.download_in_background(&state.id, stream);
+            self.download_in_background(handle.id(), stream);
         }
         Ok(answer)
     }
 
     /// The stream of a handle. A failure is final for the handle.
-    fn stream(&self, path: &str, state: &mut State) -> Result<Arc<Stream>, Errno> {
+    fn stream(&self, handle: &Handle, state: &mut State) -> Result<Arc<Stream>, Errno> {
         if let Some(stream) = &state.stream {
             return Ok(Arc::clone(stream));
         }
-        let found = self.find_stream(path, state);
+        let found = self.find_stream(handle, state);
         state.error = found.as_ref().err().copied();
         state.stream = found.as_ref().ok().cloned();
         found
     }
 
-    fn find_stream(&self, path: &str, state: &mut State) -> Result<Arc<Stream>, Errno> {
-        if self.library.unavailable(&state.id).is_some() {
+    fn find_stream(&self, handle: &Handle, state: &mut State) -> Result<Arc<Stream>, Errno> {
+        let path = &handle.path;
+        if self.library.unavailable(handle.id()).is_some() {
             self.stats.count("unavailable_cache_hits");
             return Err(Errno::ENOENT);
         }
-        let mut stream = self.streams.get(&state.id);
+        let mut stream = self.streams.get(handle.id());
         if let Err(StreamError::Unavailable(reason)) = &stream {
-            self.library.mark_unavailable(&state.id, path, reason);
-            let replacement = self.replace(&state.id, path);
+            self.library.mark_unavailable(handle.id(), path, reason);
+            let replacement = self.replace(handle.id(), path);
             let Some(id) = replacement.filter(|_| state.format.is_none()) else {
                 return Err(Errno::ENOENT);
             };
-            info!("Playing {id} instead of {} for {path}", state.id);
-            state.id = id;
-            stream = self.streams.get(&state.id);
+            info!("Playing {id} instead of {} for {path}", handle.id());
+            stream = self.streams.get(handle.replacement.get_or_init(|| id));
         }
         let stream = stream.map_err(|_| Errno::EIO)?;
         match &state.format {
@@ -292,7 +309,7 @@ impl Reader {
                     "{path} is cached in format {format} and streams in {}; starting over",
                     stream.format
                 );
-                self.audio.drop_pieces(&state.id);
+                self.audio.drop_pieces(handle.id());
                 return Err(Errno::EIO);
             }
             _ => state.format = Some(stream.format.clone()),
@@ -346,7 +363,7 @@ impl Reader {
         recent.truncate(RECENT_HANDLES - 1);
         recent.push_front(json!({
             "path": handle.path,
-            "video_id": state.id,
+            "video_id": handle.id(),
             "read_calls": state.read_calls,
             "requested_bytes": state.requested_bytes,
             "read_ranges": state.read_ranges,
@@ -401,6 +418,7 @@ mod tests {
     use crate::store::Store;
     use crate::ytdlp::YtDlp;
     use fake_youtube::{Answer, YouTube, audio, eventually, search};
+    use std::time::UNIX_EPOCH;
     use tempfile::TempDir;
 
     const LONG: Duration = Duration::from_secs(20);
@@ -466,7 +484,7 @@ mod tests {
 
     impl Setup {
         fn open(&self) -> Handle {
-            Handle::new(PATH, "a", 100 * MIB)
+            Handle::new(PATH, "a", 100 * MIB, SystemTime::now())
         }
 
         fn ranges(&self, id: &str) -> Vec<(u64, u64)> {
@@ -580,6 +598,35 @@ mod tests {
     }
 
     #[test]
+    fn the_end_of_a_track_in_use_is_not_a_probe() {
+        let setup = setup();
+        let data = audio(3_000_000, 1);
+        setup.youtube.set_track("a", "141", &data);
+        // The start was cached earlier, so this handle has no stream.
+        setup.reader.audio.keep("a", "141", 0, &data[..2_700_000]);
+        let handle = Handle::new(PATH, "a", 3_000_000, UNIX_EPOCH);
+        let start = setup.reader.try_read(&handle, 0, 4096);
+        assert_eq!(start, Some(Ok(data[..4096].to_vec())));
+        assert!(setup.reader.try_read(&handle, 2_700_000, 4096).is_none());
+        let end = setup.reader.read(&handle, 2_700_000, 4096).unwrap();
+        assert!(end == part(&data, 2_700_000, 4096));
+    }
+
+    #[test]
+    fn the_end_of_a_track_that_downloads_is_not_a_probe() {
+        let setup = setup();
+        let data = audio(3_000_000, 1);
+        setup.youtube.set_track("a", "141", &data);
+        setup.youtube.set_audio_delay(Duration::from_millis(500));
+        let handle = Handle::new(PATH, "a", 3_000_000, UNIX_EPOCH);
+        std::thread::scope(|scope| {
+            scope.spawn(|| setup.reader.precache("a", PATH));
+            eventually("the download", || setup.reader.audio.is_downloading("a"));
+            assert!(setup.reader.try_read(&handle, 2_900_000, 4096).is_none());
+        });
+    }
+
+    #[test]
     fn looking_for_tags_at_the_end_does_not_find_a_stream() {
         let setup = setup();
         let handle = setup.open();
@@ -594,7 +641,7 @@ mod tests {
         );
         assert!(setup.reader.try_read(&handle, 0, 4096).is_none());
         // The end of a short track is where its music is.
-        let short = Handle::new(PATH, "a", MIB + 1);
+        let short = Handle::new(PATH, "a", MIB + 1, SystemTime::now());
         assert!(setup.reader.try_read(&short, MIB - 1, 4096).is_none());
         assert_eq!(
             setup.reader.try_read(&short, MIB, 4096),
@@ -675,7 +722,7 @@ mod tests {
         setup.youtube.set_track("new", "141", &data);
         let handle = setup.open();
         assert_eq!(setup.reader.read(&handle, 0, 4096).unwrap(), data[..4096]);
-        assert_eq!(lock(&handle.state).id, "new");
+        assert_eq!(handle.id(), "new");
         assert_eq!(setup.ranges("a"), []);
     }
 
@@ -710,11 +757,11 @@ mod tests {
         let data = audio(3_000_000, 1);
         setup.youtube.set_track("b", "141", &data);
         setup.reader.audio.keep("b", "140", 0, b"abc");
-        let handle = Handle::new(PATH, "b", 100 * MIB);
+        let handle = Handle::new(PATH, "b", 100 * MIB, SystemTime::now());
         assert_eq!(setup.reader.read(&handle, 0, 3).unwrap(), b"abc");
         assert_eq!(setup.reader.read(&handle, 3, 3), Err(Errno::EIO));
         // The old piece is gone, so the next time works.
-        let handle = Handle::new(PATH, "b", 100 * MIB);
+        let handle = Handle::new(PATH, "b", 100 * MIB, SystemTime::now());
         assert!(setup.reader.read(&handle, 0, 3).unwrap() == data[..3]);
         // Neither does a file that another handle downloaded.
         lock(&handle.state).format = Some("139".into());
@@ -786,7 +833,7 @@ mod tests {
         for number in 0..RECENT_HANDLES {
             setup
                 .reader
-                .close(&Handle::new(&number.to_string(), "b", 1));
+                .close(&Handle::new(&number.to_string(), "b", 1, UNIX_EPOCH));
         }
         let recent = setup.reader.recent_handles();
         assert_eq!(recent.len(), RECENT_HANDLES);

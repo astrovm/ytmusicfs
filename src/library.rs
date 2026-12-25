@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use log::{info, warn};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -68,6 +68,16 @@ pub struct Track {
     pub duration_seconds: Option<u64>,
 }
 
+impl Track {
+    /// Plays another song, and keeps the name of the file.
+    fn play(&mut self, song: &Song) {
+        self.id.clone_from(&song.id);
+        self.title = Some(song.title.clone());
+        self.artist = join_artists(&song.artists);
+        self.duration_seconds = song.duration.or(self.duration_seconds);
+    }
+}
+
 /// The tracks of one folder.
 #[derive(Debug, Default)]
 pub struct Listing {
@@ -87,6 +97,16 @@ pub struct Unavailable {
     pub reason: Option<String>,
 }
 
+/// A dead track that this library plays as another song. YouTube goes on listing the dead one
+/// until the account changes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Replaced {
+    #[serde(rename = "videoId")]
+    pub id: String,
+    pub path: String,
+    pub song: Song,
+}
+
 /// A folder that was empty or failed to load, so that asking again right away does not
 /// send another request.
 struct Pause {
@@ -100,6 +120,7 @@ struct State {
     by_path: HashMap<String, usize>,
     listings: HashMap<String, Arc<Listing>>,
     unavailable: HashMap<String, Unavailable>,
+    replaced: HashMap<String, Replaced>,
     paused: HashMap<String, Pause>,
     fetching: HashSet<String>,
 }
@@ -204,11 +225,23 @@ impl Library {
                 folders.len(),
                 known.len()
             );
-            folders = known;
+            folders.clone_from(&known);
         }
         self.store.set(REGISTRY_KEY, &folders);
         info!("The library has {} folders", folders.len());
+        // Tracks are saved by path, and another folder can have had this one until now. The
+        // Python version could even give one path to two folders.
+        let is_new = |folder: &&Folder| {
+            let earlier = known.iter().filter(|known| known.path == folder.path);
+            !earlier.map(|known| &known.id).eq([&folder.id])
+        };
+        let new = folders.iter().filter(is_new);
+        let new: Vec<_> = new.map(|folder| folder.path.clone()).collect();
         self.set_folders(folders);
+        for path in new {
+            self.store.delete(&tracks_key(&path));
+            lock(&self.state).listings.remove(&path);
+        }
         Ok(())
     }
 
@@ -317,9 +350,26 @@ impl Library {
             self.hold(folder, Ok(Arc::clone(&known)));
             return Ok(known);
         };
-        let listing = self.save(&folder.path, tracks);
+        if self
+            .folder(&folder.path)
+            .is_some_and(|now| now.id != folder.id)
+        {
+            bail!("{} is another folder now", folder.path);
+        }
+        let listing = self.save(&folder.path, self.with_replacements(tracks));
         info!("{} has {} tracks", folder.path, listing.tracks.len());
         Ok(listing)
+    }
+
+    /// Puts replacements where YouTube still lists the dead tracks.
+    fn with_replacements(&self, mut tracks: Vec<Track>) -> Vec<Track> {
+        let state = lock(&self.state);
+        for track in &mut tracks {
+            if let Some(replaced) = state.replaced.get(&track.id) {
+                track.play(&replaced.song);
+            }
+        }
+        tracks
     }
 
     fn hold(&self, folder: &Folder, outcome: Result<Arc<Listing>, String>) {
@@ -339,9 +389,8 @@ impl Library {
 
     /// Forgets what was read from the database, after another process changed it.
     pub fn reload(&self) {
-        let rows = self.store.scan("unavailable:");
-        let unavailable: Vec<Unavailable> =
-            values(Some(rows.into_iter().map(|(_, value)| value).collect()));
+        let unavailable: Vec<Unavailable> = self.saved_marks("unavailable:");
+        let replaced: Vec<Replaced> = self.saved_marks("replaced:");
         let mut state = lock(&self.state);
         state.listings.clear();
         state.paused.clear();
@@ -349,6 +398,15 @@ impl Library {
             .into_iter()
             .map(|track| (track.id.clone(), track))
             .collect();
+        state.replaced = replaced
+            .into_iter()
+            .map(|track| (track.id.clone(), track))
+            .collect();
+    }
+
+    fn saved_marks<T: DeserializeOwned>(&self, prefix: &str) -> Vec<T> {
+        let rows = self.store.scan(prefix).into_iter();
+        values(Some(rows.map(|(_, value)| value).collect()))
     }
 
     pub fn unavailable(&self, id: &str) -> Option<Unavailable> {
@@ -367,6 +425,15 @@ impl Library {
         tracks
     }
 
+    /// Liked songs that only this library plays as another song.
+    pub fn replaced_liked_songs(&self) -> Vec<Replaced> {
+        let state = lock(&self.state);
+        let mut tracks: Vec<_> = state.replaced.values().cloned().collect();
+        tracks.retain(|track| parent_and_name(&track.path).0 == LIKED_SONGS);
+        tracks.sort_by(|a, b| a.path.cmp(&b.path));
+        tracks
+    }
+
     /// Hides a track that YouTube no longer plays.
     pub fn mark_unavailable(&self, id: &str, path: &str, reason: &str) {
         let track = Unavailable {
@@ -378,10 +445,14 @@ impl Library {
         lock(&self.state).unavailable.insert(id.to_owned(), track);
     }
 
-    fn clear_unavailable(&self, id: &str) {
-        self.store.delete(&unavailable_key(id));
-        self.store.delete(&no_replacement_key(id));
-        lock(&self.state).unavailable.remove(id);
+    /// Forgets that a track was dead.
+    pub fn forget(&self, id: &str) {
+        for key in [unavailable_key, no_replacement_key, replaced_key] {
+            self.store.delete(&key(id));
+        }
+        let mut state = lock(&self.state);
+        state.unavailable.remove(id);
+        state.replaced.remove(id);
     }
 
     /// Remembers for a day that no replacement was found.
@@ -409,37 +480,57 @@ impl Library {
         same_id.or_else(|| listing.track(name)).cloned()
     }
 
-    /// Points a file at another video, keeping its name.
+    /// Plays another song for a dead track in every folder, now and after they are refreshed.
     pub fn replace_track(&self, old_id: &str, path: &str, song: &Song) {
+        // What dies can be a replacement itself. YouTube only knows the track before that one.
+        let mut replaced: Vec<_> = lock(&self.state).replaced.values().cloned().collect();
+        replaced.retain(|track| track.song.id == old_id);
+        if replaced.is_empty() {
+            replaced.push(Replaced {
+                id: old_id.to_owned(),
+                path: path.to_owned(),
+                song: song.clone(),
+            });
+        }
+        self.forget(old_id);
+        for mut track in replaced {
+            track.song = song.clone();
+            self.store.set(&replaced_key(&track.id), &track);
+            lock(&self.state).replaced.insert(track.id.clone(), track);
+        }
+        // It plays, whatever was said about it earlier.
+        self.forget(&song.id);
+
         let (parent, name) = parent_and_name(path);
-        self.change_tracks(parent, |tracks| {
-            for track in tracks.iter_mut() {
-                if track.id == old_id || track.filename == name {
-                    *track = Track {
-                        id: song.id.clone(),
-                        filename: track.filename.clone(),
-                        title: Some(song.title.clone()),
-                        artist: join_artists(&song.artists),
-                        duration_seconds: song.duration.or(track.duration_seconds),
-                    };
+        let folders = self.folders().into_iter().map(|folder| folder.path);
+        let mut paths: HashSet<_> = folders.collect();
+        paths.insert(parent.to_owned());
+        for folder in paths {
+            self.change_tracks(&folder, |tracks| {
+                for track in tracks {
+                    let is_file = folder == parent && track.filename == name;
+                    if is_file || track.id == old_id {
+                        track.play(song);
+                    }
                 }
-            }
-        });
-        self.clear_unavailable(old_id);
+            });
+        }
     }
 
     /// Removes a dead track from a folder.
     pub fn remove_track(&self, id: &str, path: &str) {
         let (parent, _) = parent_and_name(path);
         self.change_tracks(parent, |tracks| tracks.retain(|track| track.id != id));
-        self.clear_unavailable(id);
+        self.forget(id);
     }
 
     fn change_tracks(&self, path: &str, change: impl FnOnce(&mut Vec<Track>)) {
         if let Some(listing) = self.peek(path) {
             let mut tracks = listing.tracks.clone();
             change(&mut tracks);
-            let _listing = self.save(path, tracks);
+            if tracks != listing.tracks {
+                let _listing = self.save(path, tracks);
+            }
         }
     }
 }
@@ -458,6 +549,10 @@ fn unavailable_key(id: &str) -> String {
 
 fn no_replacement_key(id: &str) -> String {
     format!("no_replacement:{id}")
+}
+
+fn replaced_key(id: &str) -> String {
+    format!("replaced:{id}")
 }
 
 /// Reads a saved list, skipping entries of another shape.
@@ -972,6 +1067,122 @@ mod tests {
         assert_eq!(listing.tracks[0].id, "new2");
         assert_eq!(listing.tracks[0].duration_seconds, Some(9));
         assert_eq!(listing.tracks[1].id, "aaaaaaaaaa2");
+    }
+
+    #[test]
+    fn a_replacement_is_used_everywhere_and_after_a_refresh() {
+        let setup = setup();
+        let library = &setup.library;
+        setup
+            .youtube
+            .set_library(&[("PL1", "Mix"), ("PL2", "Two")], &[]);
+        library.refresh_folders().unwrap();
+        for id in ["LM", "PL1", "PL2"] {
+            setup.youtube.set_playlist(id, &[ONE, TWO]);
+        }
+        for folder in library.folders().iter().take(2) {
+            library.listing(folder).unwrap();
+        }
+        let path = "/liked_songs/Artist - One.m4a";
+        library.replace_track("aaaaaaaaaa1", path, &song("new1", &["B"], None));
+        // The first one died as well.
+        library.replace_track("new1", path, &song("new2", &["C"], None));
+        library.replace_track(
+            "other",
+            "/playlists/Mix/Other.m4a",
+            &song("new3", &["D"], None),
+        );
+        let first = |library: &Library, path: &str| {
+            library
+                .peek(path)
+                .map(|listing| listing.tracks[0].id.clone())
+        };
+        assert_eq!(first(library, "/liked_songs").as_deref(), Some("new2"));
+        assert_eq!(first(library, "/playlists/Mix").as_deref(), Some("new2"));
+        assert_eq!(first(library, "/playlists/Two"), None);
+        // YouTube goes on listing the dead track.
+        let library = &open(&setup.youtube, &setup.folder, PAUSE);
+        library.load_saved();
+        for folder in library.folders() {
+            let listing = library.refresh(&folder).unwrap();
+            assert_eq!(listing.tracks[0].id, "new2", "{}", folder.path);
+            assert_eq!(names(&listing)[0], "Artist - One.m4a");
+        }
+        let replaced = || {
+            let tracks = library.replaced_liked_songs().into_iter();
+            tracks
+                .map(|track| (track.id, track.song.id))
+                .collect::<Vec<_>>()
+        };
+        let pair = |old: &str, new: &str| (old.to_owned(), new.to_owned());
+        assert_eq!(replaced(), [pair("aaaaaaaaaa1", "new2")]);
+
+        // The first one plays again.
+        library.replace_track("new2", path, &song("aaaaaaaaaa1", &["Artist"], None));
+        assert_eq!(
+            first(library, "/liked_songs").as_deref(),
+            Some("aaaaaaaaaa1")
+        );
+        assert_eq!(replaced(), []);
+        let listing = library.refresh(&mix()).unwrap();
+        assert_eq!(listing.tracks[0].id, "aaaaaaaaaa1");
+
+        let two = "/liked_songs/Artist - Two.m4a";
+        library.replace_track("aaaaaaaaaa2", two, &song("new4", &["D"], None));
+        assert_eq!(replaced(), [pair("aaaaaaaaaa2", "new4")]);
+        library.forget("aaaaaaaaaa2");
+        assert_eq!(replaced(), []);
+        let library = open(&setup.youtube, &setup.folder, PAUSE);
+        assert_eq!(library.replaced_liked_songs().len(), 0);
+    }
+
+    #[test]
+    fn a_folder_never_shows_the_tracks_of_another_one() {
+        let setup = setup();
+        let library = &setup.library;
+        let tracks_of = |path: &str| {
+            let folder = library.folder(path).unwrap();
+            let listing = library.listing(&folder).unwrap();
+            listing
+                .tracks
+                .iter()
+                .map(|track| track.id.clone())
+                .collect::<Vec<_>>()
+        };
+        setup.youtube.set_playlist("PL1", &[ONE]);
+        setup.youtube.set_playlist("PL2", &[TWO]);
+        setup
+            .youtube
+            .set_library(&[("PL1", "Hits"), ("PL3", "Other")], &[]);
+        setup.youtube.set_playlist("PL3", &[TWO]);
+        library.refresh_folders().unwrap();
+        assert_eq!(tracks_of("/playlists/Hits"), ["aaaaaaaaaa1"]);
+        assert_eq!(tracks_of("/playlists/Other"), ["aaaaaaaaaa2"]);
+
+        // A new playlist takes the name.
+        setup
+            .youtube
+            .set_library(&[("PL2", "Hits"), ("PL1", "Hits"), ("PL3", "Other")], &[]);
+        library.refresh_folders().unwrap();
+        assert!(library.peek("/playlists/Other").is_some());
+        assert_eq!(tracks_of("/playlists/Hits"), ["aaaaaaaaaa2"]);
+        assert_eq!(tracks_of("/playlists/Hits [PL1]"), ["aaaaaaaaaa1"]);
+
+        // The Python version saved the tracks of one of them for both.
+        let hits = |id: &str| folder(Kind::Playlist, id, "/playlists/Hits");
+        library.set_folders(vec![
+            liked(),
+            hits("PL2"),
+            hits("PL1"),
+            folder(Kind::Playlist, "PL3", "/playlists/Other"),
+        ]);
+        library.refresh_folders().unwrap();
+        assert!(library.peek("/playlists/Hits").is_none());
+
+        // A fetch that ends after the change is about the wrong folder.
+        let error = library.refresh(&hits("PL1")).unwrap_err();
+        assert_eq!(error.to_string(), "/playlists/Hits is another folder now");
+        assert!(library.peek("/playlists/Hits").is_none());
     }
 
     #[test]
