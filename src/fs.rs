@@ -632,21 +632,21 @@ impl Core {
         }
     }
 
-    /// Looks for replacements of the dead tracks in every folder.
+    /// Looks for replacements of the dead tracks in every folder, and whether tracks that were
+    /// replaced a long time ago play again.
     fn repair(&self, number: u64, start: Instant) -> bool {
-        for folder in self.library.folders() {
-            for (id, path) in self.library.unavailable_in(&folder.path) {
-                if !self.wait_until_idle(number, start) {
-                    return false;
-                }
-                self.repairer.check_again(&id, &path);
-            }
-        }
-        for id in self.library.old_replacements() {
+        let folders = self.library.folders().into_iter();
+        let dead = folders.flat_map(|folder| self.library.unavailable_in(&folder.path));
+        let dead = dead.map(|(id, path)| (id, Some(path)));
+        let replaced = self.library.old_replacements().into_iter();
+        for (id, path) in dead.chain(replaced.map(|id| (id, None))) {
             if !self.wait_until_idle(number, start) {
                 return false;
             }
-            self.repairer.check_replaced(&id);
+            match path {
+                Some(path) => self.repairer.check_again(&id, &path),
+                None => self.repairer.check_replaced(&id),
+            }
         }
         true
     }
