@@ -69,6 +69,11 @@ pub struct Track {
 }
 
 impl Track {
+    /// Whether YouTube does not tell the name anymore, because the video is gone.
+    pub fn is_nameless(&self) -> bool {
+        self.title.as_deref().is_some_and(is_nameless)
+    }
+
     /// Plays another song, and keeps the name of the file.
     fn play(&mut self, song: &Song) {
         self.id.clone_from(&song.id);
@@ -385,24 +390,42 @@ impl Library {
             let is_complete = playlist.total.is_none_or(|total| count >= total);
             self.update_likes(&ids, is_complete);
         }
-        self.keep_names(&mut tracks, &known.tracks);
+        self.keep_names(&folder.path, &mut tracks);
         let listing = self.save(&folder.path, self.with_replacements(tracks));
         info!("{} has {} tracks", folder.path, listing.tracks.len());
         Ok((listing, ids))
     }
 
-    /// Uses the known names of tracks whose name YouTube does not tell anymore.
-    fn keep_names(&self, tracks: &mut [Track], known: &[Track]) {
-        let nameless = |track: &&mut Track| track.title.as_deref().is_some_and(is_nameless);
-        for track in tracks.iter_mut().filter(nameless) {
-            let song = self.replacement(&track.id).map(|song| song.id);
-            let is_same = |known: &&Track| known.id == track.id || Some(&known.id) == song.as_ref();
-            if let Some(known) = known.iter().find(is_same) {
-                *track = Track {
-                    id: track.id.clone(),
-                    ..known.clone()
-                };
+    /// Uses the names that were saved for tracks whose name YouTube does not tell anymore. A
+    /// name from this folder comes first, because it is the name of the file.
+    fn keep_names(&self, path: &str, tracks: &mut [Track]) {
+        let mut nameless: Vec<_> = tracks
+            .iter_mut()
+            .filter(|track| track.is_nameless())
+            .collect();
+        let folders = self.folders().into_iter().map(|folder| folder.path);
+        for path in [path.to_owned(), LIKED_SONGS.into()]
+            .into_iter()
+            .chain(folders)
+        {
+            if nameless.is_empty() {
+                return;
             }
+            // Old lists are not shown anymore, but the names in them are still right.
+            let saved = self.store.get_old(&tracks_key(&path));
+            let mut saved: Vec<Track> = values(saved.map(|saved| saved.value));
+            saved.retain(|track| !track.is_nameless());
+            let saved: HashMap<_, _> = saved.iter().map(|track| (&track.id, track)).collect();
+            nameless.retain_mut(|track| {
+                let song = self.replacement(&track.id).map(|song| song.id);
+                let known = saved.get(&track.id);
+                let known = known.or_else(|| saved.get(song.as_ref()?));
+                let Some(known) = known else {
+                    return true;
+                };
+                track.clone_from(known);
+                false
+            });
         }
     }
 
@@ -569,7 +592,9 @@ impl Library {
         let (parent, name) = parent_and_name(path);
         let listing = self.peek(parent)?;
         let same_id = listing.tracks.iter().find(|track| track.id == id);
-        same_id.or_else(|| listing.track(name)).cloned()
+        let mut track = same_id.or_else(|| listing.track(name))?.clone();
+        self.keep_names(parent, std::slice::from_mut(&mut track));
+        Some(track)
     }
 
     /// The song that plays instead of a dead track.
@@ -581,39 +606,26 @@ impl Library {
     /// Plays another song for a dead track in every folder, now and after they are refreshed.
     pub fn replace_track(&self, old_id: &str, song: &Song) {
         let known = self.replaced();
-        // What played instead of it until now is dead too.
-        let mut dead = HashSet::from([old_id.to_owned()]);
-        let instead = known.iter().filter(|track| track.id == old_id);
-        dead.extend(instead.map(|track| track.song.id.clone()));
-
         let listing = self.peek(LIKED_SONGS).unwrap_or_default();
-        let is_liked = |id: &String| {
-            // A track can also be in the list because it plays instead of a liked one.
-            listing.tracks.iter().any(|track| track.id == *id)
-                && !known
-                    .iter()
-                    .any(|track| track.liked && track.song.id == *id)
-        };
-        let mut replaced: Vec<_> = dead
+        // A track can also be in the list because it plays instead of a liked one.
+        let is_stand_in = known
             .iter()
-            .map(|id| Replaced {
-                id: id.clone(),
-                song: song.clone(),
-                liked: is_liked(id),
-            })
-            .collect();
-        // Whatever led to one of them leads to the new song. What is known about likes stays.
-        let same = |track: &Replaced| dead.contains(&track.id) || dead.contains(&track.song.id);
-        replaced.extend(
-            known
-                .iter()
-                .filter(|track| same(track))
-                .map(|track| Replaced {
-                    song: song.clone(),
-                    ..track.clone()
-                }),
-        );
-        dead.iter().for_each(|id| self.forget(id));
+            .any(|track| track.liked && track.song.id == old_id);
+        let is_listed = listing.tracks.iter().any(|track| track.id == old_id);
+        let mut replaced = vec![Replaced {
+            id: old_id.to_owned(),
+            song: song.clone(),
+            liked: is_listed && !is_stand_in,
+        }];
+        // Whatever led to it leads to the new song. What is known about likes stays.
+        let same = known
+            .iter()
+            .filter(|track| track.id == old_id || track.song.id == old_id);
+        replaced.extend(same.map(|track| Replaced {
+            song: song.clone(),
+            ..track.clone()
+        }));
+        self.forget(old_id);
         for track in replaced {
             self.save_replaced(track);
         }
@@ -625,7 +637,7 @@ impl Library {
         paths.insert(LIKED_SONGS.into());
         for path in paths {
             self.change_tracks(&path, |tracks| {
-                let dead = tracks.iter_mut().filter(|track| dead.contains(&track.id));
+                let dead = tracks.iter_mut().filter(|track| track.id == old_id);
                 dead.for_each(|track| track.play(song));
             });
         }
@@ -1120,19 +1132,10 @@ mod tests {
             .mark_no_replacement("a1", "/liked_songs/A.m4a");
         assert!(setup.library.has_no_replacement("a1"));
         assert!(!setup.library.has_no_replacement("a2"));
-        let database = setup.folder.path().join("cache.db");
-        let database = rusqlite::Connection::open(database).unwrap();
-        let age = |seconds: f64| {
-            let time = unix_now() - seconds;
-            let changed = database.execute(
-                "UPDATE cache_entries SET entry = json_set(entry, '$.time', ?1)",
-                [time],
-            );
-            assert_eq!(changed, Ok(1));
-            setup.library.has_no_replacement("a1")
-        };
-        assert!(age(NO_REPLACEMENT_SECONDS - 60.0));
-        assert!(!age(NO_REPLACEMENT_SECONDS + 1.0));
+        age(&setup, 23.0 * 3600.0);
+        assert!(setup.library.has_no_replacement("a1"));
+        age(&setup, 25.0 * 3600.0);
+        assert!(!setup.library.has_no_replacement("a1"));
     }
 
     fn song(id: &str, artists: &[&str], duration: Option<u64>) -> Song {
@@ -1298,8 +1301,7 @@ mod tests {
         library.reload();
         assert_eq!(dead_likes(library), expected);
 
-        // A handle that was opened before the first replacement asks again.
-        library.replace_track("aaaaaaaaaa1", &song("new3", &["C"], None));
+        library.replace_track("new2", &song("new3", &["C"], None));
         assert_eq!(
             dead_likes(library)[1],
             dead("aaaaaaaaaa1", one, Some("new3"))
@@ -1331,7 +1333,7 @@ mod tests {
         setup.youtube.set_playlist("LM", &[ONE, TWO]);
         library.refresh(&liked()).unwrap();
         library.replace_track("aaaaaaaaaa2", &song("new2", &["B"], None));
-        library.replace_track("aaaaaaaaaa1", &song("new3", &["B"], None));
+        library.replace_track("new2", &song("new3", &["B"], None));
         let expected = [
             dead("aaaaaaaaaa1", one, Some("new3")),
             dead("aaaaaaaaaa2", one, Some("new3")),
@@ -1364,20 +1366,31 @@ mod tests {
         assert_eq!(library.peek(LIKED_SONGS).unwrap().tracks.len(), 39);
     }
 
+    /// Makes all that is saved older.
+    fn age(setup: &Setup, seconds: f64) {
+        let database = setup.folder.path().join("cache.db");
+        let database = rusqlite::Connection::open(database).unwrap();
+        let change = "UPDATE cache_entries SET entry = json_set(entry, '$.time', ?1)";
+        assert!(database.execute(change, [unix_now() - seconds]).unwrap() > 0);
+    }
+
     #[test]
     fn tracks_keep_the_names_that_youtube_forgets() {
         let setup = setup();
-        let library = &setup.library;
         setup.youtube.set_playlist("PL1", &[ONE, TWO]);
-        library.listing(&mix()).unwrap();
+        setup.library.listing(&mix()).unwrap();
         let gone = [
             ("aaaaaaaaaa1", "[Deleted video]", "", 0),
             ("aaaaaaaaaa2", "[Private video]", "", 0),
             ("aaaaaaaaaa3", "[Private video]", "", 0),
         ];
         setup.youtube.set_playlist("PL1", &gone);
+        // A playlist is fetched again when the saved list is too old, by a program that
+        // started since.
         let names = || {
-            let listing = library.refresh(&mix()).unwrap();
+            age(&setup, MAX_AGE_SECONDS + 1.0);
+            let library = open(&setup.youtube, &setup.folder, PAUSE);
+            let listing = library.listing(&mix()).unwrap();
             let tracks = listing.tracks.iter();
             tracks
                 .map(|track| (track.id.clone(), track.filename.clone()))
@@ -1394,10 +1407,35 @@ mod tests {
             ]
         };
         assert_eq!(names(), expected("aaaaaaaaaa1"));
-        library.replace_track("aaaaaaaaaa1", &song("new1", &["B"], None));
+        let new = song("new1", &["B"], None);
+        setup.library.replace_track("aaaaaaaaaa1", &new);
         // The saved list has the dead track the first time, and its replacement the second time.
         assert_eq!(names(), expected("new1"));
         assert_eq!(names(), expected("new1"));
+    }
+
+    #[test]
+    fn a_name_can_come_from_another_folder() {
+        let setup = setup();
+        let library = &setup.library;
+        let gone = [("aaaaaaaaaa1", "[Deleted video]", "", 0)];
+        setup.youtube.set_playlist("PL1", &gone);
+        setup.youtube.set_playlist("PL2", &gone);
+        let unknown = "Unknown Artist - [Deleted video].m4a";
+        let listing = library.listing(&mix()).unwrap();
+        assert_eq!(names(&listing), [unknown]);
+        setup.youtube.set_playlist("LM", &[ONE]);
+        library.listing(&liked()).unwrap();
+        let hits = folder(Kind::Playlist, "PL2", "/playlists/Hits");
+        assert_eq!(
+            names(&library.listing(&hits).unwrap()),
+            ["Artist - One.m4a"]
+        );
+        // The name of a file does not change, but its song can be searched.
+        let path = format!("/playlists/Mix/{unknown}");
+        let track = library.find_track("aaaaaaaaaa1", &path).unwrap();
+        assert_eq!(track.title.as_deref(), Some("One"));
+        assert_eq!(names(&library.listing(&mix()).unwrap()), [unknown]);
     }
 
     #[test]

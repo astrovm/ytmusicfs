@@ -24,6 +24,8 @@ pub struct Repair {
     pub path: String,
     pub old_title: String,
     pub song: Song,
+    /// What played instead until now, when that is dead too.
+    pub dead_song: Option<String>,
 }
 
 /// What to do about the unavailable liked songs.
@@ -35,8 +37,8 @@ pub struct Plan {
     pub checked: usize,
     pub skipped: usize,
     pub failed: usize,
-    /// The skipped ones that play again, which a mount does not know yet.
-    pub alive: usize,
+    /// The skipped ones that play again.
+    pub alive: Vec<String>,
 }
 
 pub struct Repairer {
@@ -65,10 +67,10 @@ impl Repairer {
                 continue;
             }
             let searched_before = self.library.has_no_replacement(&id);
-            let found = match self.plays_again(&id, &path) {
+            let found = match self.plays(&id) {
                 Ok(true) => {
                     plan.skipped += 1;
-                    plan.alive += 1;
+                    plan.alive.push(id);
                     continue;
                 }
                 Ok(false) => self.plan_one(&id, &path, song),
@@ -91,25 +93,22 @@ impl Repairer {
         plan
     }
 
-    /// YouTube can say for a while that a video is unavailable, and then play it again.
-    fn plays_again(&self, id: &str, path: &str) -> Result<bool> {
-        let plays = self.plays(id)?;
-        if plays {
-            info!("{path} plays again");
-            let song = self.library.replacement(id);
-            let dead = song.filter(|song| self.library.unavailable(&song.id).is_some());
-            if let Some(dead) = dead {
-                // The folders have that one now, and this one can take its place.
-                let song = Song {
-                    id: id.to_owned(),
-                    ..dead.clone()
-                };
-                self.library.replace_track(&dead.id, &song);
-            } else {
-                self.library.forget(id);
-            }
+    /// Undoes what was changed for a dead track that plays again: YouTube can say for a while
+    /// that a video is unavailable.
+    pub fn revive(&self, id: &str) {
+        info!("{id} plays again");
+        let song = self.library.replacement(id);
+        let dead = song.filter(|song| self.library.unavailable(&song.id).is_some());
+        if let Some(dead) = dead {
+            // The folders have that one now, and this one can take its place.
+            let song = Song {
+                id: id.to_owned(),
+                ..dead.clone()
+            };
+            self.library.replace_track(&dead.id, &song);
+        } else {
+            self.library.forget(id);
         }
-        Ok(plays)
     }
 
     /// Looks once a day whether a dead track plays again, and for a replacement if it does not.
@@ -117,8 +116,8 @@ impl Repairer {
         if self.library.has_no_replacement(id) {
             return;
         }
-        match self.plays_again(id, path) {
-            Ok(true) => {}
+        match self.plays(id) {
+            Ok(true) => self.revive(id),
             Ok(false) => {
                 self.repair_track(id, path);
             }
@@ -133,9 +132,13 @@ impl Repairer {
             info!("Skipping {path}: its artist and title are unknown");
             return Ok(None);
         };
+        let mut dead_song = None;
         let song = match known {
             Some(song) if self.plays(&song.id)? => Some(song),
-            _ => self.find_replacement(id, &artist, &title)?,
+            known => {
+                dead_song = known.map(|song| song.id);
+                self.find_replacement(id, &artist, &title)?
+            }
         };
         let Some(song) = song else {
             info!("No replacement found for {path}");
@@ -147,6 +150,7 @@ impl Repairer {
             path: path.to_owned(),
             old_title: title,
             song,
+            dead_song,
         }))
     }
 
@@ -189,7 +193,9 @@ impl Repairer {
 
     /// Uses a replacement in the local library only.
     pub fn apply_locally(&self, repair: &Repair) {
-        self.library.replace_track(&repair.old_id, &repair.song);
+        for id in repair.dead_song.iter().chain([&repair.old_id]) {
+            self.library.replace_track(id, &repair.song);
+        }
         info!(
             "Replaced {} with {} for {}",
             repair.old_id, repair.song.id, repair.path
@@ -308,10 +314,16 @@ mod tests {
     }
 
     impl Setup {
-        /// A plan for when YouTube lists every like.
+        fn dead_likes(&self) -> HashSet<String> {
+            let likes = self.library.dead_likes().into_iter();
+            likes.map(|like| like.id).collect()
+        }
+
+        /// A plan for when YouTube lists every like, with what needs no question done.
         fn plan(&self) -> Plan {
-            let likes = self.library.dead_likes().into_iter().map(|like| like.id);
-            self.repairer.plan(&likes.collect())
+            let plan = self.repairer.plan(&self.dead_likes());
+            plan.alive.iter().for_each(|id| self.repairer.revive(id));
+            plan
         }
     }
 
@@ -513,6 +525,7 @@ mod tests {
                 artists: vec!["Artist".into()],
                 duration: Some(61),
             },
+            dead_song: None,
         };
         let expected = Plan {
             repairs: vec![repair],
@@ -520,7 +533,7 @@ mod tests {
             checked: 3,
             skipped: 1,
             failed: 1,
-            alive: 0,
+            alive: Vec::new(),
         };
         assert_eq!(plan, expected);
         // Nothing changed yet.
@@ -550,7 +563,7 @@ mod tests {
         let skipped = Plan {
             checked: 1,
             skipped: 1,
-            alive: 1,
+            alive: vec![DEAD.into()],
             ..Plan::default()
         };
         assert_eq!(setup.plan(), skipped);
@@ -637,6 +650,47 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_can_be_interrupted() {
+        let setup = setup();
+        setup.youtube.set_track(DEAD, "141", b"");
+        let plan = setup.repairer.plan(&setup.dead_likes());
+        assert_eq!(plan.alive, [DEAD]);
+        // The next one must find it again.
+        assert_eq!(setup.repairer.plan(&setup.dead_likes()), plan);
+    }
+
+    #[test]
+    fn a_repair_leaves_a_track_alone_that_plays_again() {
+        let setup = setup();
+        let library = &setup.library;
+        let songs = [(DEAD, "One", "Artist", 61), ("two", "Two", "Artist", 62)];
+        setup.youtube.set_playlist("LM", &songs);
+        library.refresh(&Folder::liked_songs()).unwrap();
+        // One video played instead of both, and died.
+        let replacement = song("One", &["Artist"]);
+        library.replace_track(DEAD, &replacement);
+        library.replace_track("two", &replacement);
+        library.mark_unavailable("new", PATH, "gone");
+        setup.youtube.set_track(DEAD, "141", b"");
+        setup.youtube.set_track("other", "141", b"");
+        let results = search(&[("other", "One", "Artist", 61)]);
+        setup
+            .youtube
+            .set_answers("search", vec![Answer::Json(results)]);
+        let plan = setup.plan();
+        assert_eq!(plan.alive, [DEAD]);
+        assert_eq!(plan.repairs.len(), 1);
+        assert_eq!(plan.repairs[0].dead_song.as_deref(), Some("new"));
+        setup.repairer.apply_to_account(&plan.repairs[0]).unwrap();
+        assert_eq!(library.replacement(DEAD), None);
+        for id in ["two", "new"] {
+            assert_eq!(library.replacement(id).unwrap().id, "other");
+        }
+        library.refresh(&Folder::liked_songs()).unwrap();
+        assert_eq!(ids(library), [DEAD, "other"]);
+    }
+
+    #[test]
     fn a_track_whose_name_is_gone_is_not_searched() {
         let setup = setup();
         let track = [(DEAD, "[Deleted video]", "", 61)];
@@ -716,6 +770,7 @@ mod tests {
             path: PATH.into(),
             old_title: "One".into(),
             song: song("One", &["Artist"]),
+            dead_song: None,
         };
         setup.repairer.apply_to_account(&repair).unwrap();
         let target = |key: &str| {
@@ -740,6 +795,7 @@ mod tests {
             path: PATH.into(),
             old_title: "One".into(),
             song: song("One", &["Artist"]),
+            dead_song: None,
         };
         assert!(setup.repairer.apply_to_account(&repair).is_err());
         // The old like stays as long as there is no new one.

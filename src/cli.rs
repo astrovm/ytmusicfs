@@ -595,7 +595,11 @@ fn repair(host: &Host, config: &Config, terminal: &mut Terminal) -> Result<u8> {
 
 fn repair_with(core: &Core, config: &Config, terminal: &mut Terminal) -> Result<u8> {
     core.library.load_saved();
-    // A mount can have changed the lists, and must notice each change of ours.
+    // A mount can have changed the lists meanwhile, and must notice each change of ours.
+    let current = || {
+        core.library.reload();
+        &core.repairer
+    };
     let trigger = config.cache_dir.join(Trigger::Repair.file_name());
     let changed = || config::write_atomically(&trigger, b"");
     let mut plan = Plan::default();
@@ -603,7 +607,8 @@ fn repair_with(core: &Core, config: &Config, terminal: &mut Terminal) -> Result<
         // Someone can have changed the likes since they were fetched.
         plan = core.repairer.plan(&core.library.current_likes()?);
     }
-    if plan.alive > 0 {
+    for id in &plan.alive {
+        current().revive(id);
         changed()?;
     }
     let (mut repaired, mut removed) = (0, 0);
@@ -617,8 +622,7 @@ fn repair_with(core: &Core, config: &Config, terminal: &mut Terminal) -> Result<
         terminal.input.read_line(&mut answer)?;
         if ["y", "yes"].contains(&answer.trim().to_lowercase().as_str()) {
             for repair in &plan.repairs {
-                core.library.reload();
-                match core.repairer.apply_to_account(repair) {
+                match current().apply_to_account(repair) {
                     Ok(()) => {
                         repaired += 1;
                         changed()?;
@@ -630,8 +634,7 @@ fn repair_with(core: &Core, config: &Config, terminal: &mut Terminal) -> Result<
                 }
             }
             for (id, path) in &plan.dead {
-                core.library.reload();
-                match core.repairer.remove_from_account(id, path) {
+                match current().remove_from_account(id, path) {
                     Ok(()) => {
                         removed += 1;
                         changed()?;
@@ -1541,6 +1544,7 @@ mod tests {
             path: "/old".into(),
             old_title: "Old".into(),
             song,
+            dead_song: None,
         };
         let repairs = Plan {
             repairs: vec![repair],

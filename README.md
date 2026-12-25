@@ -200,7 +200,7 @@ ytmusicfs repair
 - **Careful matching.** For each one, it searches YouTube Music by artist and title and verifies that the replacement can stream.
 - **Asks first.** It prints the exact account changes before asking for confirmation.
 - **What it changes.** If confirmed, it likes the replacement video, removes the like from the unavailable video, and updates the local cache.
-- **Tracks without a replacement.** When a second search finds none either, it offers to remove the like and the track.
+- **Tracks without a replacement.** When a second search finds none either, or when nobody knows the name of a deleted video anymore, it offers to remove the like and the track.
 - **Safe on failure.** It skips weak matches and reports failed API calls. A network error or a rate limit never counts as a dead track.
 
 ### Logs

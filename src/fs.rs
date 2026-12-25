@@ -1385,6 +1385,18 @@ pub mod tests {
     }
 
     #[test]
+    fn tracks_are_cached_one_after_the_other() {
+        let setup = setup(quick());
+        let stats = &setup.core.stats;
+        setup.youtube.set_audio_delay(Duration::from_millis(300));
+        names(&setup.core, "/playlists/Mix");
+        eventually("the first track", || stats.get("precache_started") == 1);
+        names(&setup.core, "/albums/First");
+        eventually("the second track", || stats.get("precache_started") > 1);
+        assert!(stats.get("precache_completed") > 0);
+    }
+
+    #[test]
     fn a_track_that_plays_again_shows_up_again() {
         let setup = setup(quick());
         let core = &setup.core;

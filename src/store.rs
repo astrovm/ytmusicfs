@@ -74,6 +74,12 @@ impl Store {
 
     /// Reads a value unless it is missing, too old, or another key's.
     pub fn get(&self, key: &str) -> Option<Saved> {
+        self.get_old(key)
+            .filter(|saved| unix_now() - saved.time < MAX_AGE_SECONDS)
+    }
+
+    /// Reads a value whatever its age.
+    pub fn get_old(&self, key: &str) -> Option<Saved> {
         let entry = lock(&self.connection)
             .prepare_cached("SELECT entry FROM cache_entries WHERE key = ?1")
             .and_then(|mut query| query.query_row([short_key(key)], text).optional());
@@ -82,7 +88,8 @@ impl Store {
             .map(|(_, saved)| saved)
     }
 
-    /// Reads every usable value whose key starts with `prefix`, with the rest of that key.
+    /// Reads every usable value whose key starts with `prefix`, with the rest of that key and
+    /// whatever its age.
     /// Rows of the Python version give no key.
     pub fn scan(&self, prefix: &str) -> Vec<(Option<String>, Value)> {
         let connection = lock(&self.connection);
@@ -169,7 +176,7 @@ fn read(entry: Option<String>) -> Option<(Option<String>, Saved)> {
         value: row.data,
         time: row.time,
     };
-    (unix_now() - row.time < MAX_AGE_SECONDS).then_some((row.path, saved))
+    Some((row.path, saved))
 }
 
 fn short_key(key: &str) -> String {
@@ -275,6 +282,8 @@ mod tests {
         for key in ["old", "broken", "empty"] {
             assert_eq!(store.get(key), None);
         }
+        assert_eq!(store.get_old("old").unwrap().value, 5);
+        assert_eq!(store.scan("o").len(), 1);
     }
 
     #[test]

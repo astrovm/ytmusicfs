@@ -221,7 +221,8 @@ gone() {
     fail "$2"
 }
 # shellcheck disable=SC2016
-expect_code 0 "$work/runner" bash -c 'setsid sleep 60 & echo $! >"$1"' _ "$work/started"
+expect_code 0 "$work/runner" bash -c 'setsid bash -c "echo \$\$ >\"\$1\"; exec sleep 60" _ "$1" &
+    until [[ -s $1 ]]; do sleep 0.05; done' _ "$work/started"
 gone "$(cat "$work/started")" 'a process that left the group goes on'
 rm "$work/started"
 # A test that ignores SIGTERM ends too, with everything it mounted, and nothing else.

@@ -465,6 +465,21 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_folder_is_forgotten() {
+        let setup = setup(quick());
+        let folder = tempfile::tempdir().unwrap();
+        let fuse = Fuse::new(Arc::clone(&setup.core));
+        let shared = Arc::clone(&fuse.shared);
+        let config = fuser::Config::default();
+        let _mounted = fuser::spawn_mount(fuse, folder.path(), &config).unwrap();
+        let opened = fs::read_dir(folder.path()).unwrap();
+        assert_eq!(lock(&shared.folders).items.len(), 1);
+        drop(opened);
+        // The kernel tells it a moment later.
+        eventually("the end", || lock(&shared.folders).items.is_empty());
+    }
+
+    #[test]
     fn folders_and_tracks_look_like_files_of_this_user() {
         let mounted = Mounted::new(quick());
         let track = mounted.path("playlists/Mix/Artist - Two.m4a");
