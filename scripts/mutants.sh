@@ -32,6 +32,8 @@ if [[ -n ${CI:-} ]]; then
     export CARGO_INCREMENTAL=1
 else
     args+=(--jobs "${MUTANTS_JOBS:-2}")
+    # Copies that share a build folder run each other's test programs.
+    unset CARGO_TARGET_DIR
 fi
 case "${1:-}" in
     diff)

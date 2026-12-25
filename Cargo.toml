@@ -52,6 +52,11 @@ todo = "deny"
 unimplemented = "deny"
 unwrap_used = "deny"
 
+# For cargo-mutants, which builds the program hundreds of times.
+[profile.mutants]
+inherits = "test"
+debug = "none"
+
 [profile.release]
 codegen-units = 1
 lto = "thin"

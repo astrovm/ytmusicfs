@@ -1189,8 +1189,16 @@ mod tests {
             "/liked_songs/Artist - Two.m4a",
         );
         assert_eq!(dead_likes(library), []);
+        // Replaced in a playlist, before anyone knows what is liked.
+        library.replace_track("aaaaaaaaaa2", &song("new8", &["B"], None));
         setup.youtube.set_playlist("LM", &[ONE, TWO]);
         library.listing(&liked()).unwrap();
+        assert_eq!(
+            dead_likes(library),
+            [dead("aaaaaaaaaa2", two, Some("new8"))]
+        );
+        library.forget("aaaaaaaaaa2");
+        library.refresh(&liked()).unwrap();
         assert_eq!(dead_likes(library), []);
         // Where it was found dead does not matter, only whether it is liked.
         library.mark_unavailable("aaaaaaaaaa1", "/playlists/Mix/Other name.m4a", "gone");
@@ -1223,6 +1231,11 @@ mod tests {
         library.refresh(&liked()).unwrap();
         assert_eq!(dead_likes(library), expected);
         setup.youtube.set_playlist("LM", &[TWO]);
+        library.refresh(&liked()).unwrap();
+        assert_eq!(dead_likes(library), [dead("aaaaaaaaaa2", two, None)]);
+        // Or did all that `repair` does.
+        let new = ("new2", "One", "Artist", 61);
+        setup.youtube.set_playlist("LM", &[new, TWO]);
         library.refresh(&liked()).unwrap();
         assert_eq!(dead_likes(library), [dead("aaaaaaaaaa2", two, None)]);
         // It is back.

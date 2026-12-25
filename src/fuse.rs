@@ -736,35 +736,42 @@ mod tests {
 
     #[test]
     fn a_track_plays_to_its_end_when_another_one_takes_its_name() {
-        let mounted = Mounted::new(quick());
+        // Long enough for the kernel to believe what it was told until the read.
+        let memory = Duration::from_millis(500);
+        let mut timing = quick();
+        timing.kernel_memory = memory;
+        let mounted = Mounted::new(timing);
         let core = &mounted.setup.core;
+        let youtube = &mounted.setup.youtube;
         let data = audio(3_000_000, 1);
-        mounted.setup.youtube.set_track("a1", "141", &data);
-        let name = "playlists/Mix/Artist - One.m4a";
+        youtube.set_track("a1", "141", &data);
+        let (folder, path) = ("playlists/Mix", "playlists/Mix/Artist - One.m4a");
+        let (folder, path) = (mounted.path(folder), mounted.path(path));
         let downloads = || core.stats.get("precache_completed");
-        names(&mounted.path("playlists/Mix"));
+        let size = || fs::metadata(&path).unwrap().len();
+        names(&folder);
         eventually("the first download", || downloads() == 1);
-        let mut file = File::open(mounted.path(name)).unwrap();
+        eventually("the right size", || size() == 3_000_000);
+        let mut file = File::open(&path).unwrap();
         let mut start = vec![0; 500_000];
         file.read_exact(&mut start).unwrap();
 
         let small = audio(1_000_000, 2);
-        mounted.setup.youtube.set_track("b1", "141", &small);
-        let youtube = &mounted.setup.youtube;
+        youtube.set_track("b1", "141", &small);
         youtube.set_playlist("PL1", &[("b1", "One", "Artist", 61)]);
-        let folder = core.library.folder("/playlists/Mix").unwrap();
-        core.library.refresh(&folder).unwrap();
-        names(&mounted.path("playlists/Mix"));
+        let mix = core.library.folder("/playlists/Mix").unwrap();
+        core.library.refresh(&mix).unwrap();
+        names(&folder);
         eventually("the second download", || downloads() == 2);
+        std::thread::sleep(memory);
         // Anyone who looks at the path must not cut the file that plays.
-        assert_eq!(fs::metadata(mounted.path(name)).unwrap().len(), 3_000_000);
+        assert_eq!(size(), 3_000_000);
         let mut rest = Vec::new();
         file.read_to_end(&mut rest).unwrap();
         assert!([start, rest].concat() == data);
         drop(file);
-        eventually("the new track", || {
-            fs::read(mounted.path(name)).unwrap() == small
-        });
+        eventually("the new track", || size() == 1_000_000);
+        assert!(fs::read(&path).unwrap() == small);
     }
 
     /// Such a handle names a file without opening it, so the kernel asks about the path.

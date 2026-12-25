@@ -29,6 +29,7 @@ cat >"$work/bin/cargo" <<'CARGO'
 if [[ $1 == mutants && $2 == --version ]]; then echo "cargo-mutants ${FAKE_VERSION:-27.1.0}"; exit 0; fi
 printf '%s\n' "$*" >>"$CARGO_CALLS"
 env | grep '_RUNNER=' >"$CARGO_CALLS.runner"
+echo "${CARGO_TARGET_DIR-unset}" >"$CARGO_CALLS.target"
 [[ $1 == mutants ]] && exit "${FAKE_STATUS:-0}"
 exit 0
 CARGO
@@ -62,6 +63,8 @@ grep -Fq -- '--in-diff build/mutants/changes.diff' "$work/calls" || fail 'no --i
 grep -Fq -- '--baseline' "$work/calls" && fail 'the unchanged code is not tested first'
 grep -Fq -- '--in-place' "$work/calls" && fail 'in-place outside CI'
 grep -Fq -- '--jobs 2' "$work/calls" || fail 'not two at once'
+expect_code 0 mutants env CARGO_TARGET_DIR=/shared scripts/mutants.sh diff main
+grep -Fxq unset "$work/calls.target" || fail 'copies share a build folder'
 diff="$repo/build/mutants/changes.diff"
 grep -q 'a/src/a.rs' "$diff" || fail 'a.rs missing from the diff'
 grep -q 'a/src/nested/n.rs' "$diff" || fail 'nested file missing from the diff'
@@ -73,6 +76,8 @@ expect_code 0 mutants env CI=true MUTANTS_OUTPUT=build/other scripts/mutants.sh 
 grep -Fq -- '--in-place' "$work/calls" || fail 'no --in-place in CI'
 grep -Fq -- '--jobs' "$work/calls" && fail 'copies in CI'
 grep -Fq -- '--output build/other' "$work/calls" || fail 'output directory ignored'
+expect_code 0 mutants env CI=true CARGO_TARGET_DIR=/cached scripts/mutants.sh diff main
+grep -Fxq /cached "$work/calls.target" || fail 'build folder ignored in CI'
 
 # A part of everything.
 expect_code 0 mutants env MUTANTS_JOBS=5 scripts/mutants.sh shard 3/64
