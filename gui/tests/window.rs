@@ -21,7 +21,7 @@ const WINDOW: &str = env!("CARGO_BIN_EXE_ytmusicfs-gui");
 
 fn main() -> ExitCode {
     if let Ok(origin) = std::env::var(ORIGIN) {
-        return ytmusicfs::cli::main(&origin);
+        return ytmusicfs::cli::main(&origin, &origin);
     }
     if cfg!(target_os = "macos") {
         println!("These tests need an X server.");
