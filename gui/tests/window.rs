@@ -146,6 +146,9 @@ impl User {
             .env("DISPLAY", display)
             .env("HOME", self.home.path())
             .env("TMPDIR", self.home.path())
+            // Not the desktop of whoever runs this test.
+            .env("XDG_RUNTIME_DIR", self.home.path())
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
             .env(
                 "PATH",
                 format!("{}:{path}", self.youtube.programs().display()),

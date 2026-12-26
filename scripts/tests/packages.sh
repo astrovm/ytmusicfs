@@ -10,17 +10,26 @@ packages=$PWD/build/packages
 id=io.github.astrovm.YTMusicFS
 oldest=docker.io/library/ubuntu:22.04
 scratch=$(mktemp -d)
-trap 'rm -rf "$scratch"' EXIT
+trap clean_up EXIT
 mkdir "$scratch/home"
+# Not the desktop of whoever runs this: its services would replace the real ones.
+mkdir -m 700 "$scratch/run"
 
 fail() {
     echo "$1" >&2
     exit 1
 }
 
+clean_up() {
+    # The Flatpak's session mounts the documents of its programs here.
+    ! mountpoint --quiet "$scratch/run/doc" || fusermount3 -uz "$scratch/run/doc"
+    rm -rf --one-file-system "$scratch"
+}
+
 # Runs a program without anything from this session.
 clean() {
-    env -i HOME="$scratch/home" PATH="$PATH" "$@"
+    env -i HOME="$scratch/home" PATH="$PATH" XDG_RUNTIME_DIR="$scratch/run" \
+        DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent "$@"
 }
 
 is_ready() {
@@ -63,7 +72,8 @@ case "${1:-}" in
         flatpak install --user -y --noninteractive --no-deps \
             "$packages/YTMusicFS-v$version-$arch.flatpak" >/dev/null
         # The window asks the command outside the sandbox, through the session bus.
-        dbus-run-session -- xvfb-run --auto-servernum \
+        env -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$scratch/run" \
+            dbus-run-session -- xvfb-run --auto-servernum \
             flatpak run --user "$id" --smoke-test >"$scratch/log" 2>&1 || true
         is_ready "$scratch/log"
         ;;
