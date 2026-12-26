@@ -4,6 +4,12 @@ name: Packages
 
 on:
   workflow_call:
+    secrets:
+      # Without them, the app for Macs has no certificate.
+      MACOS_SIGNING_P12:
+        required: false
+      MACOS_SIGNING_PASSWORD:
+        required: false
 
 permissions:
   contents: read
@@ -83,5 +89,43 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: packages-${{ matrix.arch }}
+          path: build/packages/*
+          if-no-files-found: error
+
+  mac:
+    name: Package for Macs (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest macOS that the player works on.
+        include:
+          - arch: aarch64
+            runner: macos-26
+          - arch: x86_64
+            runner: macos-26-intel
+    env:
+      MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
+      MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Rust toolchain
+        run: rustup show
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Prepare the certificate
+        if: env.MACOS_SIGNING_P12 != ''
+        run: scripts/mac-certificate.sh
+      - name: Build the app
+        run: scripts/package.sh mac
+      - name: Try it
+        run: scripts/tests/mac-package.sh
+      - name: Upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-macos-${{ matrix.arch }}
           path: build/packages/*
           if-no-files-found: error

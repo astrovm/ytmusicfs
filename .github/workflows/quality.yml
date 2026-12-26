@@ -76,6 +76,31 @@ jobs:
       - name: Every line and branch is tested
         run: scripts/coverage.sh
 
+  # Only Linux runs all of these checks. Here, they are for what a Mac does in another way. The
+  # folder needs macOS 27, which only this runner has.
+  mac:
+    name: checks on a Mac
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Rust toolchain
+        run: |
+          rustup show
+          rustup toolchain install "$(sed -n 's/^toolchain=//p' scripts/coverage.sh)" --profile minimal --component llvm-tools-preview
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-llvm-cov@0.9.4
+      - name: Lint
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Every line and branch that only a Mac has is tested
+        run: scripts/coverage.sh
+
   required-ci:
     name: CI / Required
     # Always report a result, including when a prerequisite failed or was skipped.
@@ -84,6 +109,7 @@ jobs:
       - checks
       - packages
       - coverage
+      - mac
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}

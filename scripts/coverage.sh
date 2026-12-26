@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
-# Runs every test, and fails when a line or one side of a branch of the program never ran.
+# Runs every test, and fails when a line or one side of a branch of the program never ran. On a
+# Mac, only the files count that have something for a Mac alone. Linux checks the rest.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # Branch coverage needs a nightly compiler. Pinned, because another one can count differently.
 toolchain=nightly-2026-09-20
 report=target/coverage.json
 packages=(ytmusicfs ytmusicfs-gui)
+ignored=/tests/
+if [[ $(uname -s) == Darwin ]]; then
+    others=$(grep -rL 'target_os = "macos"' --include '*.rs' src gui/src | grep -v '_mac\.rs$')
+    ignored+="|/($(paste -sd '|' - <<<"$others"))$"
+fi
 # Without their names, the report leaves out every package except the main one.
-only_program=("${packages[@]/#/--package=}" --branch --ignore-filename-regex '/tests/')
+only_program=("${packages[@]/#/--package=}" --branch --ignore-filename-regex "$ignored")
 mkdir -p target
 # What an earlier run covered must not count, nor programs from before the last change.
 cargo "+$toolchain" llvm-cov clean --workspace
