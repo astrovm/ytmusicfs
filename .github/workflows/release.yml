@@ -54,8 +54,16 @@ jobs:
           cd packages
           sha256sum -- * > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes -- *
+
+  # Not part of `publish`, so that it can be repeated: a release can only be created once.
+  flatpak:
+    name: Update the Flatpak repository
+    needs: publish
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
       # https://github.com/astrovm/flatpak downloads the bundles of the release.
-      - name: Update the Flatpak repository
+      - name: Tell it about the release
         env:
           GH_TOKEN: ${{ secrets.FLATPAK_REPO_TOKEN }}
         run: |

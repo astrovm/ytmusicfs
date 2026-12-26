@@ -2,7 +2,8 @@
 # Makes the downloads of a release, for the kind of processor it runs on.
 # Usage: scripts/package.sh build      the programs, in a container, into build/programs
 #        scripts/package.sh archive    the command alone, as .tar.gz
-#        scripts/package.sh appimage   needs APPIMAGETOOL, the path of appimagetool
+#        scripts/package.sh appimage   needs APPIMAGETOOL and APPIMAGE_RUNTIME, the paths of
+#                                      appimagetool and of the program that starts an AppImage
 #        scripts/package.sh flatpak    needs flatpak-builder and the runtime in packaging/*.yml
 # The last three pack what `build` made, into build/packages.
 set -euo pipefail
@@ -17,11 +18,12 @@ packages=build/packages
 # The libraries of the window that a desktop can lack, and those they need. Every desktop has
 # the rest, and must use its own: https://github.com/AppImage/AppImages/blob/master/excludelist
 copy_libraries() {
-    local folder=$1 library path
+    local folder=$1 known library path
+    known=$(ldconfig -p)
     mkdir -p "$folder"
     for library in libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1 libXcursor.so.1 \
         libXrender.so.1 libXfixes.so.3 libXi.so.6 libXext.so.6; do
-        path=$(ldconfig -p | awk -v name="$library" '$1 == name { print $NF; exit }')
+        path=$(awk -v name="$library" '$1 == name { print $NF; exit }' <<<"$known")
         [[ -n $path ]] || { echo "Missing $library" >&2; exit 1; }
         cp -L "$path" "$folder/"
     done
@@ -63,6 +65,8 @@ case "${1:-}" in
         ;;
     appimage)
         : "${APPIMAGETOOL:?Set APPIMAGETOOL to the path of appimagetool}"
+        # Without it, the tool downloads one that changes and that nobody checks.
+        : "${APPIMAGE_RUNTIME:?Set APPIMAGE_RUNTIME to the path of the AppImage runtime}"
         app=build/AppDir
         share=$app/usr/share
         rm -rf "$app"
@@ -81,7 +85,8 @@ case "${1:-}" in
         # Lets AppImage programs update it from the releases.
         updates="gh-releases-zsync|astrovm|ytmusicfs|latest|YTMusicFS-v*-$arch.AppImage.zsync"
         file=$name-$arch.AppImage
-        ARCH=$arch "$APPIMAGETOOL" --appimage-extract-and-run -u "$updates" "$app" "$packages/$file"
+        ARCH=$arch "$APPIMAGETOOL" --appimage-extract-and-run --runtime-file "$APPIMAGE_RUNTIME" \
+            -u "$updates" "$app" "$packages/$file"
         # The tool leaves it in the current folder.
         [[ ! -e $file.zsync ]] || mv "$file.zsync" "$packages/"
         [[ -e $packages/$file.zsync ]] || { echo 'No update information: install zsync' >&2; exit 1; }
@@ -90,7 +95,9 @@ case "${1:-}" in
         mkdir -p "$packages"
         flatpak-builder --user --force-clean --state-dir=build/flatpak-state \
             --repo=build/flatpak-repo build/flatpak "packaging/$id.yml"
-        flatpak build-bundle build/flatpak-repo "$packages/$name-$arch.flatpak" "$id"
+        # Tells where the runtime is, for computers that do not know Flathub.
+        flatpak build-bundle --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo \
+            build/flatpak-repo "$packages/$name-$arch.flatpak" "$id"
         ;;
     *)
         echo 'Usage: scripts/package.sh build|archive|appimage|flatpak' >&2

@@ -21,9 +21,33 @@ fail() {
 }
 
 clean_up() {
+    # Services that the Flatpak's session started, which can outlive it.
+    grep -lzsx "XDG_RUNTIME_DIR=$scratch/run" /proc/[0-9]*/environ | cut -d / -f 3 | xargs -r kill || true
     # The Flatpak's session mounts the documents of its programs here.
     ! mountpoint --quiet "$scratch/run/doc" || fusermount3 -uz "$scratch/run/doc"
     rm -rf --one-file-system "$scratch"
+}
+
+# Succeeds when the output of a program has a line. It reads all of it: with a pipe to `grep -q`,
+# the program can fail because nobody reads the rest.
+prints() {
+    local line=$1 output
+    shift
+    output=$("$@") && grep -qxF -- "$line" <<<"$output"
+}
+
+# Mounts at login must start a file that is still there after a restart.
+service_starts() {
+    local expected=$1
+    shift
+    mkdir -p "$scratch/bin" "$scratch/home/.config/ytmusicfs"
+    ln -sf "$(command -v true)" "$scratch/bin/systemctl"
+    echo '{"last_mount_point": "/music", "last_browser": "firefox"}' \
+        >"$scratch/home/.config/ytmusicfs/config.json"
+    PATH=$scratch/bin:$PATH clean "$@" service install >/dev/null
+    prints "ExecStart=\"$expected\" mount --foreground --log" \
+        cat "$scratch/home/.config/systemd/user/ytmusicfs.service" ||
+        fail 'The service does not start a file that stays.'
 }
 
 # Runs a program without anything from this session.
@@ -44,8 +68,9 @@ case "${1:-}" in
         [[ $(clean "$program" --version) == "YTMusicFS $version" ]]
         # It needs nothing from the system, also not its C library.
         for system in "$oldest" docker.io/library/alpine:3; do
-            podman run --rm --volume "$program:/ytmusicfs:ro" "$system" /ytmusicfs status |
-                grep -qx "Version: $version" || fail "It does not start on $system."
+            prints "Version: $version" \
+                podman run --rm --volume "$program:/ytmusicfs:ro" "$system" /ytmusicfs status ||
+                fail "It does not start on $system."
         done
         ;;
     appimage)
@@ -53,7 +78,8 @@ case "${1:-}" in
         image=$scratch/ytmusicfs.AppImage
         cp "$packages/YTMusicFS-v$version-$arch.AppImage" "$image"
         [[ $(clean "$image" --version) == "YTMusicFS $version" ]]
-        clean "$image" status | grep -qx 'Active mount: none' || fail 'It sees its own mount.'
+        prints 'Active mount: none' clean "$image" status || fail 'It sees its own mount.'
+        service_starts "$image" "$image"
         clean xvfb-run --auto-servernum "$image" --smoke-test >"$scratch/log" 2>&1 || true
         is_ready "$scratch/log"
         # Only what every desktop has, on the oldest system it is for.
@@ -71,8 +97,11 @@ case "${1:-}" in
         export FLATPAK_USER_DIR=$scratch/flatpak
         flatpak install --user -y --noninteractive --no-deps \
             "$packages/YTMusicFS-v$version-$arch.flatpak" >/dev/null
+        app=$FLATPAK_USER_DIR/app/$id/current/active/files/bin/ytmusicfs
+        service_starts "$(readlink -f "$FLATPAK_USER_DIR/app/$id/current")/active/files/bin/ytmusicfs" \
+            "$(readlink -f "$app")"
         # The window asks the command outside the sandbox, through the session bus.
-        env -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$scratch/run" \
+        env -u WAYLAND_DISPLAY HOME="$scratch/home" XDG_RUNTIME_DIR="$scratch/run" \
             dbus-run-session -- xvfb-run --auto-servernum \
             flatpak run --user "$id" --smoke-test >"$scratch/log" 2>&1 || true
         is_ready "$scratch/log"
