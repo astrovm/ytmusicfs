@@ -762,7 +762,8 @@ fn a_song_goes_on_where_the_knob_is_left(cx: &TestAppContext) {
     let mut stage = Stage::new(&settings("tone"), cx);
     // Nothing plays.
     stage.hold_slider(Slider::Position, 0.5);
-    assert_eq!(stage.words(), "YTMusicFS 0.3.0");
+    let title = format!("YTMusicFS {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(stage.words(), title);
     stage.up();
     assert_eq!(
         (stage.state(), stage.words()),
@@ -1588,7 +1589,8 @@ fn dialogs_can_be_closed_or_missing(cx: &TestAppContext) {
     stage.perform(Act::SaveList);
     stage.cx.simulate_new_path_selection(|_| None);
     stage.settle();
-    assert_eq!(stage.words(), "YTMusicFS 0.3.0");
+    let title = format!("YTMusicFS {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(stage.words(), title);
     stage.update(|player, _, _| {
         assert_eq!(player.chosen::<u8, _>(Err("the dialog is gone")), None);
         assert!(player.message.is_none());
@@ -2606,6 +2608,11 @@ fn a_slider_says_its_value_itself(cx: &TestAppContext) {
             focus.focus(window, cx);
         });
     };
+    focus(&mut stage, Pane::Main, Slider::Position);
+    stage.update(|player, _, _| player.message = None);
+    stage.keys("up");
+    let title = format!("YTMusicFS {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(stage.words(), title);
     focus(&mut stage, Pane::Main, Slider::Volume);
     stage.keys("up");
     assert_eq!(stage.words(), "Volume: 87%");
