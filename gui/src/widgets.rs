@@ -19,6 +19,30 @@ const HEIGHT: f32 = 3.;
 /// The space around things. It does not grow with the text, which needs the room.
 pub const SPACE: Pixels = px(16.);
 
+/// How large the text of a window is, in pixels. All that has text grows with it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextSize(pub f32);
+
+impl TextSize {
+    pub const USUAL: Self = Self(16.);
+    const LARGEST: f32 = 32.;
+    const STEP: f32 = 2.;
+
+    #[must_use]
+    pub const fn larger(self) -> Self {
+        Self((self.0 + Self::STEP).min(Self::LARGEST))
+    }
+
+    #[must_use]
+    pub const fn smaller(self) -> Self {
+        Self((self.0 - Self::STEP).max(Self::USUAL.0))
+    }
+
+    pub fn apply(self, window: &mut Window) {
+        window.set_rem_size(px(self.0));
+    }
+}
+
 /// Asks the control that has the keyboard where it is.
 #[derive(Clone, Debug, Default, PartialEq, gpui::Action)]
 #[action(namespace = ytmusicfs, no_json)]

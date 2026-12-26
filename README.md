@@ -142,7 +142,7 @@ Press `Ctrl+P` in the player.
 
 The mount goes on when you close the player.
 Everything works with the keyboard: `Tab` goes to the next control, and the arrow keys, `Page Up` and `Page Down` scroll.
-`Ctrl` with `+`, `-` and `0` changes the text size.
+`Ctrl` with `+`, `-` and `0` changes the text size, also in the window that finds music.
 
 Everything below is for the terminal. The settings of the player do the same.
 

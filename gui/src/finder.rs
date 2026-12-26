@@ -13,7 +13,7 @@ use crate::player::view::key_name;
 use crate::player::{Player, count, draw};
 use crate::sound::music::{Folder, Kind, Music, Song};
 use crate::theme::Theme;
-use crate::widgets::{Press, SPACE, announced, button, choice, row, text};
+use crate::widgets::{Press, SPACE, TextSize, announced, button, choice, row, text};
 
 /// The title of the window.
 pub const NAME: &str = "YTMusicFS music";
@@ -41,6 +41,7 @@ pub struct Finder {
     /// The request that runs. A new one ends it.
     task: Option<Task<()>>,
     scroll: ScrollHandle,
+    text_size: TextSize,
 }
 
 const TABS: [(Page, &str); 3] = [
@@ -70,6 +71,7 @@ impl Finder {
             message: None,
             task: None,
             scroll: ScrollHandle::new(),
+            text_size: TextSize::USUAL,
         };
         finder.show(page, window, cx);
         finder
@@ -299,6 +301,11 @@ impl Finder {
         lines.collect()
     }
 
+    fn resize_text(&mut self, size: TextSize, cx: &mut Context<Self>) {
+        self.text_size = size;
+        cx.notify();
+    }
+
     fn library(&self, theme: Theme, cx: &Context<Self>) -> Vec<AnyElement> {
         let folders = self.folders.iter().flatten().enumerate();
         let lines = folders.map(|(index, folder)| {
@@ -392,6 +399,7 @@ impl Finder {
 impl Render for Finder {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(window.appearance());
+        self.text_size.apply(window);
         let page = self.page;
         let tabs = TABS.map(|(tab, name)| {
             let show = Self::press(cx, move |this, window, cx| this.show(tab, window, cx));
@@ -437,6 +445,12 @@ impl Render for Finder {
             (Page::Library, None) => self.library(theme, cx),
             (Page::Search, None) => Vec::new(),
         };
+        // Lines stay where they are when a message comes, because people click twice.
+        let (above, below) = if lines.is_empty() {
+            (message, None)
+        } else {
+            (None, message)
+        };
         let body = div()
             .id("finder")
             .size_full()
@@ -452,6 +466,11 @@ impl Render for Finder {
                     "enter" if is_writing => this.submit(window, cx),
                     "escape" | "ctrl-w" => window.remove_window(),
                     "ctrl-q" => cx.quit(),
+                    "ctrl-=" | "ctrl-+" | "ctrl-shift-=" | "ctrl-shift-+" => {
+                        this.resize_text(this.text_size.larger(), cx);
+                    }
+                    "ctrl--" => this.resize_text(this.text_size.smaller(), cx),
+                    "ctrl-0" => this.resize_text(TextSize::USUAL, cx),
                     "shift-tab" => window.focus_prev(cx),
                     "tab" => window.focus_next(cx),
                     _ => {}
@@ -468,7 +487,7 @@ impl Render for Finder {
                 theme,
                 Some(submit),
             )))
-            .children(message)
+            .children(above)
             .children(self.heading(theme, cx))
             .child(
                 div()
@@ -482,7 +501,8 @@ impl Render for Finder {
                     .flex_col()
                     .gap(px(4.))
                     .children(lines),
-            );
+            )
+            .children(below);
         frame::around(NAME, body, theme, window)
     }
 }
@@ -655,6 +675,31 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_text_can_be_larger(cx: &TestAppContext) {
+        let mut desk = Desk::new(Page::Search, "", cx);
+        let height = |desk: &mut Desk| desk.cx.debug_bounds("Library").unwrap().size.height;
+        assert_eq!(height(&mut desk), px(48.));
+        for (keys, expected) in [
+            ("ctrl-= ctrl-+", 60.),
+            ("ctrl--", 54.),
+            ("ctrl-0 ctrl--", 48.),
+        ] {
+            desk.keys(keys);
+            assert_eq!(height(&mut desk), px(expected), "{keys}");
+        }
+        for _ in 0..20 {
+            desk.keys("ctrl-=");
+        }
+        assert_eq!(height(&mut desk), px(96.));
+        // All of it is still inside.
+        let window = desk.cx.update(|window, _| window.viewport_size());
+        for name in ["Search", "Library", "Playlist"] {
+            let place = desk.cx.debug_bounds(name).unwrap();
+            assert!(place.right() <= window.width, "{name}: {place:?}");
+        }
+    }
+
+    #[gpui::test]
     fn the_library_has_folders(cx: &TestAppContext) {
         let mut desk = Desk::new(Page::Search, "", cx);
         library(&desk);
@@ -685,9 +730,13 @@ mod tests {
             (desk.stage.state(), desk.stage.list()),
             (State::Stopped, "tone mono".into())
         );
+        desk.click("Library");
+        let place = desk.cx.debug_bounds("Play: Liked songs");
         desk.click("Play: Liked songs");
         assert_eq!(desk.stage.list(), "tone mono >tone mono");
         assert_eq!(desk.said(), "Added to the playlist: 2 songs");
+        // A second click does not hit another folder.
+        assert_eq!(desk.cx.debug_bounds("Play: Liked songs"), place);
         desk.answer("songs", &json!([]));
         desk.click("Add: A");
         assert_eq!(desk.said(), "There are no songs here");

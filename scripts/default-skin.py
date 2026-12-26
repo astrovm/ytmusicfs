@@ -239,7 +239,7 @@ def title(sheet, x, y, text, has_focus, buttons):
 def main_sheet():
     sheet = Sheet(275, 116)
     sheet.frame(0, 0, 275, 116)
-    sheet.display(10, 22, 89, 43)
+    sheet.display(10, 22, 93, 43)
     sheet.fill(18, 22, 1, 43, SHADOW)
     sheet.display(109, 23, 156, 12)
     sheet.display(109, 41, 19, 10)

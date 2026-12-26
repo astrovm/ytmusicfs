@@ -15,7 +15,7 @@ use crate::backend::{Backend, Change, Question, Repair, Report};
 use crate::frame;
 use crate::theme::Theme;
 use crate::widgets::{
-    FindFocus, Press, SPACE, Scroll, announced, button, card, choice, row, switch, text,
+    FindFocus, Press, SPACE, Scroll, TextSize, announced, button, card, choice, row, switch, text,
 };
 
 actions!(
@@ -36,8 +36,6 @@ const POLL: Duration = Duration::from_secs(4);
 /// How many log lines are shown.
 const LOG_LINES: &str = "300";
 /// Text sizes, from the usual one to twice that.
-const TEXT_SIZES: std::ops::RangeInclusive<f32> = 16.0..=32.0;
-const TEXT_STEP: f32 = 2.;
 /// What stays visible around a control with the keyboard.
 const MARGIN: Pixels = px(8.);
 
@@ -89,7 +87,7 @@ pub struct Panel {
     scroll: ScrollHandle,
     /// Has the focus when no control has it, so that the keyboard shortcuts work.
     focus: FocusHandle,
-    text_size: f32,
+    text_size: TextSize,
     /// Asks for the status until the window closes.
     _poll: Task<anyhow::Result<()>>,
 }
@@ -235,7 +233,7 @@ impl Panel {
             logs: SharedString::default(),
             scroll: ScrollHandle::new(),
             focus,
-            text_size: *TEXT_SIZES.start(),
+            text_size: TextSize::USUAL,
             _poll: poll,
         }
     }
@@ -559,8 +557,8 @@ impl Panel {
         cx.notify();
     }
 
-    fn resize_text(&mut self, size: f32, cx: &mut Context<Self>) {
-        self.text_size = size.clamp(*TEXT_SIZES.start(), *TEXT_SIZES.end());
+    fn resize_text(&mut self, size: TextSize, cx: &mut Context<Self>) {
+        self.text_size = size;
         cx.notify();
     }
 
@@ -960,7 +958,7 @@ fn planned((index, change): (usize, &Change)) -> Stateful<gpui::Div> {
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(window.appearance());
-        window.set_rem_size(px(self.text_size));
+        self.text_size.apply(window);
         let content = div()
             .id("content")
             .debug_selector(|| "content".into())
@@ -993,13 +991,13 @@ impl Render for Panel {
             .on_action(|_: &FocusNext, window, cx| move_focus(true, window, cx))
             .on_action(|_: &FocusPrevious, window, cx| move_focus(false, window, cx))
             .on_action(cx.listener(|this, _: &LargerText, _, cx| {
-                this.resize_text(this.text_size + TEXT_STEP, cx);
+                this.resize_text(this.text_size.larger(), cx);
             }))
             .on_action(cx.listener(|this, _: &SmallerText, _, cx| {
-                this.resize_text(this.text_size - TEXT_STEP, cx);
+                this.resize_text(this.text_size.smaller(), cx);
             }))
             .on_action(cx.listener(|this, _: &UsualText, _, cx| {
-                this.resize_text(*TEXT_SIZES.start(), cx);
+                this.resize_text(TextSize::USUAL, cx);
             }))
             .child(self.tabs(theme, cx))
             .child(content)
@@ -1765,7 +1763,7 @@ mod tests {
         cx.simulate_keystrokes("tab");
         cx.run_until_parked();
         assert_ne!(focused(cx), "");
-        let size = |cx: &mut VisualTestContext| panel.read_with(cx, |panel, _| panel.text_size);
+        let size = |cx: &mut VisualTestContext| panel.read_with(cx, |panel, _| panel.text_size.0);
         let height = |cx: &mut VisualTestContext| cx.debug_bounds("Home").unwrap().size.height;
         assert_eq!((size(cx), height(cx)), (16., px(48.)));
         cx.simulate_keystrokes("ctrl-+ ctrl-=");
