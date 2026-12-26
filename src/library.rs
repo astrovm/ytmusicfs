@@ -362,9 +362,9 @@ impl Library {
             saved = self.store.get(&key).filter(|now| *now == saved)?;
         }
         let tracks: Vec<Track> = values(Some(saved.value));
-        // Earlier versions did not save it.
+        // Earlier versions did not save it, and the tracks can have changed since.
         let fetched = self.store.get_old(&fetched_key(path));
-        let fetched = fetched.map_or(saved.time, |fetched| fetched.time);
+        let fetched = fetched.map_or(0., |fetched| fetched.time);
         (!tracks.is_empty()).then_some((tracks, saved.time, fetched, saved.owner))
     }
 
@@ -794,7 +794,8 @@ impl Library {
         let Some(mut known) = self.peek(path) else {
             return;
         };
-        // Without a saved list, someone has just deleted it because it is old.
+        // Without a saved list, someone has just deleted it because it is old, or saved the one
+        // of another folder.
         let mut owner = None;
         // Another process can have changed the list, or saved a newer one.
         if let Some((tracks, time, fetched, id)) = self.saved(path) {
@@ -820,7 +821,8 @@ pub fn parent_and_name(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
 }
 
-/// Whether no other of these folders has its path. The Python version could give one to two.
+/// Whether this is the one of these folders that has its path. The Python version could give one
+/// path to two of them.
 fn is_only(folder: &Folder, folders: &[Folder]) -> bool {
     let same = folders.iter().filter(|other| other.path == folder.path);
     same.map(|other| &other.id).eq([&folder.id])
@@ -1353,6 +1355,40 @@ mod tests {
         assert_eq!(setup.youtube.calls_about("PL1"), 2);
         assert!(library.listing_since(&mix(), unix_now()).unwrap().1);
         assert_eq!(setup.youtube.calls_about("PL1"), 3);
+
+        // Also when the other process knows another folder with this path.
+        let time = unix_now();
+        let other = open(&setup.youtube, &setup.folder, PAUSE);
+        setup.youtube.set_library(&[("PL2", "Mix")], &[]);
+        setup.youtube.set_playlist("PL2", &[TWO]);
+        other.refresh_folders().unwrap();
+        other.refresh(&other.folder(MIX).unwrap()).unwrap();
+        let (listing, is_new) = library.listing_since(&mix(), time).unwrap();
+        assert_eq!((names(&listing), is_new), (vec!["Artist - Two.m4a"], false));
+        assert_eq!(setup.youtube.calls_about("PL2"), 1);
+    }
+
+    #[test]
+    fn songs_that_are_deleted_while_they_are_read_are_not_used() {
+        let setup = setup();
+        let library = &setup.library;
+        let now = folder(Kind::Playlist, "PL2", MIX);
+        library.set_folders(vec![now.clone()]);
+        let tracks = (0..3000).map(|number| track(&entry(&number.to_string(), "One", "A")));
+        let tracks: Vec<_> = tracks.collect();
+        let key = tracks_key(MIX);
+        for number in 0..40 {
+            // As an earlier version left it.
+            library.store.set(&key, &tracks);
+            library.store.set(REGISTRY_KEY, [mix()]);
+            std::thread::scope(|scope| {
+                let reader = scope.spawn(|| library.peek(MIX));
+                std::thread::sleep(Duration::from_millis(number));
+                let others = [key.clone()];
+                assert!(library.store.replace(REGISTRY_KEY, [&now], &others));
+                assert!(reader.join().unwrap().is_none(), "{number}");
+            });
+        }
     }
 
     #[test]

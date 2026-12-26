@@ -99,6 +99,8 @@ pub fn serve(core: &Arc<Core>, input: &mut dyn BufRead, output: &mut (dyn Write 
         files: Mutex::default(),
         asked: Mutex::default(),
     };
+    // Songs can play before the window asks for the folders that they are in.
+    core.library.load_saved();
     std::thread::scope(|scope| {
         for line in input.lines().map_while(Result::ok) {
             match serde_json::from_str::<Request>(&line) {
@@ -482,6 +484,15 @@ mod tests {
     }
 
     #[test]
+    fn a_new_command_knows_the_folders_of_songs_that_play_first() {
+        let mut window = window().reopen_after(0.);
+        let path = "/playlists/Mix/Artist - One.m4a";
+        window.ask(json!({"do": "prepare", "song": "a1", "path": path}));
+        assert!(window.setup.core.library.folder("/playlists/Mix").is_some());
+        window.close();
+    }
+
+    #[test]
     fn who_looks_for_changes_gets_new_songs_too() {
         let mut window = window();
         assert_eq!(window.mix(), ["One", "Two"]);
@@ -528,24 +539,37 @@ mod tests {
 
     #[test]
     fn a_replacement_does_not_make_an_old_list_new() {
-        let mut first = window();
-        assert_eq!(first.mix(), ["One", "Two"]);
-        let songs = [("a2", "Two", "Artist", 100), ("a3", "Three", "Artist", 61)];
-        first.setup.youtube.set_playlist("PL1", &songs);
-        let mut second = first.reopen_after(DAY * 20.);
-        let song = Song {
-            id: "b1".into(),
-            title: "One".into(),
-            artists: vec!["Artist".into()],
-            duration: Some(61),
-        };
-        let library = &second.setup.core.library;
-        library.load_saved();
-        // The list is in memory, as in a window that shows it.
-        assert_eq!(library.peek("/playlists/Mix").unwrap().tracks.len(), 2);
-        library.replace_track("a1", &song);
-        assert_eq!(second.mix(), ["Two", "Three"]);
-        second.close();
+        let cases = [(false, false), (false, true), (true, false), (true, true)];
+        for (is_of_earlier_version, is_in_memory) in cases {
+            let mut first = window();
+            assert_eq!(first.mix(), ["One", "Two"]);
+            let songs = [("a2", "Two", "Artist", 100), ("a3", "Three", "Artist", 61)];
+            first.setup.youtube.set_playlist("PL1", &songs);
+            if is_of_earlier_version {
+                let path = first.setup.folder.path().join("cache.db");
+                let database = rusqlite::Connection::open(path).unwrap();
+                let change = "DELETE FROM cache_entries WHERE key GLOB 'fetched:*'";
+                assert_eq!(database.execute(change, []).unwrap(), 1);
+            }
+            let mut second = first.reopen_after(DAY * 20.);
+            let song = Song {
+                id: "b1".into(),
+                title: "One".into(),
+                artists: vec!["Artist".into()],
+                duration: Some(61),
+            };
+            let library = &second.setup.core.library;
+            library.load_saved();
+            library.replace_track("a1", &song);
+            if is_in_memory {
+                assert_eq!(library.peek("/playlists/Mix").unwrap().tracks.len(), 2);
+            } else {
+                // As if another process did that.
+                library.reload();
+            }
+            assert_eq!(second.mix(), ["Two", "Three"]);
+            second.close();
+        }
     }
 
     #[test]
