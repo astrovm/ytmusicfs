@@ -16,8 +16,7 @@ pub const MUSEUM: &str = "https://r2.webampskins.org";
 /// No classic skin is nearly as large as this.
 const LARGEST: u64 = 4 * 1024 * 1024;
 
-/// Downloads a skin, which must have this SHA-256 checksum. What was at `file` stays there when
-/// it does not work.
+/// Downloads a skin, which must have this SHA-256 checksum. It never replaces a file.
 pub fn download(museum: &str, id: &str, checksum: &str, file: &Path) -> Result<()> {
     let folder = file.parent().context("There is no place for it")?;
     std::fs::create_dir_all(folder)
@@ -28,7 +27,8 @@ pub fn download(museum: &str, id: &str, checksum: &str, file: &Path) -> Result<(
     if save(&mut bytes, &mut new, &|| true)? != checksum {
         bail!("The museum sent another file");
     }
-    new.persist(file)?;
+    new.as_file().sync_all()?;
+    new.persist_noclobber(file)?;
     Ok(())
 }
 
@@ -65,12 +65,16 @@ mod tests {
         set(Answer::Error(404, "no".into()));
         assert_eq!(get(&sha256(&skin)), Err("http status: 404".into()));
         assert_eq!(std::fs::read(&file).unwrap(), skin);
+
+        // The largest one that can be read whole. Someone else can have made the file meanwhile.
+        set(Answer::WholeAudio(large[1..].to_vec()));
+        let checksum = sha256(&large[1..]);
+        assert!(get(&checksum).unwrap_err().contains("File exists"));
+        assert_eq!(std::fs::read(&file).unwrap(), skin);
         let files = std::fs::read_dir(file.parent().unwrap()).unwrap();
         assert_eq!(files.count(), 1);
-
-        // The largest one that can be read whole.
-        set(Answer::WholeAudio(large[1..].to_vec()));
-        assert_eq!(get(&sha256(&large[1..])), Ok(()));
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(get(&checksum), Ok(()));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use gpui::accesskit::ActionData;
+use gpui::accesskit::{ActionData, Live};
 use gpui::{
     AccessibleAction, App, Bounds, Context, Corners, CursorStyle, Entity, ExternalPaths,
     FocusHandle, Hsla, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -21,6 +21,7 @@ use crate::skin::can_write;
 use crate::skin::canvas::{Canvas, Color, Rect};
 use crate::sound::deck::State;
 use crate::sound::equalizer::{BANDS, LIMIT};
+use crate::widgets::announced;
 
 /// How many pixels GPUI makes of one step of a wheel, and how many can be lost on the way.
 const NOTCH: f32 = 60.;
@@ -1013,6 +1014,13 @@ impl Render for Player {
             .into_iter()
             .filter_map(|(key, place)| self.accessible(key, place, cx));
         let accessible: Vec<_> = accessible.collect();
+        let message = self.message.as_ref().map(|(words, _)| {
+            let status = div()
+                .id("message")
+                .role(Role::Status)
+                .aria_label(words.clone());
+            announced(status, Live::Polite)
+        });
         div()
             .id("player")
             .role(Role::Group)
@@ -1042,6 +1050,7 @@ impl Render for Player {
             .children(self.texts().into_iter().map(|text| self.write(text)))
             .child(over.absolute().size_full())
             .children(accessible)
+            .children(message)
     }
 }
 

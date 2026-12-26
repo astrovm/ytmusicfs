@@ -1,6 +1,6 @@
 //! The menus, and the small windows that show them.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Context, Pixels, Point, Role,
@@ -23,6 +23,7 @@ pub struct Item {
     pub act: Act,
     /// Whether something that can be on or off is on.
     pub is_on: Option<bool>,
+    /// The keys that do the same, or another hint.
     pub keys: &'static str,
 }
 
@@ -39,9 +40,15 @@ pub struct Found {
     pub path: PathBuf,
 }
 
-/// The items of a menu.
+/// The items of a menu. New skins go into `folder`.
 #[must_use]
-pub fn items(menu: Menu, settings: &Settings, skins: &[Found], song: Option<&str>) -> Vec<Item> {
+pub fn items(
+    menu: Menu,
+    settings: &Settings,
+    skins: &[Found],
+    folder: &Path,
+    song: Option<&str>,
+) -> Vec<Item> {
     let item = |name: &str, act: Act, keys| Item {
         name: name.to_owned().into(),
         is_on: act.is_on(settings),
@@ -102,16 +109,22 @@ pub fn items(menu: Menu, settings: &Settings, skins: &[Found], song: Option<&str
                 item("Find skins on the web", Act::MoreSkins, ""),
                 item("YTMusicFS", Act::Skin(None), ""),
             ];
-            let found = |skin: &Found| item(&skin.name, Act::Skin(Some(skin.path.clone())), "");
-            items.extend(ORIGINALS.iter().map(|original| {
-                let mut skins = skins.iter();
-                let here = skins.find(|skin| skin.name == original.name);
-                here.map_or_else(|| item(original.name, Act::GetSkin(original), ""), found)
+            let mut others: Vec<_> = skins.iter().collect();
+            for original in &ORIGINALS {
+                let file = original.file(folder);
+                let count = others.len();
+                others.retain(|skin| skin.path != file);
+                items.push(if others.len() == count {
+                    item(original.name, Act::GetSkin(original), "Download")
+                } else {
+                    item(original.name, Act::Skin(Some(file)), "")
+                });
+            }
+            let others = others.into_iter();
+            items.extend(others.map(|skin| {
+                let act = Act::Skin(Some(skin.path.clone()));
+                item(&skin.name, act, "")
             }));
-            let others = skins
-                .iter()
-                .filter(|skin| ORIGINALS.iter().all(|original| original.name != skin.name));
-            items.extend(others.map(found));
             items
         }
         Menu::Presets => {
@@ -376,7 +389,7 @@ mod tests {
 
     fn names(menu: Menu, settings: &Settings, song: Option<&str>) -> Vec<String> {
         let skins = skins(&["Red"]);
-        let items = items(menu, settings, &skins, song).into_iter();
+        let items = items(menu, settings, &skins, Path::new("/skins"), song).into_iter();
         items.map(|item| item.name.to_string()).collect()
     }
 
@@ -402,26 +415,32 @@ mod tests {
     fn the_original_skins_are_downloaded_once() {
         let mut settings = Settings::default();
         let file = |name: &str| Some(format!("/skins/{name}.wsz").into());
-        settings.skin = file("Winamp 5");
-        let found = skins(&["Blue", "Winamp 5", "Winamp 6"]);
-        let items = items(Menu::Skins, &settings, &found, None);
+        settings.skin = file("Winamp5 Classified");
+        let mut found = skins(&["Blue", "Winamp5 Classified"]);
+        // Someone else's skin with the same name is another one.
+        let path = PathBuf::from("/other/Winamp 2.wsz");
+        found.push(Found {
+            name: "Winamp 2".into(),
+            path: path.clone(),
+        });
+        let items = items(Menu::Skins, &settings, &found, Path::new("/skins"), None);
         let items = items.iter();
         let items: Vec<_> = items
-            .map(|item| (item.name.as_ref(), item.act.clone(), item.mark()))
+            .map(|item| (item.name.as_ref(), item.act.clone(), item.mark(), item.keys))
             .collect();
         let get = |index: usize| Act::GetSkin(&ORIGINALS[index]);
         assert_eq!(
             items,
             [
-                ("Open a skin file…", Act::OpenSkin, ""),
-                ("Find skins on the web", Act::MoreSkins, ""),
-                ("YTMusicFS", Act::Skin(None), ""),
-                ("Winamp 2", get(0), ""),
-                ("Winamp 3", get(1), ""),
-                ("Winamp 5", Act::Skin(file("Winamp 5")), "✓"),
-                ("Winamp 5.5", get(3), ""),
-                ("Blue", Act::Skin(file("Blue")), ""),
-                ("Winamp 6", Act::Skin(file("Winamp 6")), ""),
+                ("Open a skin file…", Act::OpenSkin, "", ""),
+                ("Find skins on the web", Act::MoreSkins, "", ""),
+                ("YTMusicFS", Act::Skin(None), "", ""),
+                ("Winamp 2", get(0), "", "Download"),
+                ("Winamp3 Classified", get(1), "", "Download"),
+                ("Winamp5 Classified", Act::Skin(settings.skin), "✓", ""),
+                ("Bento Classified", get(3), "", "Download"),
+                ("Blue", Act::Skin(file("Blue")), "", ""),
+                ("Winamp 2", Act::Skin(Some(path)), "", ""),
             ]
         );
     }

@@ -1453,39 +1453,66 @@ fn skins_are_kept(cx: &TestAppContext) {
 fn the_original_skins_come_from_the_museum(cx: &TestAppContext) {
     let mut stage = Stage::new(&settings(""), cx);
     let skin = |stage: &Stage| stage.read(|player| player.settings.skin.clone());
-    let [two, three, ..] = &ORIGINALS;
+    let [two, three, five, bento] = &ORIGINALS;
     write_skin_file(&stage.fake.path("Red.wsz"));
     let get = "mkdir -p \"${4%/*}\"; cp \"$here/Red.wsz\" \"$4\"";
-    let file = |stage: &Stage, name: &str| stage.fake.path(&format!("skins/{name}.wsz"));
+    let folder = stage.fake.path("skins");
     stage.fake.answer("skin", get);
     stage.perform(Act::GetSkin(two));
-    let worn = file(&stage, "Winamp 2");
+    let worn = two.file(&folder);
+    assert_eq!(worn, folder.join("Winamp 2.wsz"));
     assert_eq!(skin(&stage), Some(worn.clone()));
     assert_eq!(stage.words(), "Skin: Winamp 2");
     assert!(!stage.read(|player| Arc::ptr_eq(&player.skin, &Skin::usual())));
     let call = format!("skin {} {} {}", two.id, two.checksum, worn.display());
     assert_eq!(stage.fake.calls(), [call]);
 
-    // Another choice is newer than a slow download, and than its failure.
-    for end in ["", "; echo 'too late'; exit 1"] {
-        stage.fake.answer("skin", &format!("{get}{end}"));
+    let mut perform = |acts: &[(Act, &str)]| {
         let player = stage.player.clone();
         stage.cx.update(|window, cx| {
             player.update(cx, |player, cx| {
-                player.perform(Act::GetSkin(three), window, cx);
-                assert_eq!(player.words(), "Downloading the skin of Winamp 3…");
-                player.perform(Act::Skin(None), window, cx);
+                for (act, words) in acts {
+                    player.perform(act.clone(), window, cx);
+                    assert_eq!(player.words(), *words, "{act:?}");
+                }
             });
         });
         stage.settle();
-        assert!(file(&stage, "Winamp 3").exists());
-        assert_eq!(skin(&stage), None);
-        assert_eq!(stage.words(), "Downloading the skin of Winamp 3…");
-    }
+        (skin(&stage), stage.words(), stage.fake.calls().len())
+    };
+    // A menu that was opened before does not download it again.
+    let usual = "YTMusicFS: press L to find music";
+    let again = [
+        (Act::Skin(None), "Skin: Winamp 2"),
+        (Act::GetSkin(two), "Skin: Winamp 2"),
+    ];
+    assert_eq!(perform(&again), (Some(worn), "Skin: Winamp 2".into(), 0));
+    // Another choice is newer than a slow download.
+    let late = [
+        (Act::GetSkin(three), "Downloading Winamp3 Classified…"),
+        (Act::Skin(None), usual),
+    ];
+    assert_eq!(perform(&late), (None, usual.into(), 1));
+    assert!(three.file(&folder).exists());
+    // It is still the same download.
+    let words = "Downloading Winamp5 Classified…";
+    let twice = [(Act::GetSkin(five), words), (Act::GetSkin(five), words)];
+    let worn = Some(five.file(&folder));
+    assert_eq!(
+        perform(&twice),
+        (worn.clone(), "Skin: Winamp5 Classified".into(), 1)
+    );
 
     stage.fake.answer("skin", "echo 'No network'; exit 1");
-    stage.perform(Act::GetSkin(three));
-    assert_eq!((skin(&stage), stage.words()), (None, "No network".into()));
+    // Without a network, the next try is a new download.
+    for _ in 0..2 {
+        stage.perform(Act::GetSkin(bento));
+        assert_eq!(
+            (skin(&stage), stage.words()),
+            (worn.clone(), "No network".into())
+        );
+        assert_eq!(stage.fake.calls().len(), 1);
+    }
 }
 
 #[gpui::test]
@@ -2507,6 +2534,16 @@ fn a_screen_reader_finds_everything(cx: &TestAppContext) {
     );
     assert_eq!(stage.nodes("tone")[0]["selected"], true);
     assert_eq!(stage.nodes("Add")[0]["expanded"], true);
+    // So does what the main window says.
+    assert!(stage.nodes("Hello").is_empty());
+    stage.update(|player, _, cx| {
+        player.say("Hello");
+        cx.notify();
+    });
+    assert_eq!(
+        stage.nodes("Hello"),
+        [json!({"role": "Status", "label": "Hello"})]
+    );
     // Only the visible rows are there.
     stage.update(|player, _, cx| player.add(tunes("d e f g h i"), false, cx));
     assert_eq!((stage.nodes("h").len(), stage.nodes("i").len()), (1, 0));

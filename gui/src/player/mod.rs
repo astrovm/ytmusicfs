@@ -84,6 +84,11 @@ impl Places {
         }
     }
 
+    /// Where new skins go.
+    fn new_skins(&self) -> &Path {
+        self.skins.first().map_or(Path::new(""), PathBuf::as_path)
+    }
+
     /// The skins in all folders, by name.
     fn find(&self) -> Vec<Found> {
         let mut folders: Vec<_> = self.skins.iter().collect();
@@ -755,7 +760,10 @@ impl Player {
 
     /// Changes the skin. Without a path it is the one of this app.
     fn wear(&mut self, path: Option<PathBuf>) {
-        self.wanted = None;
+        if self.wanted.take().is_some() {
+            // Nobody waits for that download any more.
+            self.message = None;
+        }
         match path
             .as_deref()
             .map_or_else(|| Ok(Skin::usual()), Skin::load)
@@ -772,10 +780,16 @@ impl Player {
     /// Downloads a skin, and wears it if nobody chose another one meanwhile.
     fn get_skin(&mut self, original: &'static Original, cx: &mut Context<Self>) {
         let name = original.name;
-        self.say(format!("Downloading the skin of {name}…"));
-        self.wanted = Some(original);
-        let folder = self.services.places.skins.first().cloned();
-        let file = folder.unwrap_or_default().join(format!("{name}.wsz"));
+        let file = original.file(self.services.places.new_skins());
+        if file.exists() {
+            // It arrived after the menu was opened.
+            self.wear(Some(file));
+            return;
+        }
+        self.say(format!("Downloading {name}…"));
+        if self.wanted.replace(original) == Some(original) {
+            return;
+        }
         let arguments = [
             "skin".into(),
             original.id.into(),
@@ -790,6 +804,7 @@ impl Player {
                 if this.wanted != Some(original) {
                     return;
                 }
+                this.wanted = None;
                 match done {
                     Ok(()) => {
                         this.say(format!("Skin: {name}"));
@@ -987,7 +1002,13 @@ impl Player {
         let song = self.list.playing().map(|entry| entry.song.id.as_str());
         let menu = menu::Open {
             kind: menu,
-            items: menu::items(menu, &self.settings, &self.skins, song),
+            items: menu::items(
+                menu,
+                &self.settings,
+                &self.skins,
+                self.services.places.new_skins(),
+                song,
+            ),
             place,
             row: None,
             window: None,

@@ -22,7 +22,7 @@
       <description>
         <p>A player like Winamp 2, which plays directly from YouTube Music.</p>
         <ul>
-          <li>Equalizer with presets, playlist, spectrum, and classic skins, with the original ones of Winamp</li>
+          <li>Equalizer with presets, playlist, spectrum, and classic skins, with a menu that downloads those of Winamp</li>
           <li>Search, links, playlists, liked songs and albums, without a mount</li>
           <li>The mount, the cache and the log are now in the settings of the player</li>
         </ul>
