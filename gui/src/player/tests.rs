@@ -3,7 +3,7 @@
 use super::controls::{Control, Drawer, Slider, controls};
 use super::list::Order;
 use super::settings::{BarStyle, WaveStyle};
-use super::view::{act, act_in, key_name, play_with, step_with};
+use super::view::{act, act_in, hsla, key_name, play_with, step_with};
 use super::*;
 use crate::backend::tests::Fake;
 use crate::skin::canvas::tests::{RED, encoded};
@@ -1034,12 +1034,15 @@ fn a_picture_is_made_again_only_when_it_changes(cx: &TestAppContext) {
             let images = player.shown.each_ref().map(|shown| shown.image.as_ref());
             images.map(|image| {
                 let image = image.unwrap();
-                (image.size(0).width.0, Arc::as_ptr(image) as usize)
+                let size = image.size(0);
+                let size = (size.width.0, size.height.0);
+                (size, Arc::as_ptr(image) as usize)
             })
         })
     };
     let before = images(&stage);
-    assert_eq!(before.map(|image| image.0), [550; 3]);
+    let sizes = [(550, 232), (550, 232), (550, 348)];
+    assert_eq!(before.map(|image| image.0), sizes);
     stage.tick(2);
     assert_eq!(images(&stage), before);
     // Only the main window shows this.
@@ -1053,7 +1056,8 @@ fn a_picture_is_made_again_only_when_it_changes(cx: &TestAppContext) {
     assert_eq!(after[1..], before[1..]);
     stage.cx.simulate_scale_factor_change(1.5);
     stage.settle();
-    assert_eq!(images(&stage).map(|image| image.0), [413; 3]);
+    let sizes = [(413, 174), (413, 174), (413, 261)];
+    assert_eq!(images(&stage).map(|image| image.0), sizes);
 }
 
 #[gpui::test]
@@ -1176,6 +1180,14 @@ fn settings_are_saved_by_themselves(cx: &TestAppContext) {
         player.save();
     });
     assert_eq!(stage.words(), words);
+}
+
+#[test]
+fn text_has_the_colors_of_the_skin() {
+    // Blue comes first in a picture.
+    let half_red = gpui::hsla(0., 1., 0.5, 0.2);
+    assert_eq!(hsla([0, 0, 255, 51]), half_red);
+    assert_eq!(hsla([255, 255, 255, 255]), gpui::white());
 }
 
 #[gpui::test]

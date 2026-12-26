@@ -659,7 +659,7 @@ impl Act {
             Self::EqualizerOn => "Use the equalizer",
             Self::Automatic => "Load the preset of each song",
             Self::Level(0) => "Move all bands to the middle",
-            Self::Level(level) if *level > 0 => "Move all bands up",
+            Self::Level(1..) => "Move all bands up",
             Self::Level(_) => "Move all bands down",
             Self::NextPicture => "Change the visualization",
             Self::Clear => "Remove all songs",

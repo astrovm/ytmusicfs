@@ -330,6 +330,9 @@ pub mod tests {
             ["..rrrr", ".rrrrr", ".rrrrr", ".....r"]
         );
         assert_eq!(cut(&[]), ["......"; 4]);
+        // Two of its corners are in the middle of a row.
+        let diamond = vec![(1., 1.5), (3., 0.), (5., 1.5), (3., 3.)];
+        assert_eq!(cut(&[diamond]), ["..rr..", ".rrrr.", "..rr..", "......"]);
         // What goes around twice is a hole, and what is far away does no harm.
         let hole = [(2., 1.), (3., 1.), (3., 2.), (2., 2.), (2., 1.)];
         let ring = [(-9e9, 0.), (9e9, 0.), (9e9, 9e9), (-9e9, 9e9), (-9e9, 0.)];

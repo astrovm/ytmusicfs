@@ -208,6 +208,18 @@ mod tests {
     }
 
     #[test]
+    fn a_slider_also_changes_what_is_near() {
+        let mut equalizer = with(|sliders| sliders.bands[4] = 12.);
+        // Where a filter of this quality has half of its effect.
+        let half = 1. / (2. * QUALITY);
+        let edge = half.mul_add(half, 1.).sqrt();
+        for frequency in [1000. * (edge - half), 1000. * (edge + half)] {
+            let gain = gain(&mut equalizer, frequency, RATE);
+            assert!((gain - 6.).abs() < 0.2, "{frequency} {gain}");
+        }
+    }
+
+    #[test]
     fn the_preamp_changes_everything() {
         let mut equalizer = with(|sliders| sliders.preamp = 6.);
         for frequency in [100., 1000., 10_000.] {

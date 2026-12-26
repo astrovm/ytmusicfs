@@ -285,6 +285,22 @@ mod tests {
     }
 
     #[test]
+    fn the_desktop_knows_who_plays() {
+        let room = room();
+        room.deck.play(&song("tone"));
+        room.wait_for(0.1);
+        let stream = room.server.stream();
+        for property in [
+            "application.id = \"io.github.astrovm.YTMusicFS\"",
+            "application.icon_name = \"io.github.astrovm.YTMusicFS\"",
+            "media.role = \"music\"",
+            "media.name = \"YouTube Music\"",
+        ] {
+            assert!(stream.contains(property), "{property}: {stream}");
+        }
+    }
+
+    #[test]
     fn a_pause_loses_nothing() {
         let room = room();
         room.deck.play(&song("tone"));

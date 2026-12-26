@@ -458,6 +458,14 @@ mod tests {
     }
 
     #[test]
+    fn other_files_beside_a_skin_are_not_read() {
+        let files = write_folder(&[("Main.bmp", b"1"), ("holiday.png", b"2")]);
+        std::fs::create_dir(files.path().join("text.bmp")).unwrap();
+        let found = folder(files.path()).unwrap();
+        assert_eq!(found.keys().collect::<Vec<_>>(), ["main.bmp"]);
+    }
+
+    #[test]
     fn a_skin_is_a_folder_or_a_zip_file() {
         let main = encoded(&plain(RED, 275, 116), Bmp);
         let title = encoded(&plain(BLUE, 344, 87), Png);

@@ -86,7 +86,7 @@ pub(super) struct Text {
     pub is_time: bool,
 }
 
-fn hsla([blue, green, red, opacity]: Color) -> Hsla {
+pub(super) fn hsla([blue, green, red, opacity]: Color) -> Hsla {
     let part = |value| f32::from(value) / 255.;
     Rgba {
         r: part(red),

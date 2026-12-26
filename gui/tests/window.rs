@@ -333,4 +333,11 @@ fn a_person_plays_music() {
     assert_eq!(window.wait().unwrap().code(), Some(0));
     let saved = fs::read_to_string(user.path(".config/ytmusicfs/player.json")).unwrap();
     assert!(saved.contains(r#""title": "One""#), "{saved}");
+
+    // The other window can end the program too.
+    let mut window = user.open_and_wait(&screen);
+    screen.press("l");
+    screen.focus("YTMusicFS.music");
+    screen.press("ctrl+q");
+    assert_eq!(window.wait().unwrap().code(), Some(0));
 }
