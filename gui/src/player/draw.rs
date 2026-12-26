@@ -908,6 +908,23 @@ mod tests {
     }
 
     #[test]
+    fn the_curve_stays_in_its_place() {
+        let mut show = show();
+        let flat = show.draw_held(Pane::Equalizer, None, None);
+        for bands in [
+            [12., 12., 12., -12., -12., -12., 12., 12., -12., -12.],
+            [-12., -12., 12., 12., -12., -12., -12., 12., 12., 12.],
+        ] {
+            show.settings.sliders.bands = bands;
+            let steep = show.draw_held(Pane::Equalizer, None, None);
+            // Between two bands, it goes higher and lower than both.
+            for (x, y) in (86..199).flat_map(|x| [15, 16, 36, 37].map(|y| (x, y))) {
+                assert_eq!(steep.get(x, y), flat.get(x, y), "{x} {y}");
+            }
+        }
+    }
+
+    #[test]
     fn the_display_has_many_styles() {
         let mut show = Show {
             status: playing(),

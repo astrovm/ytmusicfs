@@ -63,11 +63,10 @@ impl Decoder {
         };
         let found = self.file.seek(SeekMode::Accurate, to);
         self.decoder.reset();
-        match found {
-            Ok(_) => Ok(true),
-            Err(Error::SeekError(SeekErrorKind::OutOfRange)) => Ok(false),
-            Err(error) => Err(explain(&error)),
+        if let Err(Error::SeekError(SeekErrorKind::OutOfRange)) = found {
+            return Ok(false);
         }
+        found.map(|_| true).map_err(|error| explain(&error))
     }
 
     /// The next block, or `None` at the end of the song.

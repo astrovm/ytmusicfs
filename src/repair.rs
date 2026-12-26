@@ -112,7 +112,7 @@ impl Repairer {
     }
 
     /// Looks whether a track that was replaced a long time ago plays again.
-    pub fn check_replaced(&self, id: &str) -> Result<()> {
+    fn check_replaced(&self, id: &str) -> Result<()> {
         let plays = self.plays(id);
         if plays.context("Failed to check a replaced track")? {
             self.revive(id);
@@ -122,8 +122,21 @@ impl Repairer {
         Ok(())
     }
 
+    /// Checks a dead track, or a replaced one, which has no path. Returns false when YouTube says
+    /// nothing about it.
+    pub fn check(&self, id: &str, path: Option<&str>) -> bool {
+        let checked = match path {
+            Some(path) => self.check_again(id, path),
+            None => self.check_replaced(id),
+        };
+        if let Err(error) = &checked {
+            warn!("{error:#}");
+        }
+        checked.is_ok()
+    }
+
     /// Looks once a day whether a dead track plays again, and for a replacement if it does not.
-    pub fn check_again(&self, id: &str, path: &str) -> Result<()> {
+    fn check_again(&self, id: &str, path: &str) -> Result<()> {
         if self.library.has_no_replacement(id) {
             return Ok(());
         }

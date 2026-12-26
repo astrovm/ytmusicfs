@@ -119,7 +119,6 @@ struct Output {
     stream: PlaybackStream,
     rate: u32,
     session: u64,
-    is_corked: bool,
 }
 
 impl Output {
@@ -160,7 +159,6 @@ impl Output {
             stream: block_on(client.create_playback_stream(parameters, source))?,
             rate,
             session,
-            is_corked: false,
         })
     }
 
@@ -174,12 +172,8 @@ impl Output {
         Ok(is_new)
     }
 
-    /// Pauses the stream or goes on, and finds out whether it still exists.
-    fn cork(&mut self, is_corked: bool) -> Result<(), ClientError> {
-        if self.is_corked == is_corked {
-            return block_on(self.stream.timing_info()).map(|_| ());
-        }
-        self.is_corked = is_corked;
+    /// Pauses the stream or goes on. Again does no harm, and finds out whether it still exists.
+    fn cork(&self, is_corked: bool) -> Result<(), ClientError> {
         if is_corked {
             block_on(self.stream.cork())
         } else {

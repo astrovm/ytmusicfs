@@ -224,10 +224,8 @@ impl Player<'_> {
 
     /// YouTube can say for a while that a song is gone.
     fn check_again(&self, id: &str, path: &str) {
-        if self.core.library.unavailable(id).is_some()
-            && let Err(error) = self.core.repairer.check_again(id, path)
-        {
-            warn!("{error:#}");
+        if self.core.library.unavailable(id).is_some() {
+            self.core.repairer.check(id, Some(path));
         }
     }
 

@@ -330,14 +330,17 @@ impl Deck {
         if inner.thread != thread {
             return None;
         }
-        inner.ahead = inner.next.take().filter(|_| end == End::Finished);
-        if inner.ahead.is_none() {
+        let next = inner.next.take().filter(|_| end == End::Finished);
+        if next.is_some() {
+            inner.ahead.clone_from(&next);
+        } else {
+            // This song can still be ahead of the one that is heard.
             inner.end = Some((turn, end));
             inner.status.waits = false;
             inner.finish();
             self.tell(&mut inner);
         }
-        inner.ahead.clone()
+        next
     }
 
     fn decode_song(&self, thread: u64, turn: u64, song: &Song, from: f64) -> End {
@@ -733,6 +736,34 @@ pub mod tests {
         let status = deck.status();
         assert!(next > first);
         assert_eq!((status.turn, status.end), (next, Some(End::Finished)));
+    }
+
+    #[test]
+    fn a_song_that_is_decoded_before_anyone_hears_it_is_not_forgotten() {
+        let deck = deck();
+        let is_decoded = || lock(&deck.inner).end.is_some();
+        let (_, next) = almost_over(&deck, "mono");
+        eventually("both songs", is_decoded);
+        assert_eq!(set_next(&deck, Some(song("mono"))), next);
+        assert!(is_decoded());
+        listen(&deck, 0.8);
+        assert_eq!(deck.status().turn, next);
+        deck.seek(0.2);
+        listen(&deck, 0.1);
+        let status = deck.status();
+        assert_eq!((status.turn, status.end), (next, None));
+        assert!((0.25..0.4).contains(&status.seconds), "{}", status.seconds);
+
+        // One that cannot play is not tried again and again, and another one can take its place.
+        deck.play(&song("tone"));
+        let next = set_next(&deck, Some(song("missing")));
+        hear(&deck, 2.5, 44_100);
+        eventually("the end", is_decoded);
+        assert_eq!(set_next(&deck, Some(song("missing"))), next);
+        let next = set_next(&deck, Some(song("mono")));
+        listen(&deck, 1.);
+        let status = deck.status();
+        assert_eq!((status.turn, status.end), (next, None));
     }
 
     #[test]

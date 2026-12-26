@@ -174,6 +174,21 @@ mod tests {
     }
 
     #[test]
+    fn the_player_is_large_where_it_fits() {
+        let mut settings = Settings::default();
+        settings.fit(812.);
+        assert_eq!(settings.is_double, Some(true));
+        // Nobody changes what someone has chosen.
+        settings.fit(100.);
+        assert_eq!(settings.is_double, Some(true));
+        let mut settings = Settings::default();
+        settings.fit(811.);
+        assert_eq!(settings.is_double, Some(false));
+        settings.fit(2000.);
+        assert_eq!(settings.is_double, Some(false));
+    }
+
+    #[test]
     fn a_strange_file_does_no_harm() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("player.json");

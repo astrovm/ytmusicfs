@@ -506,9 +506,7 @@ impl Core {
         for (id, path) in self.library.unavailable_in(folder) {
             let repairer = Arc::clone(&self.repairer);
             self.tasks.spawn(Pool::Repair, move || {
-                if let Err(error) = repairer.check_again(&id, &path) {
-                    warn!("{error:#}");
-                }
+                repairer.check(&id, Some(&path));
             });
         }
     }
@@ -728,12 +726,7 @@ impl Core {
             if !self.wait_until_idle(number, start) {
                 return false;
             }
-            let checked = match path {
-                Some(path) => self.repairer.check_again(&id, &path),
-                None => self.repairer.check_replaced(&id),
-            };
-            if let Err(error) = checked {
-                warn!("{error:#}");
+            if !self.repairer.check(&id, path.as_deref()) {
                 unknown.insert(id);
             }
         }

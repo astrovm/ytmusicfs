@@ -496,11 +496,7 @@ impl Player {
             return true;
         }
         let act = act_in(self.active, &name).or_else(|| act(&name, self.active));
-        let is_known = act.is_some();
-        if let Some(act) = act {
-            self.perform(act, window, cx);
-        }
-        is_known
+        act.map(|act| self.perform(act, window, cx)).is_some()
     }
 
     /// The control that has the keyboard, unless it is the player itself.

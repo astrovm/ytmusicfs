@@ -761,6 +761,12 @@ fn a_song_goes_on_where_the_knob_is_left(cx: &TestAppContext) {
     stage.up();
     // The file is a bit longer than what YouTube says.
     assert_eq!(value(&stage), 1.);
+    // Nor does a stopped song go anywhere.
+    stage.press(Pane::Main, Act::Stop);
+    stage.hold_slider(Slider::Position, 0.5);
+    assert_eq!(stage.words(), "1. tone (0:03)");
+    stage.up();
+    assert_eq!((stage.state(), stage.seconds()), (State::Stopped, 0.));
 
     // Without a length there is nowhere to go.
     stage.update(|player, _, cx| {
@@ -1131,6 +1137,34 @@ fn the_next_song_is_prepared_while_this_one_plays(cx: &TestAppContext) {
     stage.listen(0.2);
     stage.tick(3);
     eventually("the next song", || prepared(&stage) == [json!("mono")]);
+    // After the last song comes nothing.
+    stage.click(Pane::List, stage.row(1));
+    stage.keys("delete");
+    stage.press(Pane::Main, Act::Next);
+    stage.listen(2.5);
+    // The requests arrive in order.
+    stage.music().prepare(&song("last"));
+    let mut all = Vec::new();
+    eventually("the last request", || {
+        all.extend(prepared(&stage));
+        !all.is_empty()
+    });
+    assert_eq!(all, [json!("last")]);
+}
+
+#[gpui::test]
+fn a_change_does_not_stop_a_song_that_has_just_started(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("tone mono"), cx);
+    stage.press(Pane::Main, Act::Play);
+    stage.listen(2.);
+    // The window has not seen yet that this is the next song.
+    listen(&stage.deck, 1.5);
+    stage.update(|player, _, cx| player.add(tunes("tone"), false, cx));
+    assert_eq!(stage.list(), ">tone mono tone");
+    stage.listen(0.1);
+    assert_eq!(stage.list(), "tone >mono tone");
+    stage.listen(0.9);
+    assert_eq!(stage.list(), "tone mono >tone");
 }
 
 #[gpui::test]

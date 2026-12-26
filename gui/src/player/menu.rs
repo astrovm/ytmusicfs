@@ -147,7 +147,7 @@ pub fn items(menu: Menu, settings: &Settings, skins: &[Found], song: Option<&str
             item("Open the page of the song", Act::Information, "Alt+3"),
             item("Copy links", Act::CopyLinks, "Ctrl+C"),
             item("Remove", Act::RemoveSelected, "Delete"),
-            item("Keep only the selected songs", Act::Crop, "Ctrl+Delete"),
+            item("Remove the others", Act::Crop, "Ctrl+Delete"),
         ],
     }
 }
@@ -206,18 +206,6 @@ impl Open {
             self.place + parent.bounds().origin,
             screen,
         );
-        let options = move |kind, corner| WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(corner, wanted))),
-            kind,
-            titlebar: None,
-            focus: false,
-            is_resizable: false,
-            is_movable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_decorations: Some(WindowDecorations::Client),
-            app_id: Some(crate::window::APP_ID.into()),
-            ..WindowOptions::default()
-        };
         let anchored = WindowKind::AnchoredPopup(popup::PopupOptions {
             parent: owner,
             anchor_rect: self.place,
@@ -241,9 +229,9 @@ impl Open {
         };
         cx.spawn(async move |cx| {
             let origin = Point::default();
-            match open(options(anchored, origin), cx).await {
+            match open(options(anchored, Bounds::new(origin, wanted)), cx).await {
                 Ok(window) => Ok(window),
-                Err(_) => open(options(WindowKind::PopUp, corner), cx).await,
+                Err(_) => open(options(WindowKind::PopUp, Bounds::new(corner, wanted)), cx).await,
             }
         })
     }
@@ -264,6 +252,21 @@ impl Open {
                 cx.notify();
             });
         }
+    }
+}
+
+fn options(kind: WindowKind, bounds: Bounds<Pixels>) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        kind,
+        titlebar: None,
+        focus: false,
+        is_resizable: false,
+        is_movable: false,
+        window_background: WindowBackgroundAppearance::Transparent,
+        window_decorations: Some(WindowDecorations::Client),
+        app_id: Some(crate::window::APP_ID.into()),
+        ..WindowOptions::default()
     }
 }
 
@@ -398,6 +401,24 @@ mod tests {
         let both = ["Save for this song", "Forget for this song", "Mine"];
         expect(&settings, Some("a"), &both, &mine);
         expect(&settings, Some("b"), &["Save for this song", "Mine"], &mine);
+    }
+
+    #[test]
+    fn a_menu_is_only_a_menu() {
+        let bounds = Bounds::new(point(px(1.), px(2.)), size(px(3.), px(4.)));
+        let options = options(WindowKind::PopUp, bounds);
+        assert_eq!(options.window_bounds.unwrap().get_bounds(), bounds);
+        assert_eq!(options.kind, WindowKind::PopUp);
+        assert!(options.titlebar.is_none());
+        // The player keeps the keyboard.
+        assert!(!options.focus);
+        assert!(!options.is_resizable && !options.is_movable);
+        assert_eq!(
+            options.window_background,
+            WindowBackgroundAppearance::Transparent
+        );
+        assert_eq!(options.window_decorations, Some(WindowDecorations::Client));
+        assert_eq!(options.app_id.unwrap(), crate::window::APP_ID);
     }
 
     #[test]

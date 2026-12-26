@@ -248,6 +248,20 @@ fn a_package_test_ends_by_itself() {
     let output: Vec<_> = output.lines().map_while(Result::ok).collect();
     assert_eq!(window.wait().unwrap().code(), Some(0), "{output:?}");
     assert!(output.contains(&"ytmusicfs-gui: ready".to_owned()));
+
+    // Without a command that works, it says what is wrong.
+    fs::write(
+        user.program("ytmusicfs"),
+        "#!/bin/sh\necho 'It is broken.' >&2\nexit 1\n",
+    )
+    .unwrap();
+    let (mut window, output) = user.open(&screen.display, &["--smoke-test"]);
+    eventually("the end", || window.try_wait().unwrap().is_some());
+    let output: Vec<_> = output.lines().map_while(Result::ok).collect();
+    assert!(
+        output.contains(&"ytmusicfs-gui: It is broken.".to_owned()),
+        "{output:?}"
+    );
 }
 
 fn a_person_mounts_and_unmounts() {

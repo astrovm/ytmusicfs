@@ -871,6 +871,52 @@ mod tests {
         }
     }
 
+    /// Skins draw them there.
+    #[test]
+    fn the_controls_of_the_playlist_stay_at_its_right_and_bottom() {
+        for (size, settings) in [
+            ((275, 174), single()),
+            (
+                (325, 203),
+                Settings {
+                    columns: 2,
+                    rows: 5,
+                    ..single()
+                },
+            ),
+        ] {
+            let page = i32::try_from(row_count(&settings)).unwrap();
+            let list = list(size, &settings, None);
+            let place = |control: Control| {
+                let found = list.iter().find(|placed| placed.0 == control);
+                let place = found.unwrap().1;
+                // How far from the right and the bottom.
+                (
+                    size.0 - place.x,
+                    size.1 - place.y,
+                    place.width,
+                    place.height,
+                )
+            };
+            for (act, expected) in [
+                (Act::Previous, (147, 16, 10, 10)),
+                (Act::Play, (137, 16, 10, 10)),
+                (Act::Pause, (127, 16, 10, 10)),
+                (Act::Stop, (117, 16, 10, 10)),
+                (Act::Next, (107, 16, 10, 10)),
+                (Act::Find(Page::Search), (97, 16, 10, 10)),
+                (Act::CountDown, (86, 17, 33, 10)),
+                (Act::Scroll(-page), (16, 37, 10, 6)),
+                (Act::Scroll(page), (16, 31, 10, 7)),
+            ] {
+                assert_eq!(place(Control::Button(act.clone())), expected, "{act:?}");
+            }
+            assert_eq!(place(Control::Resize), (20, 20, 20, 20));
+            let scroll = place(Control::Slider(Slider::Scroll));
+            assert_eq!(scroll, (15, size.1 - 20, 8, size.1 - 58));
+        }
+    }
+
     #[test]
     fn screen_readers_can_name_everything() {
         let settings = single();
@@ -902,6 +948,14 @@ mod tests {
             button(Act::Find(Page::Library), Pane::List),
             "Add from the library"
         );
+        // No skin has a button for these.
+        for (menu, name) in [
+            (Menu::Playback, "Playback"),
+            (Menu::Skins, "Skins"),
+            (Menu::Song, "Song"),
+        ] {
+            assert_eq!(button(Act::Menu(menu), Pane::Main), name);
+        }
         let slider = |slider| name(Control::Slider(slider), Pane::Main).unwrap();
         assert_eq!(slider(Slider::Band(0)), "Preamplifier");
         assert_eq!(slider(Slider::Band(1)), "60 Hz");
