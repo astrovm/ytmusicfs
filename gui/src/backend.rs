@@ -3,7 +3,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, PipeReader, Read, Write, pipe};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -112,6 +112,17 @@ impl Backend {
             &format!("{text}\n{}", String::from_utf8_lossy(&output.stderr)),
             output.status,
         ))
+    }
+
+    /// Starts the command that plays songs. It ends when nobody can ask it anything anymore.
+    pub fn player(&self) -> Result<(Child, ChildStdin, ChildStdout), String> {
+        let mut command = self.ytmusicfs(&["player".into()]);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let child = command.stderr(Stdio::piped()).spawn();
+        let mut child = child.map_err(|error| self.missing(&error))?;
+        let pipes = child.stdin.take().zip(child.stdout.take());
+        let (input, output) = pipes.ok_or("The player has no input")?;
+        Ok((child, input, output))
     }
 
     pub fn report(&self) -> Result<Report, String> {
@@ -250,6 +261,12 @@ fn finish(child: &mut Child, text: &str) -> Result<(), String> {
     }
 }
 
+/// Waits for a command that should not end, and tells why it did.
+pub fn end(child: &mut Child, text: &str) -> String {
+    let reason = child.wait().map(|status| complaint(text, status));
+    reason.unwrap_or_else(|error| error.to_string())
+}
+
 /// Finds the reason in what a command printed before it failed.
 fn complaint(text: &str, status: ExitStatus) -> String {
     let mut lines = text.lines().filter(|line| !line.is_empty()).rev();
@@ -300,18 +317,22 @@ pub mod tests {
     use super::*;
     use serde_json::{Value, json};
     use std::cell::RefCell;
+    use std::collections::HashMap;
     use tempfile::TempDir;
 
     /// Stands in for `ytmusicfs`. It writes down what it is asked, and answers with the script
     /// that a test wrote for the first word.
     pub struct Fake {
         folder: TempDir,
+        /// How many lines of these files a test has seen.
+        seen: RefCell<HashMap<&'static str, usize>>,
     }
 
     impl Default for Fake {
         fn default() -> Self {
             let fake = Self {
                 folder: tempfile::tempdir().unwrap(),
+                seen: RefCell::default(),
             };
             fake.program(
                 "ytmusicfs",
@@ -365,15 +386,42 @@ pub mod tests {
             self.answer("status", "cat \"$here/report\"");
         }
 
+        /// Makes `ytmusicfs player` answer with what is in the file `song` and in the files
+        /// `<request>.json` and `<request>.error`. It writes down what it was asked.
+        pub fn set_player(&self) {
+            std::fs::write(self.path("song"), include_bytes!("../tests/tone.m4a")).unwrap();
+            self.answer("player", include_str!("../tests/player.sh"));
+        }
+
+        /// What the player was asked, without the numbers of the requests.
+        pub fn requests(&self) -> Vec<Value> {
+            let requests = self.new_lines("requests").into_iter().map(|line| {
+                let mut request: Value = serde_json::from_str(&line).unwrap();
+                request.as_object_mut().unwrap().remove("id");
+                request
+            });
+            requests.collect()
+        }
+
         pub fn backend(&self) -> Backend {
             Backend::find(&self.path("ytmusicfs-gui"), Path::new("/missing"))
         }
 
         /// What the command was asked, except for the status.
         pub fn calls(&self) -> Vec<String> {
-            let calls = std::fs::read_to_string(self.path("calls")).unwrap_or_default();
-            let _missing = std::fs::remove_file(self.path("calls"));
-            calls.lines().map(str::to_owned).collect()
+            self.new_lines("calls")
+        }
+
+        /// The whole lines in a file since the last time.
+        fn new_lines(&self, name: &'static str) -> Vec<String> {
+            let text = std::fs::read_to_string(self.path(name)).unwrap_or_default();
+            let mut seen = self.seen.borrow_mut();
+            let seen = seen.entry(name).or_default();
+            let lines = text.split_inclusive('\n').skip(*seen);
+            let lines = lines.filter_map(|line| line.strip_suffix('\n'));
+            let lines: Vec<_> = lines.map(str::to_owned).collect();
+            *seen += lines.len();
+            lines
         }
     }
 

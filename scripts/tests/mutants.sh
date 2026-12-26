@@ -32,6 +32,7 @@ printf '%s\n' "$*" >>"$CARGO_CALLS"
 env | grep '_RUNNER=' >"$CARGO_CALLS.runner"
 echo "${CARGO_TARGET_DIR-unset}" >"$CARGO_CALLS.target"
 [[ $1 == mutants ]] || exit 0
+if [[ $* == *--list* ]]; then cat "$FAKE_LIST"; exit 0; fi
 run=second
 [[ $* == *' -- --lib' ]] && run=first
 output=$(sed 's/.*--output \([^ ]*\) .*/\1/' <<<"$*")/mutants.out
@@ -100,6 +101,22 @@ grep -Fq -- '--jobs' "$work/calls" && fail 'copies in CI'
 grep -Fq -- '--output build/other' "$work/calls" || fail 'output directory ignored'
 expect_code 0 mutants env CI=true CARGO_TARGET_DIR=/cached scripts/mutants.sh diff main
 grep -Fxq /cached "$work/calls.target" || fail 'build folder ignored in CI'
+
+# CI divides many mutants into parts, and each one runs its own.
+expect_code 0 mutants scripts/mutants.sh diff main 2/5
+grep -Fq -- '--shard 2/5 --sharding round-robin -- --lib' "$work/calls" || fail 'no part of the changes'
+divided() {
+    local count=$1 wanted=$2
+    seq "$count" >"$work/list"
+    expect_code 0 mutants env FAKE_LIST="$work/list" scripts/mutants.sh parts main
+    [[ $(cat "$work/output") == "$wanted" ]] || fail "$count mutants: $(cat "$work/output")"
+}
+divided 0 '[0]'
+divided 75 '[0]'
+divided 76 '[0,1]'
+divided 99999 "[$(seq -s , 0 31)]"
+expect_code 0 mutants scripts/mutants.sh parts HEAD
+[[ $(cat "$work/output") == '[0]' ]] || fail 'no part without changes'
 
 # A part of everything.
 expect_code 0 mutants env MUTANTS_JOBS=5 scripts/mutants.sh shard 3/64

@@ -66,12 +66,13 @@ jobs:
         with:
           tool: cargo-llvm-cov@0.9.4
       - name: Install system dependencies
-        # The window needs all but the first, and its tests a virtual screen.
+        # The window needs all but the first, and its tests a virtual screen and a sound server.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fuse3 \
             libfontconfig-dev libfreetype-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            fonts-dejavu-core libegl1 libgl1-mesa-dri mesa-vulkan-drivers xdotool xvfb
+            fonts-dejavu-core libegl1 libgl1-mesa-dri mesa-vulkan-drivers pulseaudio \
+            pulseaudio-utils xdotool xvfb
       - name: Every line and branch is tested
         run: scripts/coverage.sh
 

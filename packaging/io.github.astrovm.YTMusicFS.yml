@@ -10,6 +10,8 @@ finish-args:
   - --socket=wayland
   - --socket=fallback-x11
   - --device=dri
+  # The player.
+  - --socket=pulseaudio
   # The window starts `ytmusicfs` outside the sandbox: a mount from inside would only be visible
   # there, and a sandbox may not use FUSE.
   - --talk-name=org.freedesktop.Flatpak
@@ -23,7 +25,7 @@ modules:
       - install -Dm644 -t /app/share/applications packaging/io.github.astrovm.YTMusicFS.desktop
       - install -Dm644 -t /app/share/metainfo packaging/io.github.astrovm.YTMusicFS.metainfo.xml
       - install -Dm644 gui/assets/icon.svg /app/share/icons/hicolor/scalable/apps/io.github.astrovm.YTMusicFS.svg
-      - install -Dm644 -t /app/share/licenses/ytmusicfs LICENSE build/programs/GPUI-LICENSE
+      - install -Dm644 -t /app/share/licenses/ytmusicfs LICENSE build/programs/GPUI-LICENSE build/programs/SYMPHONIA-LICENSE
     # The command is built for any system and has nothing to split off.
     build-options:
       no-debuginfo: true
@@ -37,6 +39,9 @@ modules:
         dest: build/programs
       - type: file
         path: ../build/programs/GPUI-LICENSE
+        dest: build/programs
+      - type: file
+        path: ../build/programs/SYMPHONIA-LICENSE
         dest: build/programs
       - type: file
         path: ../LICENSE

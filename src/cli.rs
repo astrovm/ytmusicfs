@@ -17,7 +17,7 @@ use crate::fs::{Core, Settings, Timing, Trigger, VERSION};
 use crate::mount::{SignalWatch, leave_terminal};
 use crate::repair::Plan;
 use crate::tools::{self, Tools};
-use crate::{browsers, logging, store, system};
+use crate::{audio, browsers, logging, player, store, system};
 
 const JS_RUNTIMES: [&str; 4] = ["node", "bun", "deno", "qjs"];
 const MOUNT_HINT: &str = "ytmusicfs mount --mount-point ~/Music/ytmusic --browser brave";
@@ -47,8 +47,8 @@ pub struct Host {
 /// Where a command reads answers and prints results.
 pub struct Terminal<'a> {
     pub input: &'a mut dyn BufRead,
-    pub output: &'a mut dyn Write,
-    pub errors: &'a mut dyn Write,
+    pub output: &'a mut (dyn Write + Send),
+    pub errors: &'a mut (dyn Write + Send),
 }
 
 impl Terminal<'_> {
@@ -146,6 +146,12 @@ enum Command {
     },
     /// Replace unavailable liked-song IDs with verified playable matches
     Repair {
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Play songs for the window, which asks through standard input
+    #[command(hide = true)]
+    Player {
         #[command(flatten)]
         common: Common,
     },
@@ -295,11 +301,12 @@ impl Command {
             | Self::Config { common, .. }
             | Self::Doctor { common }
             | Self::Repair { common }
+            | Self::Player { common }
             | Self::Cache { common, .. } => (common.debug, true),
             Self::Logs { debug, .. } => (*debug, false),
             Self::Service { debug, .. } => (*debug, true),
         };
-        let json = matches!(self, Self::Status { json: true, .. });
+        let json = matches!(self, Self::Status { json: true, .. } | Self::Player { .. });
         let file = config::log_file(&host.home);
         logging::init(debug, to_file.then_some(&file), json)
             .with_context(|| format!("Failed to write {}", file.display()))
@@ -345,6 +352,7 @@ impl Command {
             Self::Config { common, action } => settings(host, &config(common)?, action, terminal),
             Self::Doctor { common } => doctor(host, &config(common)?, terminal),
             Self::Repair { common } => repair(host, &config(common)?, terminal),
+            Self::Player { common } => play(host, &config(common)?, terminal),
             Self::Cache { common, action } => cache(host, &config(common)?, action, terminal),
             Self::Logs { tail, path, .. } => {
                 logs(&config::log_file(&host.home), tail, path, terminal)
@@ -615,7 +623,7 @@ fn doctor(host: &Host, config: &Config, terminal: &mut Terminal) -> Result<u8> {
 
 fn cache(host: &Host, config: &Config, action: CacheAction, terminal: &mut Terminal) -> Result<u8> {
     let folder = &config.cache_dir;
-    let (name, trigger, audio): (_, _, &[&str]) = match action {
+    let (name, trigger, songs): (_, _, &[&str]) = match action {
         CacheAction::Stats => return cache_stats(folder, terminal),
         CacheAction::Clear => ("clear", Trigger::Clear, &["audio", "ranges"]),
         CacheAction::Refresh => ("refresh", Trigger::Refresh, &[]),
@@ -635,31 +643,40 @@ fn cache(host: &Host, config: &Config, action: CacheAction, terminal: &mut Termi
         terminal.print(format!("Cache {name}: trigger sent to mount at {active}"))?;
         return Ok(0);
     }
-    let files = [
-        Trigger::Clear.file_name(),
-        Trigger::Refresh.file_name(),
-        "cache.db",
-        "cache.db-wal",
-        "cache.db-shm",
-    ];
-    let mut removed = 0;
-    for file in files {
-        removed += removed_one(std::fs::remove_file(folder.join(file)))?;
+    for trigger in [Trigger::Clear, Trigger::Refresh] {
+        gone(std::fs::remove_file(folder.join(trigger.file_name())))?;
     }
-    for name in audio {
-        removed += removed_one(std::fs::remove_dir_all(folder.join(name)))?;
+    let database = Some(folder.join("cache.db")).filter(|file| file.exists());
+    let store = database.and_then(|file| Some(Arc::new(store::Store::open(&file).ok()?)));
+    // Emptied, because the window can have it open and would go on with a deleted file.
+    let store = store.filter(|store| {
+        audio::note_cut_off(folder, store);
+        store.clear()
+    });
+    if store.is_none() {
+        for name in ["cache.db", "cache.db-wal", "cache.db-shm"] {
+            gone(std::fs::remove_file(folder.join(name)))?;
+        }
     }
-    let from = folder.display();
-    terminal.print(format!("Cache {name}: removed {removed} files from {from}"))?;
+    // Fails when someone saves a song meanwhile. The others are deleted anyway.
+    let deleted = songs
+        .iter()
+        .map(|name| gone(std::fs::remove_dir_all(folder.join(name))));
+    let deleted: Vec<_> = deleted.collect();
+    if let Some(store) = store {
+        // Again, because the window can have looked at the audio until now.
+        store.mark_cleared();
+    }
+    deleted.into_iter().collect::<io::Result<()>>()?;
+    terminal.print(format!("Cache {name}: done in {}", folder.display()))?;
     Ok(0)
 }
 
-/// Counts what was deleted. What did not exist does not count.
-fn removed_one(result: io::Result<()>) -> io::Result<u32> {
+/// Whoever deletes something that does not exist has nothing to do.
+fn gone(result: io::Result<()>) -> io::Result<()> {
     match result {
-        Ok(()) => Ok(1),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
-        Err(error) => Err(error),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
     }
 }
 
@@ -692,10 +709,32 @@ fn audio_sizes(folder: &Path) -> Vec<u64> {
         .collect()
 }
 
+/// The browser that was chosen earlier.
+fn saved_browser(config: &Config) -> Result<String> {
+    config::text(&config.load(), BROWSER)
+        .context("Missing browser setting. Run: ytmusicfs config set browser brave")
+}
+
+/// The browser that was chosen, or the first one that someone has used. It is also the first one
+/// in the window.
+fn likely_browser(host: &Host, config: &Config) -> Result<String> {
+    saved_browser(config).or_else(|error| {
+        let found = browsers::installed(&host.home);
+        let first = found.first().and_then(|browser| browser["value"].as_str());
+        first.map(str::to_owned).ok_or(error)
+    })
+}
+
+fn play(host: &Host, config: &Config, terminal: &mut Terminal) -> Result<u8> {
+    let core = host.core(config, &likely_browser(host, config)?)?;
+    let _signals = SignalWatch::start(&core)?;
+    core.update_tools();
+    player::serve(&core, terminal.input, terminal.output);
+    Ok(0)
+}
+
 fn repair(host: &Host, config: &Config, terminal: &mut Terminal) -> Result<u8> {
-    let browser = config::text(&config.load(), BROWSER)
-        .context("Missing browser setting. Run: ytmusicfs config set browser brave")?;
-    let core = host.core(config, &browser)?;
+    let core = host.core(config, &saved_browser(config)?)?;
     let result = SignalWatch::start(&core)
         .map_err(Into::into)
         .and_then(|_signals| repair_with(&core, config, terminal));
@@ -1199,6 +1238,27 @@ mod tests {
     }
 
     #[test]
+    fn the_player_answers_the_window() {
+        let computer = Computer::new();
+        let missing = "Missing browser setting. Run: ytmusicfs config set browser brave";
+        assert_eq!(computer.error("player"), missing);
+        // Without a choice it is the first one that someone has used.
+        let browser = || likely_browser(&computer.host, &computer.config()).unwrap();
+        computer.write(".config/BraveSoftware/Brave-Browser/Local State", "{}");
+        assert_eq!(browser(), "brave");
+        computer.write(".mozilla/firefox/profiles.ini", "");
+        assert_eq!(browser(), "firefox");
+        computer.print("config set browser brave");
+        assert_eq!(browser(), "brave");
+
+        let request = json!({"id": 7, "do": "read", "file": 1, "offset": 0, "size": 1});
+        let (code, output, _) = computer.answer("player", &format!("{request}\n"));
+        assert_eq!(code, Ok(0));
+        let answer: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(answer, json!({"id": 7, "error": "This song is not open"}));
+    }
+
+    #[test]
     fn mount_explains_what_is_missing() {
         let computer = Computer::new();
         let hint = "Missing mount settings. Run: ytmusicfs mount --mount-point ~/Music/ytmusic \
@@ -1442,7 +1502,8 @@ mod tests {
                 "ranges/141/a/0-1.part",
                 "mount.json",
             ] {
-                computer.write(&format!(".cache/ytmusicfs/{name}"), "x");
+                let text = "not a database file, just text";
+                computer.write(&format!(".cache/ytmusicfs/{name}"), text);
             }
         };
         let left = || {
@@ -1456,21 +1517,87 @@ mod tests {
         fill();
         assert_eq!(
             computer.print("cache refresh"),
-            format!("Cache refresh: removed 5 files from {folder}\n")
+            format!("Cache refresh: done in {folder}\n")
         );
         assert_eq!(left(), ["audio", "mount.json", "ranges"]);
         fill();
-        assert_eq!(
-            computer.print("cache clear"),
-            format!("Cache clear: removed 7 files from {folder}\n")
-        );
-        assert_eq!(left(), ["mount.json"]);
-        assert_eq!(
-            computer.print("cache clear"),
-            format!("Cache clear: removed 0 files from {folder}\n")
-        );
+        for _ in 0..2 {
+            assert_eq!(
+                computer.print("cache clear"),
+                format!("Cache clear: done in {folder}\n")
+            );
+            assert_eq!(left(), ["mount.json"]);
+        }
         std::fs::create_dir(computer.path(".cache/ytmusicfs/cache.db")).unwrap();
         assert!(computer.run("cache clear").0.is_err());
+    }
+
+    #[test]
+    fn a_window_notices_that_its_cache_was_deleted() {
+        for command in ["cache refresh", "cache clear"] {
+            let computer = Computer::new();
+            computer.write(".cache/ytmusicfs/audio/a.m4a", "x");
+            let database = computer.path(".cache/ytmusicfs/cache.db");
+            let window = store::Store::open(&database).unwrap();
+            window.set("old", 1);
+            let before = window.cleared();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            computer.print(command);
+            assert!(window.cleared() > before);
+            assert_eq!(window.get("old"), None);
+            window.set("new", 2);
+            let later = store::Store::open(&database).unwrap();
+            assert_eq!(later.get("new").unwrap().value, 2);
+            let has_audio = computer.path(".cache/ytmusicfs/audio").exists();
+            assert_eq!(has_audio, command == "cache refresh");
+        }
+    }
+
+    #[test]
+    fn a_window_looks_again_once_all_audio_is_deleted() {
+        let computer = Computer::new();
+        for number in 0..3000 {
+            computer.write(&format!(".cache/ytmusicfs/audio/{number}.m4a"), "x");
+        }
+        let window = store::Store::open(&computer.path(".cache/ytmusicfs/cache.db")).unwrap();
+        let audio = computer.path(".cache/ytmusicfs/audio");
+        window.cleared();
+        let last = std::thread::scope(|scope| {
+            let cleared = scope.spawn(|| computer.print("cache clear"));
+            let mut last = 0.;
+            while !cleared.is_finished() {
+                let cleared = window.cleared();
+                if audio.exists() {
+                    last = cleared;
+                }
+            }
+            last
+        });
+        assert!(window.cleared() > last);
+    }
+
+    #[test]
+    fn audio_that_cannot_be_deleted_does_not_keep_the_rest() {
+        let computer = Computer::new();
+        computer.write(".cache/ytmusicfs/audio", "a file where a folder should be");
+        let store = store::Store::open(&computer.path(".cache/ytmusicfs/cache.db")).unwrap();
+        store.set("old", 1);
+        computer.write(".cache/ytmusicfs/ranges/141/a/0-1.part", "x");
+        assert!(computer.run("cache clear").0.is_err());
+        assert!(!computer.path(".cache/ytmusicfs/ranges").exists());
+        assert_eq!(store.get("old"), None);
+    }
+
+    #[test]
+    fn a_refresh_notes_which_songs_have_no_end() {
+        let computer = Computer::new();
+        computer.write(".cache/ytmusicfs/audio/a.m4a", "x");
+        computer.write(".cache/ytmusicfs/audio/a.status", "complete:141");
+        let store = store::Store::open(&computer.path(".cache/ytmusicfs/cache.db")).unwrap();
+        store.set("filesize:a", 5);
+        computer.print("cache refresh");
+        let status = std::fs::read_to_string(computer.path(".cache/ytmusicfs/audio/a.status"));
+        assert_eq!(status.unwrap(), "downloading:141");
     }
 
     #[test]

@@ -3,7 +3,9 @@
 # flipping a comparison or emptying a function, and runs the tests for each
 # change. A change no test notices is a missed mutant: code whose behavior
 # nothing checks.
-# Usage: scripts/mutants.sh diff BASE   mutants in the lines of both programs changed since BASE
+# Usage: scripts/mutants.sh diff BASE [K/N]   mutants in the lines of both programs changed since
+#                                       BASE, or the Kth of N equal parts of them
+#        scripts/mutants.sh parts BASE  the numbers of the parts for CI, such as [0,1,2]
 #        scripts/mutants.sh shard K/N   the Kth of N equal parts of every mutant
 # Exits 2 when a mutant was missed and 3 when one timed out (cargo-mutants).
 # The unchanged code is tested first: when that fails, every mutant would look caught.
@@ -11,7 +13,7 @@
 # tested at once, each in its own copy of the project.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-usage='Usage: scripts/mutants.sh diff BASE | shard K/N'
+usage='Usage: scripts/mutants.sh diff BASE [K/N] | parts BASE | shard K/N'
 version=27.1.0
 toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
 if [[ $(cargo mutants --version 2>/dev/null) != "cargo-mutants $version" ]]; then
@@ -38,15 +40,24 @@ else
     unset CARGO_TARGET_DIR
 fi
 case "${1:-}" in
-    diff)
+    diff | parts)
         base=${2:?$usage}
         diff="$output/changes.diff"
         git diff "$(git merge-base "$base" HEAD)" HEAD -- 'src/*.rs' 'gui/src/*.rs' > "$diff"
+        args+=(--in-diff "$diff")
+        if [[ $1 == parts ]]; then
+            # An hour or two each, and not more than what CI runs at once with something left.
+            count=0
+            [[ ! -s $diff ]] || count=$(cargo mutants "${args[@]}" --list | wc -l)
+            parts=$(((count + 74) / 75))
+            jq -cn --argjson parts "$((parts < 1 ? 1 : parts > 32 ? 32 : parts))" '[range($parts)]'
+            exit 0
+        fi
         if [[ ! -s $diff ]]; then
             echo 'No changes to mutate.'
             exit 0
         fi
-        args+=(--in-diff "$diff")
+        [[ -z ${3:-} ]] || part=(--shard "$3" --sharding round-robin)
         ;;
     shard)
         part=(--shard "${2:?$usage}" --sharding round-robin)

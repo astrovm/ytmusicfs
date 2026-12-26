@@ -21,6 +21,9 @@ const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 /// Asks the search for songs only, exactly as typed.
 const SONGS_AS_TYPED: &str = "EgWKAQIIAUICCAFqDBAOEAoQAxAEEAkQBQ%3D%3D";
 
+/// Between the artists of a song and what else is known about it.
+const SEPARATOR: &str = " • ";
+
 /// A playlist or album in the library.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LibraryItem {
@@ -122,6 +125,14 @@ impl Api {
             .into_iter()
             .filter_map(parse_song);
         Ok(songs.collect())
+    }
+
+    /// Finds out what a video is called. `None` when YouTube Music does not have it.
+    pub fn song(&self, id: &str) -> Result<Option<Song>> {
+        let response = self
+            .call("music/get_queue", &json!({"videoIds": [id]}))
+            .with_context(|| format!("Failed to look up {id}"))?;
+        Ok(find(&response, "playlistPanelVideoRenderer").and_then(parse_queued_song))
     }
 
     pub fn like(&self, id: &str) -> Result<()> {
@@ -299,22 +310,37 @@ fn parse_album(response: &Value) -> Option<Playlist> {
 }
 
 fn parse_song(item: &Value) -> Option<Song> {
-    let runs = column(item, 1);
-    let texts = runs.as_array().map(Vec::as_slice).unwrap_or_default();
-    let texts: Vec<_> = texts
-        .iter()
-        .filter_map(|run| run["text"].as_str())
-        .collect();
-    let mut groups = texts.split(|text| *text == " • ");
-    // Artists come first, with separators such as " & " between them.
-    let artists = groups.next().unwrap_or_default().iter().step_by(2);
+    let texts = texts(column(item, 1));
+    let details = texts.iter().skip_while(|text| **text != SEPARATOR);
     Some(Song {
         id: play_button_id(item)?,
         title: first_text(item)?,
-        artists: artists.map(|name| (*name).to_owned()).collect(),
+        artists: artists(&texts),
         // The last one, because an album can be called "4:44".
-        duration: groups.flatten().rev().find_map(|text| parse_duration(text)),
+        duration: details.filter_map(|text| parse_duration(text)).last(),
     })
+}
+
+/// Reads a song as the player of the website lists it.
+fn parse_queued_song(item: &Value) -> Option<Song> {
+    Some(Song {
+        id: video_id(&item["videoId"])?,
+        title: texts(&item["title"]["runs"]).concat(),
+        artists: artists(&texts(&item["longBylineText"]["runs"])),
+        duration: parse_duration(&texts(&item["lengthText"]["runs"]).concat()),
+    })
+}
+
+fn texts(runs: &Value) -> Vec<&str> {
+    let runs = runs.as_array().map(Vec::as_slice).unwrap_or_default();
+    runs.iter().filter_map(|run| run["text"].as_str()).collect()
+}
+
+/// Artists come first, with separators such as " & " between them.
+fn artists(texts: &[&str]) -> Vec<String> {
+    let mut groups = texts.split(|text| *text == SEPARATOR);
+    let artists = groups.next().unwrap_or_default().iter().step_by(2);
+    artists.map(|name| (*name).to_owned()).collect()
 }
 
 fn play_button_id(item: &Value) -> Option<String> {
@@ -572,6 +598,17 @@ mod tests {
     }
 
     #[test]
+    fn errors_name_the_song() {
+        let youtube = YouTube::new();
+        let error = start(&youtube).song("aaaaaaaaaa1").unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.starts_with("Failed to look up aaaaaaaaaa1: HTTP 404"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn a_large_answer_is_read_completely() {
         let youtube = YouTube::new();
         let title = "x".repeat(2 * 1024 * 1024);
@@ -589,6 +626,16 @@ mod tests {
         youtube.set_answers("search", vec![Answer::Json(results)]);
         let songs = start(&youtube).search("smile").unwrap();
         assert_eq!(songs[0].duration, Some(290));
+        // So can an artist, and YouTube does not tell every duration.
+        let results = fake_youtube::search(&[("aaaaaaaaaa1", "Smile", "First", 290)]);
+        let results = results.to_string().replace("First", "4:44");
+        let results = serde_json::from_str(&results.replace("4:50", "2006")).unwrap();
+        youtube.set_answers("search", vec![Answer::Json(results)]);
+        let songs = start(&youtube).search("smile").unwrap();
+        assert_eq!(
+            (songs[0].artists[0].as_str(), songs[0].duration),
+            ("4:44", None)
+        );
     }
 
     #[test]

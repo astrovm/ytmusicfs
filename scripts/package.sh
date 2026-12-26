@@ -53,6 +53,13 @@ case "${1:-}" in
         cp "$CARGO_TARGET_DIR/$target/release/ytmusicfs" "$CARGO_TARGET_DIR/release/ytmusicfs-gui" \
             "$programs/"
         cp "$CARGO_HOME"/registry/src/*/gpui-0.*/LICENSE-APACHE "$programs/GPUI-LICENSE"
+        # This license asks to say where the source is.
+        {
+            echo 'YTMusicFS reads songs with Symphonia, without changes to it.'
+            echo 'Its source is at https://github.com/pdeljanov/Symphonia, with this license:'
+            echo
+            cat "$CARGO_HOME"/registry/src/*/symphonia-0.*/LICENSE
+        } >"$programs/SYMPHONIA-LICENSE"
         copy_libraries "$programs/lib"
         ;;
     archive)
@@ -74,7 +81,7 @@ case "${1:-}" in
         cp packaging/AppRun "$app/"
         cp "$programs"/ytmusicfs{,-gui} "$app/usr/bin/"
         cp -r "$programs/lib" "$app/usr/"
-        cp LICENSE "$programs/GPUI-LICENSE" "$share/licenses/ytmusicfs/"
+        cp LICENSE "$programs"/{GPUI,SYMPHONIA}-LICENSE "$share/licenses/ytmusicfs/"
         install -Dm644 -t "$share/metainfo" "packaging/$id.metainfo.xml"
         install -Dm644 -t "$share/applications" "packaging/$id.desktop"
         install -Dm644 gui/assets/icon.svg "$share/icons/hicolor/scalable/apps/$id.svg"

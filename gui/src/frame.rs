@@ -39,8 +39,13 @@ const fn cursor(edge: ResizeEdge) -> CursorStyle {
     }
 }
 
-/// Puts a frame around the window when the desktop does not.
-pub fn around(body: impl IntoElement, theme: Theme, window: &mut Window) -> gpui::Div {
+/// Puts a frame with this title around the window when the desktop does not.
+pub fn around(
+    name: &'static str,
+    body: impl IntoElement,
+    theme: Theme,
+    window: &mut Window,
+) -> gpui::Div {
     let Decorations::Client { tiling } = window.window_decorations() else {
         return div().size_full().child(body);
     };
@@ -49,7 +54,7 @@ pub fn around(body: impl IntoElement, theme: Theme, window: &mut Window) -> gpui
         .id("title-bar")
         .debug_selector(|| "title-bar".into())
         .role(Role::TitleBar)
-        .aria_label("YTMusicFS")
+        .aria_label(name)
         .flex()
         .flex_none()
         .items_center()
@@ -59,7 +64,7 @@ pub fn around(body: impl IntoElement, theme: Theme, window: &mut Window) -> gpui
         .pt_2()
         .bg(theme.background)
         .text_color(theme.text)
-        .child("YTMusicFS")
+        .child(name)
         .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
         .child(
             button(
@@ -67,7 +72,7 @@ pub fn around(body: impl IntoElement, theme: Theme, window: &mut Window) -> gpui
                 "Close",
                 false,
                 theme,
-                Some(Box::new(|_, _, cx| cx.quit())),
+                Some(Box::new(|_, window, _| window.remove_window())),
             )
             // Pressing it must not move the window.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
@@ -124,7 +129,7 @@ mod tests {
                 .debug_selector(|| "body".into())
                 .size_full()
                 .on_click(cx.listener(|this, _, _, _| this.presses += 1));
-            around(body, Theme::of(WindowAppearance::Light), window)
+            around("Title", body, Theme::of(WindowAppearance::Light), window)
         }
     }
 

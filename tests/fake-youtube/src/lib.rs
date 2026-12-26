@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+pub mod sound;
+
 /// Cookies of a browser that is logged in.
 pub const COOKIES: &str = "# Netscape HTTP Cookie File\n\n\
     .youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tsecret/sapisid\n\
@@ -185,7 +187,8 @@ impl YouTube {
     }
 
     /// Sets what `yt-dlp` says about a playlist or track, for one call after another.
-    /// `HANG` never answers, and a text that starts with `ERROR:` is a failure.
+    /// `HANG` never answers, and a text that starts with `ERROR:` is a failure. An answer after a
+    /// line with `WAIT` comes after [`Self::go_on`].
     pub fn set_ytdlp(&self, id: &str, answers: &[String]) {
         let folder = self.folder.path().join("answers").join(id);
         let _missing = fs::remove_dir_all(&folder);
@@ -193,6 +196,10 @@ impl YouTube {
         for (number, answer) in (1..).zip(answers) {
             fs::write(folder.join(format!("{number}")), format!("{answer}\n")).unwrap();
         }
+    }
+
+    pub fn go_on(&self) {
+        fs::write(self.folder.path().join("go"), "").unwrap();
     }
 
     pub fn set_playlist(&self, id: &str, tracks: &[Track]) {
@@ -365,9 +372,11 @@ fn send(
     }
 }
 
-/// Bytes that look like an M4A file and differ at every position and for every seed.
+/// An M4A file with two boxes. Its bytes differ at every position and for every seed.
 pub fn audio(size: usize, seed: u32) -> Vec<u8> {
     let mut data = b"\0\0\0\x1cftypM4A \0\0\0\0M4A mp42isom".to_vec();
+    let rest = u32::try_from(size.saturating_sub(data.len())).unwrap();
+    data.extend([rest.to_be_bytes(), *b"mdat"].concat());
     let mut number = seed;
     while data.len() < size {
         number = number.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -480,23 +489,41 @@ pub fn album(artists: &[&str], tracks: &[Track]) -> Value {
     }}})
 }
 
+/// The names in "One & Two", and what is between them.
+fn artists(names: &str) -> Vec<&str> {
+    let mut artists = Vec::new();
+    for name in names.split_inclusive(" & ") {
+        match name.strip_suffix(" & ") {
+            Some(name) => artists.extend([name, " & "]),
+            None => artists.push(name),
+        }
+    }
+    artists
+}
+
 /// Search results. The artist of a track can be several names with " & " between them.
 pub fn search(tracks: &[Track]) -> Value {
     let rows: Vec<_> = tracks
         .iter()
-        .map(|track| {
-            let names: Vec<_> = track.2.split_inclusive(" & ").collect();
-            let mut artists = Vec::new();
-            for name in names {
-                match name.strip_suffix(" & ") {
-                    Some(name) => artists.extend([name, " & "]),
-                    None => artists.push(name),
-                }
-            }
-            song(track, &artists, &["An album", "TIME", "3M plays"])
-        })
+        .map(|track| song(track, &artists(track.2), &["An album", "TIME", "3M plays"]))
         .collect();
     json!({"contents": {"musicShelfRenderer": {"contents": rows}}})
+}
+
+/// What the player of the website gets about one video.
+pub fn queued((id, title, names, seconds): Track) -> Value {
+    let mut byline: Vec<_> = artists(names)
+        .iter()
+        .map(|name| json!({"text": name}))
+        .collect();
+    byline.extend([json!({"text": " • "}), json!({"text": "1.8B views"})]);
+    let time = format!("{}:{:02}", seconds / 60, seconds % 60);
+    json!({"queueDatas": [{"content": {"playlistPanelVideoRenderer": {
+        "title": {"runs": [{"text": title}]},
+        "longBylineText": {"runs": byline},
+        "lengthText": {"runs": [{"text": time}]},
+        "videoId": id,
+    }}}]})
 }
 
 /// Waits until something is true, and fails the test when it takes too long.

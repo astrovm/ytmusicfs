@@ -15,7 +15,7 @@ use crate::backend::{Backend, Change, Question, Repair, Report};
 use crate::frame;
 use crate::theme::Theme;
 use crate::widgets::{
-    FindFocus, Press, SPACE, Scroll, announced, button, card, choice, row, switch, text,
+    FindFocus, Press, SPACE, Scroll, TextSize, announced, button, card, choice, row, switch, text,
 };
 
 actions!(
@@ -26,6 +26,7 @@ actions!(
         LargerText,
         SmallerText,
         UsualText,
+        Close,
         Quit
     ]
 );
@@ -35,8 +36,6 @@ const POLL: Duration = Duration::from_secs(4);
 /// How many log lines are shown.
 const LOG_LINES: &str = "300";
 /// Text sizes, from the usual one to twice that.
-const TEXT_SIZES: std::ops::RangeInclusive<f32> = 16.0..=32.0;
-const TEXT_STEP: f32 = 2.;
 /// What stays visible around a control with the keyboard.
 const MARGIN: Pixels = px(8.);
 
@@ -80,34 +79,39 @@ pub struct Panel {
     unknown: Option<SharedString>,
     /// The user wants to delete the cache, and has not confirmed it yet.
     confirms_clear: bool,
+    /// How often the cache was changed.
+    changes: u32,
     /// A repair that waits for an answer.
     repair: Option<Question>,
     logs: SharedString,
     scroll: ScrollHandle,
     /// Has the focus when no control has it, so that the keyboard shortcuts work.
     focus: FocusHandle,
-    text_size: f32,
+    text_size: TextSize,
     /// Asks for the status until the window closes.
     _poll: Task<anyhow::Result<()>>,
 }
 
+/// The keys mean something else in the other windows.
+const CONTEXT: Option<&str> = Some("Panel");
+
 /// Makes the keyboard shortcuts work.
 pub fn setup(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("tab", FocusNext, None),
-        KeyBinding::new("shift-tab", FocusPrevious, None),
-        KeyBinding::new("ctrl-=", LargerText, None),
-        KeyBinding::new("ctrl-+", LargerText, None),
-        KeyBinding::new("ctrl--", SmallerText, None),
-        KeyBinding::new("ctrl-0", UsualText, None),
-        KeyBinding::new("up", Scroll(-0.1), None),
-        KeyBinding::new("down", Scroll(0.1), None),
-        KeyBinding::new("pageup", Scroll(-0.9), None),
-        KeyBinding::new("pagedown", Scroll(0.9), None),
-        KeyBinding::new("home", Scroll(f32::NEG_INFINITY), None),
-        KeyBinding::new("end", Scroll(f32::INFINITY), None),
-        KeyBinding::new("ctrl-q", Quit, None),
-        KeyBinding::new("ctrl-w", Quit, None),
+        KeyBinding::new("tab", FocusNext, CONTEXT),
+        KeyBinding::new("shift-tab", FocusPrevious, CONTEXT),
+        KeyBinding::new("ctrl-=", LargerText, CONTEXT),
+        KeyBinding::new("ctrl-+", LargerText, CONTEXT),
+        KeyBinding::new("ctrl--", SmallerText, CONTEXT),
+        KeyBinding::new("ctrl-0", UsualText, CONTEXT),
+        KeyBinding::new("up", Scroll(-0.1), CONTEXT),
+        KeyBinding::new("down", Scroll(0.1), CONTEXT),
+        KeyBinding::new("pageup", Scroll(-0.9), CONTEXT),
+        KeyBinding::new("pagedown", Scroll(0.9), CONTEXT),
+        KeyBinding::new("home", Scroll(f32::NEG_INFINITY), CONTEXT),
+        KeyBinding::new("end", Scroll(f32::INFINITY), CONTEXT),
+        KeyBinding::new("ctrl-q", Quit, CONTEXT),
+        KeyBinding::new("ctrl-w", Close, CONTEXT),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
 }
@@ -224,11 +228,12 @@ impl Panel {
             notice: None,
             unknown: None,
             confirms_clear: false,
+            changes: 0,
             repair: None,
             logs: SharedString::default(),
             scroll: ScrollHandle::new(),
             focus,
-            text_size: *TEXT_SIZES.start(),
+            text_size: TextSize::USUAL,
             _poll: poll,
         }
     }
@@ -253,6 +258,14 @@ impl Panel {
     #[must_use]
     pub const fn is_ready(&self) -> bool {
         self.report.is_some()
+    }
+
+    /// What the player gets from the settings: the browser, whether the tools are there, and how
+    /// often the cache was changed.
+    #[must_use]
+    pub fn sources(&self) -> Option<(Option<String>, bool, u32)> {
+        let report = self.report.as_ref()?;
+        Some((report.browser.clone(), report.has_tools(), self.changes))
     }
 
     fn is_mounted(&self) -> bool {
@@ -450,21 +463,35 @@ impl Panel {
         }
     }
 
-    fn refresh_lists(&mut self, cx: &mut Context<Self>) {
-        let done = Some("YTMusicFS gets your lists from YouTube Music again.");
-        let command = words(&["cache", "refresh"]);
-        self.run("Refreshing", vec![command], done, cx);
+    pub(crate) fn refresh_lists(&mut self, cx: &mut Context<Self>) {
+        let done = "YTMusicFS gets your lists from YouTube Music again.";
+        self.change_cache("Refreshing", "refresh", done, cx);
     }
 
-    fn clear_cache(&mut self, cx: &mut Context<Self>) {
+    fn change_cache(
+        &mut self,
+        name: &'static str,
+        action: &'static str,
+        done: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let work = move |backend: &Backend, tell: &dyn Fn(String)| {
+            backend.run(&words(&["cache", action]), tell)
+        };
+        self.start(name, cx, work, move |this, ()| {
+            this.changes += 1;
+            this.say(done);
+        });
+    }
+
+    pub(crate) fn clear_cache(&mut self, cx: &mut Context<Self>) {
         // A mount deletes its cache itself, and looks for this request every 5 seconds.
         let done = if self.is_mounted() {
-            Some("The songs will be gone in a few seconds.")
+            "The songs will be gone in a few seconds."
         } else {
-            Some("The songs are gone.")
+            "The songs are gone."
         };
-        let command = words(&["cache", "clear"]);
-        self.run("Deleting", vec![command], done, cx);
+        self.change_cache("Deleting", "clear", done, cx);
     }
 
     fn find_dead_songs(&mut self, cx: &mut Context<Self>) {
@@ -530,8 +557,8 @@ impl Panel {
         cx.notify();
     }
 
-    fn resize_text(&mut self, size: f32, cx: &mut Context<Self>) {
-        self.text_size = size.clamp(*TEXT_SIZES.start(), *TEXT_SIZES.end());
+    fn resize_text(&mut self, size: TextSize, cx: &mut Context<Self>) {
+        self.text_size = size;
         cx.notify();
     }
 
@@ -931,7 +958,7 @@ fn planned((index, change): (usize, &Change)) -> Stateful<gpui::Div> {
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(window.appearance());
-        window.set_rem_size(px(self.text_size));
+        self.text_size.apply(window);
         let content = div()
             .id("content")
             .debug_selector(|| "content".into())
@@ -948,8 +975,9 @@ impl Render for Panel {
         let page = div()
             .id("window")
             .role(Role::Application)
-            .aria_label("YTMusicFS")
+            .aria_label(NAME)
             .track_focus(&self.focus)
+            .key_context("Panel")
             .size_full()
             .flex()
             .flex_col()
@@ -959,24 +987,27 @@ impl Render for Panel {
             .on_action(cx.listener(|this, Scroll(pages): &Scroll, _, cx| {
                 this.scroll_by(this.scroll.bounds().size.height * *pages, cx);
             }))
+            .on_action(|_: &Close, window, _| window.remove_window())
             .on_action(|_: &FocusNext, window, cx| move_focus(true, window, cx))
             .on_action(|_: &FocusPrevious, window, cx| move_focus(false, window, cx))
             .on_action(cx.listener(|this, _: &LargerText, _, cx| {
-                this.resize_text(this.text_size + TEXT_STEP, cx);
+                this.resize_text(this.text_size.larger(), cx);
             }))
             .on_action(cx.listener(|this, _: &SmallerText, _, cx| {
-                this.resize_text(this.text_size - TEXT_STEP, cx);
+                this.resize_text(this.text_size.smaller(), cx);
             }))
             .on_action(cx.listener(|this, _: &UsualText, _, cx| {
-                this.resize_text(*TEXT_SIZES.start(), cx);
+                this.resize_text(TextSize::USUAL, cx);
             }))
             .child(self.tabs(theme, cx))
             .child(content)
             .children(self.notice(theme, cx));
-        frame::around(page, theme, window)
+        frame::around(NAME, page, theme, window)
     }
 }
 
+/// The title of the window.
+pub const NAME: &str = "YTMusicFS settings";
 /// The smallest useful window.
 pub const SMALLEST: gpui::Size<Pixels> = gpui::Size {
     width: px(360.),
@@ -1732,7 +1763,7 @@ mod tests {
         cx.simulate_keystrokes("tab");
         cx.run_until_parked();
         assert_ne!(focused(cx), "");
-        let size = |cx: &mut VisualTestContext| panel.read_with(cx, |panel, _| panel.text_size);
+        let size = |cx: &mut VisualTestContext| panel.read_with(cx, |panel, _| panel.text_size.0);
         let height = |cx: &mut VisualTestContext| cx.debug_bounds("Home").unwrap().size.height;
         assert_eq!((size(cx), height(cx)), (16., px(48.)));
         cx.simulate_keystrokes("ctrl-+ ctrl-=");

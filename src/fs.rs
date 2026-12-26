@@ -159,17 +159,33 @@ struct Refresh {
     playlist_prefetch: Prefetch,
 }
 
+/// Tracks that something is done with in the background, one after the other.
 #[derive(Default)]
-struct Precache {
+struct Waiting {
     /// Paths and video IDs.
     queue: VecDeque<(String, String)>,
     running: bool,
+    /// The IDs of dead tracks that had their turn or wait for it.
+    seen: HashSet<String>,
+}
+
+impl Waiting {
+    /// The next track. Without one, the work is over.
+    fn next(&mut self) -> Option<(String, String)> {
+        let next = self.queue.pop_front();
+        self.running = next.is_some();
+        if !self.running {
+            self.seen.clear();
+        }
+        next
+    }
 }
 
 pub struct Core {
     settings: Settings,
     started: SystemTime,
-    ytdlp: Arc<YtDlp>,
+    pub ytdlp: Arc<YtDlp>,
+    pub api: Arc<Api>,
     store: Arc<Store>,
     pub library: Arc<Library>,
     audio: Arc<AudioCache>,
@@ -178,7 +194,11 @@ pub struct Core {
     tasks: Arc<Tasks>,
     pub stats: Arc<Stats>,
     refresh: Mutex<Refresh>,
-    precache: Mutex<Precache>,
+    precache: Mutex<Waiting>,
+    /// Dead tracks that may play again.
+    dead: Mutex<Waiting>,
+    /// What the store said about when everything was deleted.
+    cleared: Mutex<f64>,
 }
 
 impl Core {
@@ -189,6 +209,7 @@ impl Core {
         let store = Store::open(&database)
             .with_context(|| format!("Failed to open {}", database.display()))?;
         let store = Arc::new(store);
+        let cleared = Mutex::new(store.cleared());
         let tasks = Arc::new(Tasks::default());
         let stats = Arc::new(Stats::default());
         let ytdlp = YtDlp::new(settings.ytdlp.clone(), &settings.browser)?;
@@ -214,7 +235,7 @@ impl Core {
             Arc::clone(&stats),
             timing.stream_patience,
         ));
-        let repairer = Repairer::new(api, Arc::clone(&library), Arc::clone(&streams));
+        let repairer = Repairer::new(Arc::clone(&api), Arc::clone(&library), Arc::clone(&streams));
         let repairer = Arc::new(repairer);
         let reader = Reader::new(
             Arc::clone(&audio),
@@ -229,6 +250,7 @@ impl Core {
             settings,
             started: SystemTime::now(),
             ytdlp,
+            api,
             store,
             library,
             audio,
@@ -247,6 +269,8 @@ impl Core {
                 playlist_prefetch: Prefetch::default(),
             }),
             precache: Mutex::default(),
+            dead: Mutex::default(),
+            cleared,
         }))
     }
 
@@ -256,6 +280,7 @@ impl Core {
         self.ytdlp.session()?;
         self.apply_triggers();
         if self.library.load_saved() {
+            info!("Loaded {} saved folders", self.library.folders().len());
             return Ok(true);
         }
         info!("Fetching your library for the first time");
@@ -274,7 +299,11 @@ impl Core {
                 }
             }
         });
-        // Whoever installed another `yt-dlp` also updates it.
+        self.update_tools();
+    }
+
+    /// Keeps `yt-dlp` new in the background, unless someone else installed it and updates it.
+    pub fn update_tools(self: &Arc<Self>) {
         if self.settings.tools.has(&self.settings.ytdlp) {
             let core = Arc::clone(self);
             self.tasks
@@ -387,7 +416,7 @@ impl Core {
 
     fn track_size(&self, track: &Track) -> u64 {
         let known = self.audio.size(&track.id);
-        known.unwrap_or_else(|| estimated_size(track))
+        known.unwrap_or_else(|| estimated_size(track.duration_seconds))
     }
 
     pub fn peek_attributes(&self, path: &str) -> Option<Result<Attributes, Errno>> {
@@ -481,6 +510,51 @@ impl Core {
         self.wait_for(path, || self.peek_open(path))
     }
 
+    /// Opens a song that does not have to be in the library. `path` is where the library has it,
+    /// so that another video can replace a dead one.
+    pub fn open_song(&self, id: &str, path: &str, seconds: Option<u64>) -> OpenFile {
+        let size = self.audio.size(id);
+        let size = size.unwrap_or_else(|| estimated_size(seconds));
+        let handle = Handle::new(path, id, size, SystemTime::now());
+        OpenFile::Track(Box::new(handle))
+    }
+
+    /// Downloads a song that will be played soon. Returns whether it is on disk.
+    pub fn download(&self, id: &str, path: &str) -> bool {
+        self.reader.precache(id, path)
+    }
+
+    /// Looks whether the dead tracks of a folder play again, without waiting for the answers.
+    /// Only one at a time, because songs that play need `yt-dlp` too.
+    pub fn check_dead(self: &Arc<Self>, folder: &str) {
+        let tracks = self.library.unavailable_in(folder);
+        let mut dead = lock(&self.dead);
+        for (id, path) in tracks {
+            // It can be in several folders, and someone can look at them often.
+            if dead.seen.insert(id.clone()) {
+                dead.queue.push_back((path, id));
+            }
+        }
+        if !dead.queue.is_empty() && !dead.running {
+            dead.running = true;
+            let core = Arc::clone(self);
+            self.tasks.spawn(Pool::Repair, move || core.run_dead());
+        }
+    }
+
+    fn run_dead(&self) {
+        loop {
+            let next = lock(&self.dead).next();
+            let Some((path, id)) = next.filter(|_| !self.tasks.stopping()) else {
+                return;
+            };
+            // Someone can have played it since.
+            if self.library.unavailable(&id).is_some() {
+                self.repairer.check(&id, Some(&path));
+            }
+        }
+    }
+
     /// An open file goes on, even when its path is gone.
     pub fn open_attributes(&self, file: &OpenFile) -> Attributes {
         let (size, time) = match file {
@@ -556,23 +630,45 @@ impl Core {
         format!("{status}\n").into_bytes()
     }
 
+    /// Whether the mount was asked to forget the library and has not done it yet.
+    pub fn will_be_cleared(&self) -> bool {
+        let folder = &self.settings.cache_dir;
+        let is_asked = |trigger: Trigger| folder.join(trigger.file_name()).exists();
+        is_asked(Trigger::Clear) || is_asked(Trigger::Refresh)
+    }
+
+    /// Forgets the library when a mount has deleted what was saved.
+    pub fn notice_clear(&self) {
+        let cleared = self.store.cleared();
+        // Whoever asks at the same time waits.
+        let mut known = lock(&self.cleared);
+        if cleared != *known {
+            self.audio.reload();
+            self.library.reload();
+            *known = cleared;
+        }
+    }
+
     /// Does what other commands asked for. Returns whether the library must be fetched again.
     fn apply_triggers(&self) -> bool {
-        // Deleting the file first keeps a request that arrives while we work on this one.
         let asked = |trigger: Trigger| {
             std::fs::remove_file(self.settings.cache_dir.join(trigger.file_name())).is_ok()
         };
-        let (clear, refresh) = (asked(Trigger::Clear), asked(Trigger::Refresh));
-        if !clear && !refresh {
+        if !self.will_be_cleared() {
             if asked(Trigger::Repair) {
                 info!("Applying repairs");
                 self.library.reload();
             }
             return false;
         }
+        // Whoever does not see the files anymore must not find anything.
         self.store.clear();
+        // Before the rest, which keeps a request that arrives while we work on this one.
+        let (clear, _) = (asked(Trigger::Clear), asked(Trigger::Refresh));
         if clear {
             self.audio.clear();
+            // Again, because others can have looked at the audio until now.
+            self.store.mark_cleared();
         }
         self.audio.reload();
         self.library.reload();
@@ -696,12 +792,7 @@ impl Core {
             if !self.wait_until_idle(number, start) {
                 return false;
             }
-            let checked = match path {
-                Some(path) => self.repairer.check_again(&id, &path),
-                None => self.repairer.check_replaced(&id),
-            };
-            if let Err(error) = checked {
-                warn!("{error:#}");
+            if !self.repairer.check(&id, path.as_deref()) {
                 unknown.insert(id);
             }
         }
@@ -774,17 +865,10 @@ impl Core {
                     return;
                 }
             }
-            let (path, id) = {
-                let mut precache = lock(&self.precache);
-                let Some(next) = precache.queue.pop_front() else {
-                    precache.running = false;
-                    return;
-                };
-                next
-            };
-            if self.tasks.stopping() {
+            let next = lock(&self.precache).next();
+            let Some((path, id)) = next.filter(|_| !self.tasks.stopping()) else {
                 return;
-            }
+            };
             debug!("Caching {path} before it is played");
             self.stats.count("precache_started");
             self.stats.count(if self.reader.precache(&id, &path) {
@@ -796,8 +880,8 @@ impl Core {
     }
 }
 
-fn estimated_size(track: &Track) -> u64 {
-    let seconds = track.duration_seconds.unwrap_or(0);
+fn estimated_size(seconds: Option<u64>) -> u64 {
+    let seconds = seconds.unwrap_or(0);
     seconds.saturating_mul(BYTES_PER_SECOND).max(MIN_ESTIMATE)
 }
 
@@ -845,7 +929,7 @@ pub mod tests {
 
     pub struct Setup {
         pub youtube: YouTube,
-        folder: TempDir,
+        pub folder: TempDir,
         pub core: Arc<Core>,
     }
 
@@ -898,8 +982,55 @@ pub mod tests {
             std::fs::write(self.folder.path().join(trigger.file_name()), "").unwrap();
         }
 
+        /// Whether the song is on disk, whatever this process knows.
+        pub fn has_file(&self, id: &str) -> bool {
+            self.folder.path().join(format!("audio/{id}.m4a")).exists()
+        }
+
         pub fn is_downloaded(&self, id: &str) -> bool {
             self.core.audio.is_complete(id)
+        }
+
+        /// Forgets everything that is saved.
+        pub fn clear(&self) {
+            self.trigger(Trigger::Clear);
+            assert!(self.core.apply_triggers());
+        }
+
+        /// Does what the mount does with the same cache folder, in another process.
+        pub fn act_as_mount(&self) {
+            self.mount().act();
+        }
+
+        pub fn mount(&self) -> Arc<Core> {
+            open(&self.youtube, &self.folder, quick())
+        }
+
+        /// Does what a mount of v0.2.0 does.
+        pub fn act_as_old_mount(&self) {
+            let database = rusqlite::Connection::open(self.folder.path().join("cache.db"));
+            let deleted = database.unwrap().execute("DELETE FROM cache_entries", []);
+            assert!(deleted.unwrap() > 0);
+            std::fs::remove_dir_all(self.folder.path().join("audio")).unwrap();
+        }
+
+        /// Starts again some time later, with what is on disk.
+        pub fn restart_after(&mut self, seconds: f64) {
+            self.core.stop();
+            crate::store::tests::age(&self.folder, seconds);
+            self.core = open(&self.youtube, &self.folder, quick());
+        }
+    }
+
+    impl Core {
+        /// Does what other commands asked for, and ends.
+        pub fn act(&self) {
+            assert!(self.apply_triggers());
+            self.stop();
+        }
+
+        pub fn closed_songs(&self) -> usize {
+            self.reader.recent_handles().len()
         }
     }
 
@@ -1065,17 +1196,10 @@ pub mod tests {
 
     #[test]
     fn estimates_are_never_too_small() {
-        let track = |duration_seconds| Track {
-            id: "a".into(),
-            filename: "a.m4a".into(),
-            title: None,
-            artist: None,
-            duration_seconds,
-        };
-        assert_eq!(estimated_size(&track(None)), MIN_ESTIMATE);
-        assert_eq!(estimated_size(&track(Some(1))), MIN_ESTIMATE);
-        assert_eq!(estimated_size(&track(Some(200))), 200 * 34 * 1024);
-        assert_eq!(estimated_size(&track(Some(u64::MAX))), u64::MAX);
+        assert_eq!(estimated_size(None), MIN_ESTIMATE);
+        assert_eq!(estimated_size(Some(1)), MIN_ESTIMATE);
+        assert_eq!(estimated_size(Some(200)), 200 * 34 * 1024);
+        assert_eq!(estimated_size(Some(u64::MAX)), u64::MAX);
     }
 
     #[test]
@@ -1499,6 +1623,81 @@ pub mod tests {
     }
 
     #[test]
+    fn dead_tracks_are_checked_once() {
+        let setup = setup(quick());
+        let core = &setup.core;
+        core.ensure_tracks("/playlists/Mix");
+        for id in ["a1", "a2"] {
+            core.library.mark_unavailable(id, "/x", "gone");
+        }
+        // YouTube says nothing about this one, for example because there is no network.
+        setup.youtube.set_ytdlp("a1", &["ERROR: Offline".into()]);
+        // As if a thread is at it already.
+        lock(&core.dead).running = true;
+        core.check_dead("/playlists/Mix");
+        let first = lock(&core.dead).next().unwrap();
+        assert_eq!(first.1, "a1");
+        core.check_dead("/playlists/Mix");
+        lock(&core.dead).queue.push_front(first);
+        // Meanwhile, someone found out that this one plays.
+        core.library.forget("a2");
+        core.run_dead();
+        let checked = |id| setup.youtube.calls_about(id);
+        assert_eq!((checked("a1"), checked("a2")), (1, 0));
+        // Someone who asks later gets another answer.
+        core.check_dead("/playlists/Mix");
+        eventually("the second check", || checked("a1") == 2);
+    }
+
+    #[test]
+    fn a_clear_is_noticed_when_everything_is_deleted() {
+        let setup = setup(quick());
+        let audio = setup.folder.path().join("audio");
+        std::fs::create_dir_all(&audio).unwrap();
+        for number in 0..1000 {
+            std::fs::write(audio.join(format!("n{number}.m4a")), "x").unwrap();
+            std::fs::write(audio.join(format!("n{number}.status")), "complete:141").unwrap();
+        }
+        let window = open(&setup.youtube, &setup.folder, quick());
+        let count = || (0..1000).filter(|number| window.audio.is_complete(&format!("n{number}")));
+        assert_eq!(count().count(), 1000);
+        std::thread::scope(|scope| {
+            let cleared = scope.spawn(|| setup.clear());
+            while !cleared.is_finished() {
+                window.notice_clear();
+            }
+        });
+        window.notice_clear();
+        assert_eq!(count().count(), 0);
+        window.stop();
+    }
+
+    #[test]
+    fn whoever_asks_during_a_clear_waits() {
+        let setup = setup(quick());
+        let core = &setup.core;
+        setup.trigger(Trigger::Clear);
+        setup.act_as_mount();
+        std::thread::scope(|scope| {
+            let paused = core.audio.pause();
+            let asked = [(); 2].map(|()| scope.spawn(|| core.notice_clear()));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(asked.iter().all(|asked| !asked.is_finished()));
+            drop(paused);
+        });
+    }
+
+    #[test]
+    fn a_clear_is_noticed_when_the_clock_was_wrong() {
+        let setup = setup(quick());
+        *lock(&setup.core.cleared) += 1000.;
+        setup.core.library.mark_unavailable("a3", "/x", "gone");
+        setup.core.store.delete("unavailable:a3");
+        setup.core.notice_clear();
+        assert!(setup.core.library.unavailable("a3").is_none());
+    }
+
+    #[test]
     fn triggers_differ_in_what_they_delete() {
         let setup = setup(quick());
         let core = &setup.core;
@@ -1673,7 +1872,7 @@ pub mod tests {
                 artist: None,
                 duration_seconds: None,
             });
-            let listing = Listing::new(tracks.collect(), 0.0);
+            let listing = Listing::new(tracks.collect(), 0.0, 0.0);
             setup.core.schedule_precache(path, &listing);
             status(&setup.core)["precache"]["queue_depth"]
                 .as_u64()

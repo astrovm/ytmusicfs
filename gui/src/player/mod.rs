@@ -1,0 +1,1036 @@
+//! The player: its windows look and work like those of Winamp 2.
+//!
+//! The main window, the equalizer and the playlist are parts of one real window below each
+//! other, because Wayland does not let a program place its windows.
+
+pub mod controls;
+pub mod draw;
+pub mod list;
+pub mod menu;
+pub mod settings;
+pub mod view;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    AppContext as _, Bounds, ClipboardItem, Context, FocusHandle, PathPromptOptions, Pixels, Point,
+    Size, Task, Window, WindowHandle,
+};
+
+use crate::backend::Backend;
+use crate::finder::Finder;
+use crate::panel::Panel;
+use crate::skin::Skin;
+use crate::sound::deck::{Deck, End, State, Status};
+use crate::sound::equalizer::{self, Sliders};
+use crate::sound::music::{Music, Song};
+use crate::sound::spectrum::{self, Bar, Spectrum};
+use controls::{Act, Key, Menu, Page, Pane, is_shown};
+use list::List;
+use menu::Found;
+use settings::{Picture, Settings};
+use view::{Held, Shown};
+
+/// How often moving pictures change.
+const TICK: Duration = Duration::from_millis(33);
+/// A long title moves by one letter in this many ticks.
+const LETTER: u32 = 7;
+/// How long a paused clock is visible, and then hidden.
+const BLINK: u32 = 30;
+/// How long a message replaces the title.
+const MESSAGE: u32 = 120;
+/// How often the settings are saved.
+const SAVE: u32 = 150;
+/// After this many seconds, a song is probably played to its end.
+const SETTLED: f64 = 2.;
+/// After this many songs in a row that do not play, it is not the fault of the songs.
+const MOST_FAILURES: usize = 5;
+
+const HOME: &str = "https://github.com/astrovm/ytmusicfs";
+const SKINS: &str = "https://skins.webamp.org/";
+
+/// Where the player keeps its files.
+#[derive(Clone, Debug, Default)]
+pub struct Places {
+    pub settings: PathBuf,
+    /// Folders with skins. New ones go into the first one.
+    pub skins: Vec<PathBuf>,
+}
+
+impl Places {
+    /// The usual folders of the desktop.
+    #[must_use]
+    pub fn new(variable: impl Fn(&str) -> Option<PathBuf>) -> Self {
+        let home = variable("HOME").unwrap_or_default();
+        let folder = |name, usual: &str| {
+            let folder = variable(name).filter(|folder| folder.is_absolute());
+            folder.unwrap_or_else(|| home.join(usual))
+        };
+        let data = folder("XDG_DATA_HOME", ".local/share");
+        let audacious = "usr/share/audacious/Skins";
+        Self {
+            settings: folder("XDG_CONFIG_HOME", ".config").join("ytmusicfs/player.json"),
+            skins: vec![
+                data.join("ytmusicfs/skins"),
+                data.join("audacious/Skins"),
+                // A Flatpak has its own data, and the skins stay where they are.
+                home.join(".local/share/audacious/Skins"),
+                Path::new("/").join(audacious),
+                // Where a Flatpak sees the programs of the computer.
+                Path::new("/run/host").join(audacious),
+            ],
+        }
+    }
+
+    /// The skins in all folders, by name.
+    fn find(&self) -> Vec<Found> {
+        let mut folders: Vec<_> = self.skins.iter().collect();
+        // Usually, the data of the desktop is in the home folder.
+        folders.dedup();
+        let folders = folders.into_iter();
+        let entries = folders.filter_map(|folder| folder.read_dir().ok());
+        let skins = entries.flatten().flatten().filter_map(|entry| {
+            let path = entry.path();
+            let is_file = path.extension().is_some_and(|kind| {
+                kind.eq_ignore_ascii_case("wsz") || kind.eq_ignore_ascii_case("zip")
+            });
+            let name = if is_file {
+                path.file_stem()
+            } else {
+                path.file_name()
+            };
+            let name = name?.to_string_lossy().into_owned();
+            (is_file || path.is_dir()).then_some(Found { name, path })
+        });
+        let mut skins: Vec<_> = skins.collect();
+        skins.sort_by_key(|skin| skin.name.to_lowercase());
+        skins
+    }
+}
+
+/// What the player needs from the rest of the program.
+#[derive(Clone)]
+pub struct Services {
+    pub backend: Backend,
+    pub music: Music,
+    pub deck: Arc<Deck>,
+    pub places: Places,
+}
+
+/// Another window of the program.
+struct Side<V> {
+    window: Option<WindowHandle<V>>,
+    is_opening: bool,
+}
+
+impl<V> Default for Side<V> {
+    fn default() -> Self {
+        Self {
+            window: None,
+            is_opening: false,
+        }
+    }
+}
+
+pub struct Player {
+    services: Services,
+    pub settings: Settings,
+    /// What the file with the settings has.
+    saved: Settings,
+    /// Why they were not saved.
+    trouble: Option<String>,
+    /// The sliders from before this song.
+    earlier: Sliders,
+    /// This song has its own, and after it the earlier ones come back.
+    has_own_sliders: bool,
+    pub list: List,
+    skin: Arc<Skin>,
+    skins: Vec<Found>,
+    status: Status,
+    /// The last song that ended by itself, and how.
+    ended: Option<(u64, End)>,
+    /// The number of the next song in the deck, and its ID in the list.
+    next: Option<(u64, u64)>,
+    /// The last song that the command got ready.
+    prepared: Option<u64>,
+    /// How many songs in a row did not play.
+    failures: usize,
+    ticks: u32,
+    /// How many letters of a long title went by.
+    letter: usize,
+    /// Replaces the title until this tick.
+    message: Option<(String, u32)>,
+    spectrum: Spectrum,
+    bars: Vec<Bar>,
+    wave: Vec<usize>,
+    /// The window that was used last. It gets the keys that mean something else in each one.
+    active: Pane,
+    first_row: usize,
+    held: Option<Held>,
+    /// How far the wheel was turned since the last whole step.
+    wheel: f32,
+    open: Option<controls::Drawer>,
+    pub(crate) menu: Option<menu::Open>,
+    /// How many menus were opened.
+    menus: u64,
+    shown: [Shown; 3],
+    /// The size that the window was asked to have.
+    size: Size<Pixels>,
+    /// Where the visible windows are in it.
+    places: Vec<(Pane, Bounds<Pixels>)>,
+    focus: FocusHandle,
+    /// The controls that had the keyboard, or could have had it.
+    focuses: Vec<(Key, FocusHandle)>,
+    finder: Side<Finder>,
+    panel: Side<Panel>,
+    _ticks: Task<anyhow::Result<()>>,
+}
+
+impl Player {
+    pub fn new(
+        services: Services,
+        mut settings: Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let saved = settings.clone();
+        let mut list = List::default();
+        list.add(std::mem::take(&mut settings.songs));
+        let current = settings.current.take();
+        let current = current.and_then(|row| list.entries().get(row));
+        let current = current.map(|entry| entry.id);
+        list.set_current(current);
+        list.shuffle(current);
+        let skin = settings
+            .skin
+            .as_ref()
+            .and_then(|path| Skin::load(path).ok());
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.close_menu(cx);
+            }
+            cx.notify();
+        })
+        .detach();
+        cx.on_app_quit(|this, _| {
+            this.save();
+            std::future::ready(())
+        })
+        .detach();
+        let ticks = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let wait = this.update(cx, Self::tick)?;
+                cx.background_executor().timer(wait).await;
+            }
+        });
+        let mut this = Self {
+            services,
+            saved,
+            trouble: None,
+            earlier: Sliders::default(),
+            has_own_sliders: false,
+            settings,
+            list,
+            skin: skin.unwrap_or_else(Skin::usual),
+            skins: Vec::new(),
+            status: Status::default(),
+            ended: None,
+            next: None,
+            prepared: None,
+            failures: 0,
+            ticks: 0,
+            letter: 0,
+            message: None,
+            spectrum: Spectrum::default(),
+            bars: Vec::new(),
+            wave: Vec::new(),
+            active: Pane::Main,
+            first_row: 0,
+            held: None,
+            wheel: 0.,
+            open: None,
+            menu: None,
+            menus: 0,
+            shown: Default::default(),
+            size: window.viewport_size(),
+            places: Vec::new(),
+            focus,
+            focuses: Vec::new(),
+            finder: Side::default(),
+            panel: Side::default(),
+            _ticks: ticks,
+        };
+        this.set_volume();
+        this.set_equalizer();
+        this.show_current();
+        this.accept_pointer(window);
+        this
+    }
+
+    /// True once the windows were drawn.
+    #[must_use]
+    pub const fn is_ready(&self) -> bool {
+        self.shown[0].is_drawn()
+    }
+
+    /// Asks the command for its status.
+    pub fn check(&self, cx: &gpui::App) -> Task<Result<(), String>> {
+        let backend = self.services.backend.clone();
+        cx.background_spawn(async move { backend.report().map(|_| ()) })
+    }
+
+    /// Makes the real window as large as those in it.
+    fn fit(&mut self, window: &mut Window) {
+        let whole = controls::whole(&self.settings);
+        if self.size != whole {
+            self.size = whole;
+            window.resize(whole);
+        }
+        self.accept_pointer(window);
+    }
+
+    /// Finds out where the pointer does something, and lets it through everywhere else. X11
+    /// does not do the second part.
+    fn accept_pointer(&mut self, window: &mut Window) {
+        self.places = controls::places(&self.settings).collect();
+        let places: Vec<_> = self.places.iter().map(|(_, place)| *place).collect();
+        window.set_input_region(Some(&places));
+    }
+
+    /// The window below the pointer.
+    fn pane_at(&self, pointer: Point<Pixels>) -> Option<Pane> {
+        let mut places = self.places.iter();
+        let (pane, _) = places.find(|(_, place)| place.contains(&pointer))?;
+        Some(*pane)
+    }
+
+    /// Looks what the deck does, and moves the pictures. Returns when to do it again.
+    fn tick(&mut self, cx: &mut Context<Self>) -> Duration {
+        self.follow();
+        let is_moving = self.status.state == State::Playing;
+        // Without music, only the title moves.
+        let steps = if is_moving { 1 } else { LETTER };
+        let before = self.ticks;
+        self.ticks = self.ticks.wrapping_add(steps);
+        let passed = |every: u32| before / every != self.ticks / every;
+        if passed(LETTER) {
+            self.letter = self.letter.wrapping_add(1);
+        }
+        if self
+            .message
+            .as_ref()
+            .is_some_and(|message| before > message.1)
+        {
+            self.message = None;
+        }
+        if passed(SAVE) {
+            self.save();
+        }
+        if is_moving {
+            self.look();
+        }
+        cx.notify();
+        TICK * steps
+    }
+
+    /// Prepares the picture on the left.
+    fn look(&mut self) {
+        let heard = self.services.deck.heard(Instant::now());
+        let count = if self.settings.has_thin_bars {
+            draw::COLUMNS
+        } else {
+            draw::BARS
+        };
+        match self.settings.picture {
+            Picture::Spectrum => {
+                let bars = self.spectrum.update(&heard, self.status.rate, count);
+                self.bars = bars.to_vec();
+            }
+            Picture::Wave => self.wave = spectrum::wave(&heard, draw::COLUMNS),
+            Picture::Nothing => {}
+        }
+    }
+
+    /// Asks the deck what it does. The sliders of a song end with the music.
+    fn ask_deck(&mut self) {
+        self.status = self.services.deck.status();
+        if self.status.state == State::Stopped {
+            self.give_sliders_back();
+        }
+    }
+
+    fn give_sliders_back(&mut self) {
+        if std::mem::take(&mut self.has_own_sliders) {
+            self.set_sliders(self.earlier);
+        }
+    }
+
+    /// Goes to a time in the song.
+    fn seek(&mut self, seconds: f64) {
+        self.services.deck.seek(seconds);
+        self.ask_deck();
+    }
+
+    /// Finds out what happened in the deck.
+    fn follow(&mut self) {
+        self.ask_deck();
+        if let Some((_, id)) = self.next.filter(|next| next.0 == self.status.turn) {
+            self.begin(id);
+        }
+        if self.status.seconds > 0. {
+            self.failures = 0;
+        }
+        self.prepare();
+        let ended = self.status.end.clone().map(|end| (self.status.turn, end));
+        if ended == self.ended {
+            return;
+        }
+        self.ended.clone_from(&ended);
+        let Some((_, end)) = ended else {
+            return;
+        };
+        match end {
+            End::Finished => self.go(true),
+            End::NoSound(reason) => self.say(reason),
+            End::Failed(reason) => {
+                let name = self
+                    .list
+                    .playing()
+                    .map(|entry| (entry.id, entry.song.name()));
+                let (id, name) = name.unwrap_or_default();
+                self.list.set_failed(id, true);
+                self.say(format!("{name}: {reason}"));
+                self.failures += 1;
+                if self.failures < MOST_FAILURES.min(self.list.entries().len()) {
+                    self.go(true);
+                }
+            }
+        }
+    }
+
+    /// Shows a message instead of the title for some time.
+    pub fn say(&mut self, message: impl Into<String>) {
+        self.message = Some((message.into(), self.ticks.wrapping_add(MESSAGE)));
+        self.letter = 0;
+    }
+
+    /// Lets the command download the next song, as soon as it seems that it will be played.
+    fn prepare(&mut self) {
+        let next = self.next.map(|(_, id)| id);
+        if self.status.seconds < SETTLED || next == self.prepared {
+            return;
+        }
+        self.prepared = next;
+        if let Some(entry) = next.and_then(|id| self.list.find(id)) {
+            self.services.music.prepare(&entry.song);
+        }
+    }
+
+    /// Plays the song in the list that someone has chosen. A shuffled list goes on with all the
+    /// others.
+    pub fn play(&mut self, id: u64) {
+        self.list.shuffle(Some(id));
+        self.start(id);
+    }
+
+    /// Plays a song in the list.
+    fn start(&mut self, id: u64) {
+        let Some(entry) = self.list.find(id) else {
+            return;
+        };
+        let song = entry.song.clone();
+        self.list.set_failed(id, false);
+        self.services.deck.play(&song);
+        self.ask_deck();
+        self.begin(id);
+    }
+
+    /// The deck plays this song now.
+    fn begin(&mut self, id: u64) {
+        self.list.set_current(Some(id));
+        self.letter = 0;
+        self.show_current();
+        self.plan();
+        self.give_sliders_back();
+        self.earlier = self.settings.sliders;
+        let song = self.list.playing().map(|entry| &entry.song.id);
+        let own = song.and_then(|song| self.settings.songs_presets.get(song));
+        if let Some(own) = own.copied().filter(|_| self.settings.is_automatic) {
+            self.set_sliders(own);
+            self.has_own_sliders = true;
+        }
+    }
+
+    /// Tells the deck what comes next, so that there is no gap.
+    fn plan(&mut self) {
+        let settings = &self.settings;
+        let next = self
+            .list
+            .neighbor(true, settings.shuffles, settings.repeats);
+        let next = next.and_then(|id| self.list.find(id));
+        let next = next.filter(|_| self.status.state != State::Stopped);
+        let song = next.map(|entry| entry.song.clone());
+        // When the deck is already further, it says so soon, and what comes next is another song.
+        if let Some(turn) = self.services.deck.set_next(self.status.turn, song) {
+            self.next = next.map(|entry| (turn, entry.id));
+        }
+    }
+
+    /// Goes to the next song or back. Without music, it is only chosen.
+    fn go(&mut self, forward: bool) {
+        let settings = &self.settings;
+        let is_active = self.status.state != State::Stopped || self.status.end.is_some();
+        let id = self
+            .list
+            .neighbor(forward, settings.shuffles, settings.repeats);
+        match id {
+            Some(id) if is_active => self.start(id),
+            Some(id) => {
+                self.list.set_current(Some(id));
+                self.show_current();
+            }
+            None => {}
+        }
+    }
+
+    /// Scrolls to the song that plays.
+    fn show_current(&mut self) {
+        if let Some(row) = self.list.current() {
+            self.show_row(row);
+        }
+    }
+
+    fn show_row(&mut self, row: usize) {
+        // While only the title is there, this is the first row that comes back.
+        let count = controls::row_count(&self.settings).max(1);
+        let first = (row + 1).saturating_sub(count);
+        self.first_row = self.first_row.clamp(first, row.max(first));
+    }
+
+    fn scroll_to(&mut self, first: i64) {
+        let count = controls::row_count(&self.settings);
+        let last = self.list.entries().len().saturating_sub(count);
+        self.first_row = usize::try_from(first).unwrap_or(0).min(last);
+    }
+
+    /// Sends the volume to the deck. Ears need more than twice the sound for twice the volume.
+    fn set_volume(&self) {
+        let volume = (self.settings.volume as f32 / 100.).powi(2);
+        self.services
+            .deck
+            .set_volume(volume, self.settings.balance as f32 / 100.);
+    }
+
+    fn set_equalizer(&self) {
+        let settings = &self.settings;
+        self.services
+            .deck
+            .set_equalizer(settings.is_equalizer_on, settings.sliders);
+    }
+
+    fn set_sliders(&mut self, sliders: Sliders) {
+        self.settings.sliders = sliders;
+        self.set_equalizer();
+    }
+
+    /// How long the current song is.
+    fn length(&self) -> Option<f64> {
+        let song = &self.list.playing()?.song;
+        song.seconds
+            .filter(|seconds| *seconds > 0)
+            .map(|seconds| seconds as f64)
+    }
+
+    /// Goes to a part of the song, from 0 to 1.
+    fn seek_part(&mut self, position: f64) {
+        self.follow();
+        if let Some(length) = self.length() {
+            self.seek(position * length);
+        }
+    }
+
+    /// Writes the settings, if there is something new.
+    pub fn save(&mut self) {
+        let mut settings = self.settings.clone();
+        settings.songs = self.list.songs().cloned().collect();
+        settings.current = self.list.current();
+        if self.has_own_sliders {
+            settings.sliders = self.earlier;
+        }
+        if settings == self.saved {
+            return;
+        }
+        let result = settings.save(&self.services.places.settings);
+        let trouble = result.err().map(|error| error.to_string());
+        if trouble.is_none() {
+            self.saved = settings;
+        }
+        if trouble != self.trouble {
+            if let Some(error) = &trouble {
+                self.say(format!("Cannot save the settings: {error}"));
+            }
+            self.trouble = trouble;
+        }
+    }
+
+    /// Adds songs, and can play the first one.
+    pub fn add(&mut self, songs: Vec<Song>, plays: bool, cx: &mut Context<Self>) {
+        let first = self.list.add(songs);
+        self.plan();
+        if let Some(id) = first.filter(|_| plays) {
+            self.play(id);
+        }
+        cx.notify();
+    }
+
+    /// The song that the user means: a selected one, or the current one.
+    fn meant(&self) -> Option<&Song> {
+        let entry = self.list.selected().next().or_else(|| self.list.playing());
+        entry.map(|entry| &entry.song)
+    }
+
+    /// Does what a button, a menu or a key means.
+    pub fn perform(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
+        // The next song can have begun since the last tick.
+        self.follow();
+        match act {
+            Act::Previous => self.go(false),
+            Act::Next => self.go(true),
+            Act::Play if self.status.state == State::Paused => self.services.deck.resume(),
+            Act::Play => {
+                let settings = &self.settings;
+                let first = || self.list.neighbor(true, settings.shuffles, false);
+                match self.list.playing().map(|entry| entry.id).or_else(first) {
+                    Some(id) => self.start(id),
+                    None => self.find(Page::Search, cx),
+                }
+            }
+            Act::PlaySelected => {
+                let id = self.list.selected().next().map(|entry| entry.id);
+                if let Some(id) = id {
+                    self.play(id);
+                }
+            }
+            Act::Pause if self.status.state == State::Paused => self.services.deck.resume(),
+            Act::Pause => self.services.deck.pause(),
+            Act::Stop => self.services.deck.stop(),
+            Act::Skip(seconds) => self.seek(self.status.seconds + f64::from(seconds)),
+            Act::Menu(_) => {}
+            Act::Louder(step) => {
+                self.settings.volume = (self.settings.volume + step).clamp(0, 100);
+                self.set_volume();
+                self.say(format!("Volume: {}%", self.settings.volume));
+            }
+            Act::Scroll(rows) => self.scroll_to(self.first_row as i64 + i64::from(rows)),
+            Act::Shuffle => {
+                self.settings.shuffles = !self.settings.shuffles;
+                self.list.shuffle(self.list.playing().map(|entry| entry.id));
+                self.plan();
+            }
+            Act::Repeat => {
+                self.settings.repeats = !self.settings.repeats;
+                self.plan();
+            }
+            Act::Find(page) => self.find(page, cx),
+            Act::Preferences => self.show_panel(cx),
+            Act::About => cx.open_url(HOME),
+            Act::MoreSkins => cx.open_url(SKINS),
+            Act::Information => {
+                if let Some(song) = self.meant() {
+                    cx.open_url(&song.link());
+                }
+            }
+            Act::CopyLinks => {
+                let links: Vec<_> = self
+                    .list
+                    .selected()
+                    .map(|entry| entry.song.link())
+                    .collect();
+                if !links.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(links.join("\n")));
+                    self.say(format!("Copied: {}", count(links.len(), "link")));
+                }
+            }
+            Act::Paste => self.paste(window, cx),
+            Act::SaveList => self.save_list(window, cx),
+            Act::OpenList => self.open_file("Open a playlist", window, cx),
+            Act::OpenSkin => self.open_file("Open a skin", window, cx),
+            Act::Minimize => window.minimize_window(),
+            Act::Quit => {
+                self.save();
+                cx.quit();
+            }
+            act => self.change(act, window),
+        }
+        self.ask_deck();
+        self.fit(window);
+        cx.notify();
+    }
+
+    /// Changes the settings or the list.
+    fn change(&mut self, act: Act, window: &mut Window) {
+        let settings = &mut self.settings;
+        let flip = |value: &mut bool| *value = !*value;
+        match act {
+            Act::CountDown => flip(&mut settings.counts_down),
+            Act::Show(Pane::Equalizer) => flip(&mut settings.has_equalizer),
+            Act::Show(_) => flip(&mut settings.has_list),
+            Act::Shade(pane) => flip(&mut settings.shades[pane as usize]),
+            Act::DoubleSize => settings.is_double = Some(settings.is_double == Some(false)),
+            Act::EqualizerOn => flip(&mut settings.is_equalizer_on),
+            Act::Automatic => flip(&mut settings.is_automatic),
+            Act::Level(level) => settings.sliders.bands = [f32::from(level); equalizer::BANDS],
+            Act::Preset(name) => {
+                let mut usual = equalizer::presets();
+                let usual = usual.find(|preset| preset.0 == name).map(|preset| preset.1);
+                if let Some(sliders) = settings.presets.get(&name).copied().or(usual) {
+                    settings.sliders = sliders;
+                }
+            }
+            Act::ForgetPreset(name) => {
+                settings.presets.remove(&name);
+            }
+            Act::KeepForSong | Act::ForgetForSong => {
+                if let Some(entry) = self.list.playing() {
+                    let song = entry.song.id.clone();
+                    settings.songs_presets.remove(&song);
+                    if act == Act::KeepForSong {
+                        settings.songs_presets.insert(song, settings.sliders);
+                        settings.is_automatic = true;
+                        self.has_own_sliders = self.status.state != State::Stopped;
+                    }
+                }
+            }
+            Act::NextPicture => {
+                settings.picture = match settings.picture {
+                    Picture::Spectrum => Picture::Wave,
+                    Picture::Wave => Picture::Nothing,
+                    Picture::Nothing => Picture::Spectrum,
+                };
+            }
+            Act::Picture(picture) => settings.picture = picture,
+            Act::Bars(style) => settings.bars = style,
+            Act::Wave(style) => settings.wave = style,
+            Act::ThinBars => flip(&mut settings.has_thin_bars),
+            Act::Peaks => flip(&mut settings.has_peaks),
+            Act::Skin(path) => self.wear(path),
+            Act::DesktopMenu => window.show_window_menu(window.mouse_position()),
+            Act::SelectAll => self.list.select(|_| true),
+            Act::SelectNone => self.list.select(|_| false),
+            Act::SelectOthers => self.list.select(|entry| !entry.is_selected),
+            act => self.edit(&act),
+        }
+        self.set_equalizer();
+        self.scroll_to(self.first_row as i64);
+        if !is_shown(self.active, &self.settings) {
+            self.active = Pane::Main;
+        }
+    }
+
+    /// Changes which songs are in the list, or their order.
+    fn edit(&mut self, act: &Act) {
+        match act {
+            Act::Clear => self.list.remove(|_| true),
+            Act::RemoveSelected => self.list.remove(|entry| entry.is_selected),
+            Act::Crop => self.list.remove(|entry| !entry.is_selected),
+            Act::RemoveRepeated => self.list.remove_repeated(),
+            Act::RemoveFailed => self.list.remove(|entry| entry.has_failed),
+            Act::Sort(order) => self.list.sort(*order),
+            Act::Shift(down) => {
+                self.list.shift(*down);
+                self.show_row(self.list.row);
+            }
+            _ => return,
+        }
+        self.plan();
+    }
+
+    /// Changes the skin. Without a path it is the one of this app.
+    fn wear(&mut self, path: Option<PathBuf>) {
+        match path
+            .as_deref()
+            .map_or_else(|| Ok(Skin::usual()), Skin::load)
+        {
+            Ok(skin) => {
+                self.skin = skin;
+                // Others cannot be written into the settings.
+                self.settings.skin = path.filter(|path| path.to_str().is_some());
+            }
+            Err(error) => self.say(error),
+        }
+    }
+
+    /// Opens a playlist or a skin from a file.
+    pub fn open_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let kind = path
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        if ["m3u", "m3u8"].contains(&kind.as_str()) {
+            match std::fs::read(path) {
+                Ok(text) => {
+                    let songs = list::from_m3u(&String::from_utf8_lossy(&text));
+                    if songs.is_empty() {
+                        self.say("This playlist has no songs from YouTube");
+                    } else {
+                        self.list.remove(|_| true);
+                        self.first_row = 0;
+                        self.add(songs, false, cx);
+                    }
+                }
+                Err(error) => self.say(format!("Cannot open this playlist: {error}")),
+            }
+            return;
+        }
+        // Keeps a copy, so that it is still there tomorrow.
+        let copy = self.services.places.skins.first().zip(path.file_name());
+        let copy = copy.map(|(folder, name)| (folder, folder.join(name)));
+        let result = Skin::load(path).and_then(|_| match copy {
+            Some((folder, copy)) if path.is_file() && copy != path => {
+                std::fs::create_dir_all(folder)
+                    .and_then(|()| std::fs::copy(path, &copy))
+                    .map(|_| copy)
+                    .map_err(|error| format!("Cannot keep this skin: {error}"))
+            }
+            _ => Ok(path.to_owned()),
+        });
+        match result {
+            Ok(path) => self.wear(Some(path)),
+            Err(error) => self.say(error),
+        }
+        cx.notify();
+    }
+
+    /// Asks for a file and opens it.
+    fn open_file(&mut self, question: &'static str, window: &Window, cx: &mut Context<Self>) {
+        let answer = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(question.into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            this.update(cx, |this, cx| {
+                for path in this.chosen(answer).into_iter().flatten() {
+                    this.open_path(&path, cx);
+                }
+            })
+        })
+        .detach();
+    }
+
+    /// What the user chose in a dialog of the desktop. There may be no dialogs at all.
+    fn chosen<T, E>(&mut self, answer: Result<anyhow::Result<Option<T>>, E>) -> Option<T> {
+        match answer.ok()? {
+            Ok(chosen) => chosen,
+            Err(error) => {
+                self.say(format!("Cannot ask for a file: {error}"));
+                None
+            }
+        }
+    }
+
+    fn save_list(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let home = std::env::home_dir().unwrap_or_default();
+        let answer = cx.prompt_for_new_path(&home, Some("playlist.m3u8"));
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            this.update(cx, |this, _| {
+                let Some(path) = this.chosen(answer) else {
+                    return;
+                };
+                match std::fs::write(path, this.list.to_m3u()) {
+                    Ok(()) => this.say("The playlist is saved"),
+                    Err(error) => this.say(format!("Cannot save the playlist: {error}")),
+                }
+            })
+        })
+        .detach();
+    }
+
+    /// Adds what is behind a copied link.
+    fn paste(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let text = cx.read_from_clipboard().and_then(|item| item.text());
+        let links = text.unwrap_or_default();
+        let links: Vec<_> = links
+            .split_whitespace()
+            .filter(|link| crate::sound::music::is_link(link))
+            .map(str::to_owned)
+            .collect();
+        if links.is_empty() {
+            self.say("Copy a link from YouTube Music first");
+            return;
+        }
+        self.say("Looking for the songs…");
+        let music = self.services.music.clone();
+        let found = cx.background_spawn(async move {
+            let songs = links.iter().map(|link| music.find(link));
+            songs.collect::<Result<Vec<_>, _>>()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let found = found.await;
+            this.update(cx, |this, cx| match found {
+                Ok(songs) => {
+                    let songs = songs.concat();
+                    this.say(format!("Added: {}", count(songs.len(), "song")));
+                    this.add(songs, false, cx);
+                }
+                Err(error) => this.say(error),
+            })
+        })
+        .detach();
+    }
+
+    /// Opens the window that finds music.
+    fn find(&mut self, page: Page, cx: &mut Context<Self>) {
+        let is_open = self.finder.window.is_some_and(|finder| {
+            let shown = finder.update(cx, |finder, window, cx| {
+                finder.show(page, window, cx);
+                window.activate_window();
+            });
+            shown.is_ok()
+        });
+        if is_open || std::mem::replace(&mut self.finder.is_opening, true) {
+            return;
+        }
+        let (music, player) = (self.services.music.clone(), cx.entity());
+        cx.spawn(async move |this, cx| {
+            let finder = cx.update(|cx| crate::window::open_finder(page, music, &player, cx));
+            let finder = finder.await;
+            this.update(cx, |this, _| {
+                this.finder.is_opening = false;
+                this.finder.window = this.opened(finder);
+            })
+        })
+        .detach();
+    }
+
+    /// Opens the window with the mount, the cache and the browser.
+    pub fn show_panel(&mut self, cx: &mut Context<Self>) {
+        let is_open = self.panel.window.is_some_and(|panel| {
+            let shown = panel.update(cx, |_, window, _| window.activate_window());
+            shown.is_ok()
+        });
+        if is_open || std::mem::replace(&mut self.panel.is_opening, true) {
+            return;
+        }
+        let services = self.services.clone();
+        cx.spawn(async move |this, cx| {
+            let (backend, music) = (services.backend, services.music);
+            let panel = cx.update(|cx| crate::window::open_panel(backend, music, cx));
+            let panel = panel.await;
+            this.update(cx, |this, _| {
+                this.panel.is_opening = false;
+                this.panel.window = this.opened(panel);
+            })
+        })
+        .detach();
+    }
+
+    /// Opens a menu below this place.
+    fn show_menu(
+        &mut self,
+        menu: Menu,
+        place: Bounds<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_menu(cx);
+        if menu == Menu::Skins {
+            self.skins = self.services.places.find();
+        }
+        let song = self.list.playing().map(|entry| entry.song.id.as_str());
+        let menu = menu::Open {
+            kind: menu,
+            items: menu::items(menu, &self.settings, &self.skins, song),
+            place,
+            row: None,
+            window: None,
+        };
+        let opening = menu.show(&cx.weak_entity(), window, cx);
+        self.menu = Some(menu);
+        self.menus += 1;
+        let number = self.menus;
+        cx.spawn(async move |this, cx| {
+            let window = opening.await;
+            this.update(cx, |this, cx| this.menu_opened(number, window, cx))
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The desktop has opened the window of a menu, or not.
+    fn menu_opened(
+        &mut self,
+        number: u64,
+        window: anyhow::Result<WindowHandle<menu::View>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(window) = self.opened(window) else {
+            self.menu = None;
+            return;
+        };
+        match &mut self.menu {
+            Some(menu) if self.menus == number => menu.window = Some(window),
+            // The user was faster than the desktop.
+            _ => menu::close(window, cx),
+        }
+    }
+
+    /// Says why a window did not open.
+    fn opened<T>(&mut self, window: anyhow::Result<T>) -> Option<T> {
+        window
+            .map_err(|error| self.say(format!("Cannot open the window: {error}")))
+            .ok()
+    }
+
+    fn close_menu(&mut self, cx: &mut Context<Self>) {
+        let window = self.menu.take().and_then(|menu| menu.window);
+        if let Some(window) = window {
+            // The menu can be what calls this.
+            cx.defer(move |cx| menu::close(window, cx));
+        }
+    }
+
+    /// The text on the right of the main window.
+    fn words(&self) -> String {
+        if let Some((message, _)) = &self.message {
+            return message.clone();
+        }
+        let Some(entry) = self.list.playing() else {
+            return if self.list.is_empty() {
+                "YTMusicFS: press L to find music".into()
+            } else {
+                format!("YTMusicFS {}", env!("CARGO_PKG_VERSION"))
+            };
+        };
+        let row = self.list.current().unwrap_or(0) + 1;
+        let time = entry
+            .song
+            .seconds
+            .map(|seconds| format!(" ({})", draw::clock(seconds)));
+        let is_loading = self.status.waits && self.status.seconds == 0.;
+        let state = if is_loading { "[Loading] " } else { "" };
+        format!(
+            "{state}{row}. {}{}",
+            entry.song.name(),
+            time.unwrap_or_default()
+        )
+    }
+}
+
+/// "1 song" or "2 songs".
+#[must_use]
+pub fn count(count: usize, name: &str) -> String {
+    format!("{count} {name}{}", if count == 1 { "" } else { "s" })
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub mod tests;

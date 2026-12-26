@@ -19,6 +19,11 @@ use crate::util::{is_within, lock, unix_now};
 pub const MAX_AGE_SECONDS: f64 = 30.0 * 24.0 * 3600.0;
 
 const MAX_KEY_LENGTH: usize = 200;
+/// The time of this row is when all others were deleted.
+const CLEARED: &str = "cleared";
+
+const SET: &str = "INSERT OR REPLACE INTO cache_entries (key, entry) VALUES (?1, ?2)";
+const DELETE: &str = "DELETE FROM cache_entries WHERE key = ?1";
 
 /// Rows the Python version derived from others. It rebuilds them when they are missing, but
 /// would trust them after this version changed what they describe. It also saved sizes by file
@@ -43,6 +48,16 @@ struct Row<T> {
     /// The key before it was shortened. Rows of the Python version have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<Source>,
+}
+
+/// The playlist or album that a saved list is about, because another one can get the same key.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Source {
+    pub id: String,
+    /// When YouTube sent the list. Later changes do not count.
+    pub fetched: f64,
 }
 
 /// A saved value and when it was saved, in seconds since 1970.
@@ -50,6 +65,8 @@ struct Row<T> {
 pub struct Saved {
     pub value: Value,
     pub time: f64,
+    /// Earlier versions did not save it.
+    pub source: Option<Source>,
 }
 
 impl Saved {
@@ -116,33 +133,75 @@ impl Store {
     }
 
     pub fn set(&self, key: &str, value: impl Serialize) {
-        let row = Row {
-            data: value,
-            time: unix_now(),
-            path: Some(key.to_owned()),
-        };
-        let written = serde_json::to_string(&row)
-            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))
-            .and_then(|entry| {
-                lock(&self.connection).execute(
-                    "INSERT OR REPLACE INTO cache_entries (key, entry) VALUES (?1, ?2)",
-                    [short_key(key), entry],
-                )
-            });
+        self.set_from(key, value, None);
+    }
+
+    pub fn set_from(&self, key: &str, value: impl Serialize, source: Option<Source>) {
+        let written = entry(key, value, source)
+            .and_then(|entry| lock(&self.connection).execute(SET, [short_key(key), entry]));
+        or_warn(written, "write");
+    }
+
+    /// Saves a value and deletes others at the same time, and returns whether that worked.
+    pub fn replace(&self, key: &str, value: impl Serialize, others: &[String]) -> bool {
+        let mut connection = lock(&self.connection);
+        let written = entry(key, value, None).and_then(|entry| {
+            let change = connection.transaction()?;
+            for other in others {
+                change.execute(DELETE, [short_key(other)])?;
+            }
+            change.execute(SET, [short_key(key), entry])?;
+            change.commit()
+        });
+        let is_written = written.is_ok();
+        or_warn(written, "write");
+        is_written
+    }
+
+    /// Changes a value, unless someone has deleted it or saved one from another playlist.
+    pub fn update(&self, key: &str, value: impl Serialize, source: Option<Source>) {
+        let id = source.as_ref().map(|source| source.id.clone());
+        let written = entry(key, value, source).and_then(|entry| {
+            lock(&self.connection).execute(
+                "UPDATE cache_entries SET entry = ?2
+                    WHERE key = ?1 AND json_extract(entry, '$.source.id') IS ?3",
+                (short_key(key), entry, id),
+            )
+        });
         or_warn(written, "write");
     }
 
     pub fn delete(&self, key: &str) {
-        let deleted = lock(&self.connection)
-            .execute("DELETE FROM cache_entries WHERE key = ?1", [short_key(key)]);
+        let deleted = lock(&self.connection).execute(DELETE, [short_key(key)]);
         or_warn(deleted, "write");
     }
 
-    pub fn clear(&self) {
-        or_warn(
-            lock(&self.connection).execute("DELETE FROM cache_entries", []),
-            "clear",
-        );
+    /// Deletes everything, and returns whether that worked. Whoever has the database open
+    /// notices it.
+    pub fn clear(&self) -> bool {
+        let deleted = lock(&self.connection).execute("DELETE FROM cache_entries", []);
+        let is_empty = deleted.is_ok();
+        or_warn(deleted, "clear");
+        self.mark_cleared();
+        // Deleted rows stay in the file until then. It is empty without this too.
+        let _smaller =
+            lock(&self.connection).execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+        is_empty
+    }
+
+    /// Lets whoever has the database open look at the cache again.
+    pub fn mark_cleared(&self) {
+        self.set(CLEARED, true);
+    }
+
+    /// Changes when this process or another one deletes everything.
+    pub fn cleared(&self) -> f64 {
+        let cleared = || self.get_old(CLEARED).map(|saved| saved.time);
+        cleared().unwrap_or_else(|| {
+            // Earlier versions delete this too, and do not say when.
+            self.mark_cleared();
+            cleared().unwrap_or_default()
+        })
     }
 }
 
@@ -171,6 +230,18 @@ fn or_warn<T: Default>(result: rusqlite::Result<T>, action: &str) -> T {
     })
 }
 
+/// The text of a row that is written now.
+fn entry(key: &str, value: impl Serialize, source: Option<Source>) -> rusqlite::Result<String> {
+    let row = Row {
+        data: value,
+        time: unix_now(),
+        path: Some(key.to_owned()),
+        source,
+    };
+    serde_json::to_string(&row)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))
+}
+
 fn text(row: &rusqlite::Row) -> rusqlite::Result<Option<String>> {
     row.get(0)
 }
@@ -180,6 +251,7 @@ fn read(entry: Option<String>) -> Option<(Option<String>, Saved)> {
     let saved = Saved {
         value: row.data,
         time: row.time,
+        source: row.source,
     };
     Some((row.path, saved))
 }
@@ -207,7 +279,8 @@ pub mod tests {
     /// Makes everything that is saved in a folder this old, in seconds.
     pub fn age(folder: &tempfile::TempDir, seconds: f64) {
         let database = Connection::open(folder.path().join("cache.db")).unwrap();
-        let change = "UPDATE cache_entries SET entry = json_set(entry, '$.time', ?1)";
+        let change = "UPDATE cache_entries
+            SET entry = json_replace(entry, '$.time', ?1, '$.source.fetched', ?1)";
         assert!(database.execute(change, [unix_now() - seconds]).unwrap() > 0);
     }
 
@@ -247,8 +320,63 @@ pub mod tests {
         assert_eq!(saved.value, json!([1, "ü"]));
         assert!((unix_now() - saved.time).abs() < 60.0);
         assert_eq!(store.get("gone"), None);
-        store.clear();
+        // An earlier version says nothing when it deletes everything.
+        let first = store.cleared();
+        assert!((unix_now() - first).abs() < 60.);
+        assert_eq!(store.cleared(), first);
+        std::thread::sleep(Duration::from_millis(2));
+        store.delete(CLEARED);
+        let second = store.cleared();
+        assert!(second > first);
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(store.clear());
         assert_eq!(store.get("/a_processed"), None);
+        let store = Store::open(&folder.path().join("cache.db")).unwrap();
+        assert!(store.cleared() > second);
+    }
+
+    #[test]
+    fn nothing_is_left_in_the_file_of_a_cleared_database() {
+        let (folder, store) = open();
+        let _other = Store::open(&folder.path().join("cache.db")).unwrap();
+        for number in 0..100 {
+            store.set(&format!("/{number}"), "a song title".repeat(100));
+        }
+        assert!(store.clear());
+        for file in std::fs::read_dir(folder.path()).unwrap() {
+            let data = std::fs::read(file.unwrap().path()).unwrap();
+            assert!(data.len() < 40_000);
+            assert!(!data.windows(12).any(|text| text == b"a song title"));
+        }
+    }
+
+    #[test]
+    fn only_a_saved_value_can_change() {
+        let (_folder, store) = open();
+        let value = || {
+            let saved = store.get("/a b").unwrap();
+            (saved.value, saved.source)
+        };
+        let source = |id: &str, fetched| {
+            let id = id.to_owned();
+            Some(Source { id, fetched })
+        };
+        let (me, you) = (source("me", 1.), source("you", 1.));
+        store.update("/a b", 1, None);
+        assert_eq!(store.get("/a b"), None);
+        store.set("/a b", 1);
+        store.update("/a b", 2, me.clone());
+        assert_eq!(value(), (json!(1), None));
+        store.update("/a b", 2, None);
+        assert_eq!(value(), (json!(2), None));
+        store.set_from("/a b", 3, me.clone());
+        for other in [you, None] {
+            store.update("/a b", 4, other);
+            assert_eq!(value(), (json!(3), me.clone()));
+        }
+        let later = source("me", 2.);
+        store.update("/a b", 5, later.clone());
+        assert_eq!(value(), (json!(5), later));
     }
 
     #[test]
@@ -361,8 +489,10 @@ pub mod tests {
             .execute_batch("DROP TABLE cache_entries")
             .unwrap();
         store.set("a", 1);
+        assert!(!store.replace("a", 1, &[]));
         store.delete("a");
-        store.clear();
+        assert!(!store.clear());
+        assert_eq!(store.cleared(), 0.);
         assert_eq!(store.get("a"), None);
         assert!(store.scan("a").is_empty());
         std::fs::write(folder.path().join("text"), "not a database file, just text").unwrap();
@@ -383,6 +513,14 @@ pub mod tests {
             let short = short_key(&key);
             prop_assert!(short.chars().count() <= MAX_KEY_LENGTH);
             prop_assert!(!short.contains([' ', '/']));
+        }
+
+        /// Whoever reads one compares it with the one in memory.
+        #[test]
+        fn times_stay_exact(fetched in 1.7e9..2e9) {
+            let source = Some(Source { id: "a".into(), fetched });
+            let (_, saved) = read(entry("a", 1, source.clone()).ok()).unwrap();
+            prop_assert_eq!(saved.source, source);
         }
     }
 }

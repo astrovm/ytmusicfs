@@ -5,7 +5,7 @@ default-members = ["."]
 
 [package]
 name = "ytmusicfs"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Mount your YouTube Music library as a folder"
@@ -25,7 +25,8 @@ nix = { version = "0.32.0", features = ["fs", "process", "signal", "user"] }
 regex = "1.13.2"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+# Times are compared after they were saved.
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 sha1 = "0.11.0"
 sha2 = "0.11.3"
 signal-hook = "0.4.6"
@@ -64,6 +65,10 @@ panic = "deny"
 todo = "deny"
 unimplemented = "deny"
 unwrap_used = "deny"
+
+# Without optimizations it needs so long to clear its buffers that the sound has holes.
+[profile.dev.package.pulseaudio]
+opt-level = 3
 
 # For cargo-mutants, which builds the program hundreds of times.
 [profile.mutants]
