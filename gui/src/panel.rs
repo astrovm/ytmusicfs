@@ -474,6 +474,12 @@ impl Panel {
             cx,
             find,
             |this, repair| match repair {
+                // It only checks songs that did not play.
+                Repair::Done(result) if result.starts_with("checked 0") => {
+                    this.say(
+                        "No broken liked songs. YTMusicFS notices one when it cannot play it.",
+                    );
+                }
                 Repair::Done(result) => this.say(format!("Nothing to change now: {result}")),
                 Repair::Asks(question) => this.repair = Some(question),
             },
@@ -1494,10 +1500,21 @@ mod tests {
                 "Button: Check liked songs",
             ],
         );
-        fake.answer("repair", "echo 'Liked songs repair: checked 0'");
-        click(cx, "Dismiss");
-        click(cx, "Check liked songs");
-        assert_shown(cx, &["Status: Nothing to change now: checked 0"]);
+        for (counts, status) in [
+            (
+                "checked 0, repaired 0",
+                "No broken liked songs. YTMusicFS notices one when it cannot play it.",
+            ),
+            (
+                "checked 1, repaired 0",
+                "Nothing to change now: checked 1, repaired 0",
+            ),
+        ] {
+            fake.answer("repair", &format!("echo 'Liked songs repair: {counts}'"));
+            click(cx, "Dismiss");
+            click(cx, "Check liked songs");
+            assert_shown(cx, &[&format!("Status: {status}")]);
+        }
     }
 
     #[gpui::test]
