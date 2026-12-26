@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+pub mod sound;
+
 /// Cookies of a browser that is logged in.
 pub const COOKIES: &str = "# Netscape HTTP Cookie File\n\n\
     .youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tsecret/sapisid\n\

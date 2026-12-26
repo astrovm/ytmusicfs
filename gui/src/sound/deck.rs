@@ -3,7 +3,8 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use symphonia::core::io::MediaSource;
 
@@ -14,6 +15,10 @@ use super::{Frame, lock, spectrum};
 
 /// How much is decoded ahead of time, in seconds.
 const AHEAD: usize = 2;
+/// After a song has waited for its sound, it goes on when this part of a second is there.
+const ENOUGH: u32 = 2;
+/// How long the sound server needs for what it has, in seconds.
+pub const LATENCY: f64 = 0.25;
 
 /// Where songs come from.
 pub trait Songs: Send + Sync {
@@ -83,8 +88,11 @@ struct Inner {
     volume: f32,
     balance: f32,
     equalizer: Equalizer,
-    /// The last frames that were played, for the picture.
-    heard: VecDeque<Frame>,
+    /// The last frames that the output took, for the picture, and when it took them.
+    taken: VecDeque<Frame>,
+    taken_at: Option<Instant>,
+    /// Tells the output that there may be new frames.
+    waker: Option<Waker>,
     closed: bool,
 }
 
@@ -95,13 +103,24 @@ pub struct Deck {
 }
 
 /// What the output has to do.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Wanted {
-    Silence,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Wanted {
+    /// When this changes, nobody wants to hear what came before.
+    pub session: u64,
+    pub action: Action,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Action {
+    /// There is nothing to play, at least for now.
+    #[default]
+    Rest,
+    /// Stops in the middle, and goes on from there later.
+    Pause,
     /// Sound with this many frames per second.
     Sound(u32),
     /// Nothing, ever again.
-    Nothing,
+    End,
 }
 
 impl Deck {
@@ -118,9 +137,18 @@ impl Deck {
         })
     }
 
+    /// Lets others look at the deck as soon as the caller has changed it.
     fn change(&self) -> MutexGuard<'_, Inner> {
+        let mut inner = lock(&self.inner);
+        self.tell(&mut inner);
+        inner
+    }
+
+    fn tell(&self, inner: &mut Inner) {
         self.changed.notify_all();
-        lock(&self.inner)
+        if let Some(waker) = inner.waker.take() {
+            waker.wake();
+        }
     }
 
     /// Plays a song from its start. Returns its number.
@@ -209,9 +237,9 @@ impl Deck {
         lock(&self.inner).status.clone()
     }
 
-    /// The last frames that were played, oldest first.
-    pub fn heard(&self) -> Vec<Frame> {
-        lock(&self.inner).heard.iter().copied().collect()
+    /// The last frames that someone could hear by now, oldest first.
+    pub fn heard(&self, now: Instant) -> Vec<Frame> {
+        lock(&self.inner).heard(now)
     }
 
     /// Stops everything for good.
@@ -231,26 +259,31 @@ impl Deck {
         let inner = lock(&self.inner);
         let same = |inner: &mut Inner| inner.wanted() == known;
         let waited = self.changed.wait_timeout_while(inner, patience, same);
-        let (mut inner, _) = waited.unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (inner, _) = waited.unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.wanted()
     }
 
-    /// Fills this with the next frames, for an output with this many per second.
-    pub fn fill(&self, frames: &mut [Frame], rate: u32) {
-        frames.fill(Frame::default());
+    /// Moves the next frames to the output, which plays this many per second. Returns how many
+    /// there were. Without any, it wakes the output when it is worth another look.
+    pub fn poll(&self, context: &Context<'_>, frames: &mut [Frame], rate: u32) -> Poll<usize> {
         let mut inner = lock(&self.inner);
-        let filled = inner.take(frames, rate);
-        let frames = &mut frames[..filled];
+        let count = inner.take(frames, rate);
+        // There may be room for the next block now, or the last song is over.
+        self.changed.notify_all();
+        if count == 0 {
+            inner.waker = Some(context.waker().clone());
+            return Poll::Pending;
+        }
+        let frames = &mut frames[..count];
         inner.equalizer.change(frames, rate);
-        inner.remember(frames);
+        inner.remember(frames, rate);
         let right = inner.volume * (1. + inner.balance).min(1.);
         let left = inner.volume * (1. - inner.balance).min(1.);
         for frame in frames {
             let [first, second] = *frame;
             *frame = [first * left, second * right].map(|sample| sample.clamp(-1., 1.));
         }
-        drop(inner);
-        self.changed.notify_all();
+        Poll::Ready(count)
     }
 
     /// Decodes this song and the ones after it, until someone plays something else.
@@ -267,9 +300,9 @@ impl Deck {
             let next = inner.next.take().filter(|_| end == End::Finished);
             let Some(next) = next else {
                 inner.end = Some((turn, end));
+                inner.status.waits = false;
                 inner.finish();
-                drop(inner);
-                self.changed.notify_all();
+                self.tell(&mut inner);
                 return;
             };
             (turn, song) = next;
@@ -298,11 +331,11 @@ impl Deck {
         let mut inner = room.unwrap_or_else(std::sync::PoisonError::into_inner);
         let is_needed = inner.session == session;
         if is_needed {
+            let enough = (block.rate / ENOUGH) as usize;
             inner.queue.push_back(Queued { turn, block });
-            inner.status.waits = false;
+            inner.status.waits &= inner.queued() < enough;
+            self.tell(&mut inner);
         }
-        drop(inner);
-        self.changed.notify_all();
         is_needed
     }
 }
@@ -313,30 +346,37 @@ impl Inner {
         self.queue.clear();
         self.played = 0;
         self.end = None;
-        self.heard.clear();
+        self.taken.clear();
+    }
+
+    /// How many frames are ready.
+    fn queued(&self) -> usize {
+        let blocks = self.queue.iter().map(|queued| queued.block.frames.len());
+        blocks.sum::<usize>() - self.played
     }
 
     fn is_full(&self) -> bool {
-        let first = self.queue.front().map_or(0, |queued| queued.block.rate);
-        let frames: usize = self
-            .queue
-            .iter()
-            .map(|queued| queued.block.frames.len())
-            .sum();
-        !self.queue.is_empty() && frames >= AHEAD * first as usize
+        let first = self.queue.front();
+        first.is_some_and(|first| self.queued() >= AHEAD * first.block.rate as usize)
     }
 
-    fn wanted(&mut self) -> Wanted {
-        match (self.closed, self.status.state, self.queue.front()) {
-            (true, ..) => Wanted::Nothing,
-            (_, State::Playing, Some(queued)) => Wanted::Sound(queued.block.rate),
-            _ => Wanted::Silence,
+    fn wanted(&self) -> Wanted {
+        let next = self.queue.front().filter(|_| !self.status.waits);
+        let action = match (self.closed, self.status.state, next) {
+            (true, ..) => Action::End,
+            (_, State::Paused, _) => Action::Pause,
+            (_, State::Playing, Some(queued)) => Action::Sound(queued.block.rate),
+            _ => Action::Rest,
+        };
+        Wanted {
+            session: self.session,
+            action,
         }
     }
 
     /// Moves frames out of the queue. Returns how many there were.
     fn take(&mut self, frames: &mut [Frame], rate: u32) -> usize {
-        if self.status.state != State::Playing {
+        if self.status.state != State::Playing || self.status.waits {
             return 0;
         }
         let mut filled = 0;
@@ -383,11 +423,31 @@ impl Inner {
         }
     }
 
-    fn remember(&mut self, frames: &[Frame]) {
-        self.heard.extend(frames);
-        let old = self.heard.len().saturating_sub(spectrum::FRAMES);
-        self.heard.drain(..old);
+    fn remember(&mut self, frames: &[Frame], rate: u32) {
+        self.taken.extend(frames);
+        self.taken_at = Some(Instant::now());
+        let needed = spectrum::FRAMES + delay(rate, 0.);
+        let old = self.taken.len().saturating_sub(needed);
+        self.taken.drain(..old);
     }
+
+    fn heard(&self, now: Instant) -> Vec<Frame> {
+        let since = self
+            .taken_at
+            .map(|then| now.saturating_duration_since(then));
+        let since = since.unwrap_or_default().as_secs_f64();
+        let end = self
+            .taken
+            .len()
+            .saturating_sub(delay(self.status.rate, since));
+        let start = end.saturating_sub(spectrum::FRAMES);
+        self.taken.range(start..end).copied().collect()
+    }
+}
+
+/// How many of the frames that the output took this many seconds ago are still not heard.
+fn delay(rate: u32, seconds: f64) -> usize {
+    ((LATENCY - seconds).max(0.) * f64::from(rate)) as usize
 }
 
 /// How many bits these blocks need for each second, in thousands.
@@ -441,6 +501,20 @@ pub mod tests {
         Deck::new(Arc::new(Shelf::default()))
     }
 
+    /// What the output does. Returns how many frames there were.
+    fn fill(deck: &Deck, frames: &mut [Frame], rate: u32) -> usize {
+        let context = Context::from_waker(Waker::noop());
+        match deck.poll(&context, frames, rate) {
+            Poll::Ready(count) => count,
+            Poll::Pending => 0,
+        }
+    }
+
+    /// The last frames that the output took, as soon as they are heard.
+    fn heard(deck: &Deck) -> Vec<Frame> {
+        deck.heard(Instant::now() + Duration::from_secs(1))
+    }
+
     /// Waits for sound and takes this many seconds of it.
     fn hear(deck: &Deck, seconds: f64, rate: u32) -> Vec<Frame> {
         let mut heard = Vec::new();
@@ -448,7 +522,8 @@ pub mod tests {
         while heard.len() < count {
             let mut frames = vec![[9.; 2]; 441.min(count - heard.len())];
             eventually("sound", || lock(&deck.inner).has(frames.len()));
-            deck.fill(&mut frames, rate);
+            let filled = fill(deck, &mut frames, rate);
+            frames[filled..].fill([0.; 2]);
             heard.extend(frames);
         }
         heard
@@ -457,13 +532,8 @@ pub mod tests {
     impl Inner {
         /// Whether this many frames are there, or no more will come.
         fn has(&self, count: usize) -> bool {
-            let queued: usize = self
-                .queue
-                .iter()
-                .map(|queued| queued.block.frames.len())
-                .sum();
             let is_moving = self.status.state == State::Playing && self.end.is_none();
-            !is_moving || queued >= self.played + count
+            !is_moving || (self.queued() >= count && !self.status.waits)
         }
     }
 
@@ -488,8 +558,8 @@ pub mod tests {
         assert!((status.seconds - 1.).abs() < 0.03, "{status:?}");
         assert_eq!((status.rate, status.channels), (44_100, 2));
         assert!((60..140).contains(&status.kilobits), "{status:?}");
-        assert_eq!(deck.heard().len(), spectrum::FRAMES);
-        assert_eq!(deck.heard(), frames[44_100 - spectrum::FRAMES..]);
+        assert_eq!(heard(&deck).len(), spectrum::FRAMES);
+        assert_eq!(heard(&deck), frames[44_100 - spectrum::FRAMES..]);
 
         hear(&deck, 2.5, 44_100);
         let status = deck.status();
@@ -534,12 +604,15 @@ pub mod tests {
         let deck = deck();
         deck.play(&song("tone"));
         let next = deck.set_next(Some(song("mono")));
-        let sound = |rate| deck.wait_for_change(Wanted::Sound(rate), Duration::ZERO);
-        eventually("sound", || sound(0) == Wanted::Sound(44_100));
+        let action = || {
+            deck.wait_for_change(Wanted::default(), Duration::ZERO)
+                .action
+        };
+        eventually("sound", || action() == Action::Sound(44_100));
         eventually("the second song", || {
             let mut frames = [[0.; 2]; 441];
-            deck.fill(&mut frames, 44_100);
-            sound(0) == Wanted::Sound(48_000)
+            fill(&deck, &mut frames, 44_100);
+            action() == Action::Sound(48_000)
         });
         assert_eq!(hear(&deck, 0.1, 44_100), vec![[0.; 2]; 4410]);
         assert_ne!(deck.status().turn, next);
@@ -586,7 +659,7 @@ pub mod tests {
             ..Status::default()
         };
         assert_eq!(deck.status(), stopped);
-        assert!(deck.heard().is_empty());
+        assert!(heard(&deck).is_empty());
         for change in [Deck::pause, Deck::resume] {
             change(&deck);
             assert_eq!(deck.status(), stopped);
@@ -624,9 +697,7 @@ pub mod tests {
         let deck = Deck::new(Arc::clone(&shelf) as Arc<dyn Songs>);
         deck.play(&song("missing"));
         assert!(deck.status().waits);
-        let mut frames = [[9.; 2]; 100];
-        deck.fill(&mut frames, 44_100);
-        assert_eq!(frames, [[0.; 2]; 100]);
+        assert_eq!(fill(&deck, &mut [[9.; 2]; 100], 44_100), 0);
         assert!(deck.status().waits);
         assert_eq!(deck.status().state, State::Playing);
         let turn = deck.play(&song("tone"));
@@ -639,14 +710,7 @@ pub mod tests {
     fn only_a_part_is_decoded_ahead_of_time() {
         let deck = deck();
         deck.play(&song("tone"));
-        let queued = || -> usize {
-            let inner = lock(&deck.inner);
-            inner
-                .queue
-                .iter()
-                .map(|queued| queued.block.frames.len())
-                .sum()
-        };
+        let queued = || lock(&deck.inner).queued();
         eventually("a full queue", || queued() >= 88_200);
         std::thread::sleep(Duration::from_millis(20));
         assert!(queued() < 88_200 + 1024);
@@ -677,7 +741,7 @@ pub mod tests {
                 );
             }
             // The picture does not depend on the volume.
-            assert!(loudest(&deck.heard(), 0) > 0.4);
+            assert!(loudest(&heard(&deck), 0) > 0.4);
         }
         deck.set_volume(1., 0.);
         let loud = Sliders {
@@ -687,28 +751,150 @@ pub mod tests {
         deck.set_equalizer(true, loud);
         let frames = hear(&deck, 0.2, 44_100);
         assert_eq!(loudest(&frames, 0), 1.);
-        assert!(loudest(&deck.heard(), 0) > 1.5);
+        assert!(loudest(&heard(&deck), 0) > 1.5);
     }
 
     #[test]
     fn the_output_knows_what_to_do() {
         let deck = deck();
-        let now = |known| deck.wait_for_change(known, Duration::ZERO);
-        assert_eq!(now(Wanted::Silence), Wanted::Silence);
-        deck.play(&song("tone"));
         let long = Duration::from_secs(20);
-        assert_eq!(
-            deck.wait_for_change(Wanted::Silence, long),
-            Wanted::Sound(44_100)
-        );
+        let start = Wanted::default();
+        assert_eq!(deck.wait_for_change(start, Duration::ZERO), start);
+        deck.play(&song("tone"));
+        eventually("a full queue", || lock(&deck.inner).is_full());
+        let sound = deck.wait_for_change(start, long);
+        assert_eq!(sound.action, Action::Sound(44_100));
         deck.pause();
-        assert_eq!(now(Wanted::Sound(44_100)), Wanted::Silence);
+        let pause = deck.wait_for_change(sound, long);
+        assert_eq!(
+            (pause.session, pause.action),
+            (sound.session, Action::Pause)
+        );
         deck.resume();
-        assert_eq!(now(Wanted::Silence), Wanted::Sound(44_100));
+        assert_eq!(deck.wait_for_change(pause, long), sound);
+        // Another place in the song makes what the output has useless.
+        deck.seek(1.);
+        assert_ne!(deck.wait_for_change(sound, long).session, sound.session);
+        // The end does not.
+        eventually("sound", || !deck.status().waits);
+        let sound = deck.wait_for_change(sound, long);
+        hear(&deck, 2.5, 44_100);
+        let rest = deck.wait_for_change(sound, long);
+        assert_eq!((rest.session, rest.action), (sound.session, Action::Rest));
         deck.fail("Too quiet".into());
         assert_eq!(deck.status().end, Some(End::NoSound("Too quiet".into())));
-        assert_eq!(now(Wanted::Sound(44_100)), Wanted::Silence);
+        let stopped = deck.wait_for_change(rest, long);
+        assert_ne!(stopped.session, rest.session);
+        assert_eq!(stopped.action, Action::Rest);
         deck.close();
-        assert_eq!(deck.wait_for_change(Wanted::Silence, long), Wanted::Nothing);
+        assert_eq!(deck.wait_for_change(stopped, long).action, Action::End);
+    }
+
+    #[test]
+    fn someone_who_waits_sees_every_change_at_once() {
+        let deck = deck();
+        deck.play(&song("tone"));
+        eventually("sound", || !deck.status().waits);
+        std::thread::scope(|scope| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let watched = &deck;
+            scope.spawn(move || {
+                let mut known = Wanted::default();
+                while known.action != Action::End {
+                    known = watched.wait_for_change(known, Duration::from_secs(60));
+                    sender.send(known.action).unwrap();
+                }
+            });
+            let next = || receiver.recv_timeout(Duration::from_secs(20));
+            assert_eq!(next(), Ok(Action::Sound(44_100)));
+            for _ in 0..500 {
+                deck.pause();
+                assert_eq!(next(), Ok(Action::Pause));
+                deck.resume();
+                assert_eq!(next(), Ok(Action::Sound(44_100)));
+            }
+            deck.close();
+            // Stopping and closing may be seen as one change.
+            assert!(receiver.iter().any(|action| action == Action::End));
+        });
+    }
+
+    #[test]
+    fn the_output_is_woken_when_there_is_sound_again() {
+        struct Bell(AtomicBool);
+        impl std::task::Wake for Bell {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let bell = Arc::new(Bell(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&bell));
+        let deck = deck();
+        let poll = || {
+            let context = Context::from_waker(&waker);
+            deck.poll(&context, &mut [[0.; 2]; 100], 44_100)
+        };
+        assert_eq!(poll(), Poll::Pending);
+        assert!(!bell.0.load(Ordering::Relaxed));
+        deck.play(&song("tone"));
+        eventually("sound", || {
+            let is_woken = bell.0.swap(false, Ordering::Relaxed);
+            is_woken && poll() == Poll::Ready(100)
+        });
+        deck.pause();
+        assert_eq!(poll(), Poll::Pending);
+        deck.resume();
+        assert!(bell.0.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn the_picture_shows_what_is_heard_now() {
+        let mut inner = Inner::default();
+        assert!(inner.heard(Instant::now()).is_empty());
+        inner.status.rate = 1000;
+        let frames: Vec<_> = (0..3000).map(|number| [number as f32; 2]).collect();
+        inner.remember(&frames, 1000);
+        let then = inner.taken_at.unwrap();
+        for (milliseconds, last) in [(0, 2749.), (50, 2799.), (250, 2999.), (900, 2999.)] {
+            let heard = inner.heard(then + Duration::from_millis(milliseconds));
+            assert_eq!(heard.len(), spectrum::FRAMES);
+            assert!(
+                (heard.last().unwrap()[0] - last).abs() < 2.,
+                "{milliseconds}"
+            );
+        }
+        inner.remember(&frames[..10], 1000);
+        assert_eq!(inner.taken.len(), spectrum::FRAMES + 250);
+    }
+
+    #[test]
+    fn a_song_that_ran_dry_waits_for_enough() {
+        let mut inner = Inner::default();
+        inner.status.state = State::Playing;
+        let block = |count| Block {
+            seconds: 0.,
+            frames: vec![[0.5; 2]; count],
+            rate: 1000,
+            channels: 2,
+            bytes: 1,
+        };
+        inner.queue.push_back(Queued {
+            turn: 1,
+            block: block(100),
+        });
+        let mut frames = [[0.; 2]; 80];
+        assert_eq!(inner.take(&mut frames, 1000), 80);
+        assert_eq!((inner.queued(), inner.status.waits), (20, false));
+        assert_eq!(inner.take(&mut frames, 1000), 20);
+        assert!(inner.status.waits);
+
+        let deck = deck();
+        *lock(&deck.inner) = inner;
+        let waits = || lock(&deck.inner).status.waits;
+        for (count, still_waits) in [(400, true), (99, true), (1, false)] {
+            assert!(deck.queue(0, 1, block(count)));
+            assert_eq!(waits(), still_waits, "{count}");
+        }
+        assert!(!deck.queue(1, 1, block(1)));
     }
 }

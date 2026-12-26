@@ -12,11 +12,11 @@ mod view;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AppContext as _, Bounds, ClipboardItem, Context, FocusHandle, PathPromptOptions, Pixels, Size,
-    Task, Window, WindowHandle, point, px, size,
+    Task, Window, WindowHandle,
 };
 
 use crate::backend::Backend;
@@ -27,7 +27,7 @@ use crate::sound::deck::{Deck, End, State, Status};
 use crate::sound::equalizer::{self, Sliders};
 use crate::sound::music::{Music, Song};
 use crate::sound::spectrum::{self, Bar, Spectrum};
-use controls::{Act, Menu, PANES, Page, Pane, is_shown};
+use controls::{Act, Menu, Page, Pane, is_shown};
 use list::List;
 use menu::Found;
 use settings::{Picture, Settings};
@@ -165,13 +165,12 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut settings = Settings::load(&services.places.settings);
-        settings.is_double.get_or_insert_with(|| {
-            // Both windows below each other have to fit on the screen.
-            let screen = window.display(cx).map(|display| display.bounds().size);
-            screen.is_none_or(|screen| screen.height > px(900.))
-        });
+    pub fn new(
+        services: Services,
+        mut settings: Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut list = List::default();
         list.add(std::mem::take(&mut settings.songs));
         let current = settings.current.take();
@@ -197,7 +196,7 @@ impl Player {
                 cx.background_executor().timer(wait).await;
             }
         });
-        let this = Self {
+        let mut this = Self {
             services,
             saved: settings.clone(),
             settings,
@@ -220,7 +219,7 @@ impl Player {
             menu: None,
             menus: 0,
             shown: Default::default(),
-            size: Size::default(),
+            size: window.viewport_size(),
             focus,
             finder: Side::default(),
             panel: Side::default(),
@@ -228,6 +227,7 @@ impl Player {
         };
         this.set_volume();
         this.set_equalizer();
+        this.show_current();
         this
     }
 
@@ -243,47 +243,14 @@ impl Player {
         cx.background_spawn(async move { backend.report().map(|_| ()) })
     }
 
-    /// How large a pixel of the skin is.
-    fn zoom(&self) -> f32 {
-        if self.settings.is_double == Some(false) {
-            1.
-        } else {
-            2.
-        }
-    }
-
-    /// Where the visible windows are.
-    fn places(&self) -> impl Iterator<Item = (Pane, Bounds<Pixels>)> {
-        let zoom = self.zoom();
-        let shown = PANES
-            .into_iter()
-            .filter(|pane| is_shown(*pane, &self.settings));
-        shown.scan(0., move |top, pane| {
-            let (width, height) = controls::size(pane, &self.settings);
-            let place = Bounds::new(
-                point(px(0.), px(*top)),
-                size(px(width as f32 * zoom), px(height as f32 * zoom)),
-            );
-            *top += height as f32 * zoom;
-            Some((pane, place))
-        })
-    }
-
-    /// The size of all windows together.
-    #[must_use]
-    pub fn whole(&self) -> Size<Pixels> {
-        self.places().fold(Size::default(), |whole, (_, place)| {
-            size(whole.width.max(place.size.width), place.bottom())
-        })
-    }
-
     /// Makes the real window as large as those in it.
     fn fit(&mut self, window: &mut Window) {
-        let whole = self.whole();
+        let whole = controls::whole(&self.settings);
         if self.size != whole {
             self.size = whole;
             window.resize(whole);
-            let places: Vec<_> = self.places().map(|(_, place)| place).collect();
+            let places = controls::places(&self.settings).map(|(_, place)| place);
+            let places: Vec<_> = places.collect();
             window.set_input_region(Some(&places));
         }
     }
@@ -319,7 +286,7 @@ impl Player {
 
     /// Prepares the picture on the left.
     fn look(&mut self) {
-        let heard = self.services.deck.heard();
+        let heard = self.services.deck.heard(Instant::now());
         let count = if self.settings.has_thin_bars {
             draw::COLUMNS
         } else {

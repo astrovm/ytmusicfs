@@ -706,8 +706,18 @@ fn saved_browser(config: &Config) -> Result<String> {
         .context("Missing browser setting. Run: ytmusicfs config set browser brave")
 }
 
+/// The browser that was chosen, or the first one that someone has used. It is also the first one
+/// in the window.
+fn likely_browser(host: &Host, config: &Config) -> Result<String> {
+    saved_browser(config).or_else(|error| {
+        let found = browsers::installed(&host.home);
+        let first = found.first().and_then(|browser| browser["value"].as_str());
+        first.map(str::to_owned).ok_or(error)
+    })
+}
+
 fn play(host: &Host, config: &Config, terminal: &mut Terminal) -> Result<u8> {
-    let core = host.core(config, &saved_browser(config)?)?;
+    let core = host.core(config, &likely_browser(host, config)?)?;
     let _signals = SignalWatch::start(&core)?;
     core.update_tools();
     player::serve(&core, terminal.input, terminal.output);

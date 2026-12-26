@@ -128,6 +128,13 @@ impl Settings {
         settings
     }
 
+    /// Chooses the size, unless someone did it before. Everything has to fit on the screen.
+    pub fn fit(&mut self, screen_height: f32) {
+        // Without a choice, the size is that of the double one.
+        let height = f32::from(super::controls::whole(self).height);
+        self.is_double.get_or_insert(height <= screen_height);
+    }
+
     /// Replaces the file. It is complete at any time.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let folder = path.parent().unwrap_or(Path::new("."));

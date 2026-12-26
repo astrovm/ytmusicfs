@@ -65,6 +65,10 @@ todo = "deny"
 unimplemented = "deny"
 unwrap_used = "deny"
 
+# Without optimizations it needs so long to clear its buffers that the sound has holes.
+[profile.dev.package.pulseaudio]
+opt-level = 3
+
 # For cargo-mutants, which builds the program hundreds of times.
 [profile.mutants]
 inherits = "test"

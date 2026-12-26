@@ -9,13 +9,14 @@ use std::time::Duration;
 use gpui::{
     App, AppContext as _, AsyncApp, Bounds, Entity, GraphicalEnvironment, Pixels, QuitMode, Size,
     Task, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
-    WindowHandle, WindowOptions, WindowingRequest, px, size,
+    WindowHandle, WindowOptions, WindowingRequest, px,
 };
 
 use crate::backend::Backend;
 use crate::finder::Finder;
 use crate::panel::{self, Panel};
-use crate::player::controls::{Page, SIZE};
+use crate::player::controls::{self, Page};
+use crate::player::settings::Settings;
 use crate::player::{Places, Player, Services};
 use crate::sound::deck::Deck;
 use crate::sound::music::Music;
@@ -51,13 +52,12 @@ fn options(title: &str, usual: Size<Pixels>, screen: Bounds<Pixels>) -> WindowOp
 }
 
 /// The player draws everything itself, up to its edges.
-fn player_options(screen: Bounds<Pixels>) -> WindowOptions {
-    let usual = size(px(SIZE.0 as f32 * 2.), px(SIZE.1 as f32 * 2.));
+fn player_options(settings: &Settings, screen: Bounds<Pixels>) -> WindowOptions {
     WindowOptions {
         window_min_size: None,
         window_decorations: Some(WindowDecorations::Client),
         window_background: WindowBackgroundAppearance::Transparent,
-        ..options("YTMusicFS", usual, screen)
+        ..options("YTMusicFS", controls::whole(settings), screen)
     }
 }
 
@@ -110,9 +110,12 @@ async fn open(cx: &mut AsyncApp, services: Services) -> anyhow::Result<WindowHan
     cx.update(|cx| cx.request_windowing(display)).await?;
     let window = cx.update(|cx| {
         panel::setup(cx);
-        let options = player_options(Bounds::maximized(None, cx));
-        cx.open_window(options, |window, cx| {
-            let player = cx.new(|cx| Player::new(services, window, cx));
+        let screen = Bounds::maximized(None, cx);
+        let mut settings = Settings::load(&services.places.settings);
+        settings.fit(f32::from(screen.size.height));
+        let options = player_options(&settings, screen);
+        cx.open_window(options, move |window, cx| {
+            let player = cx.new(|cx| Player::new(services, settings, window, cx));
             let closing = player.clone();
             window.on_window_should_close(cx, move |_, cx| {
                 closing.update(cx, |player, _| player.save());

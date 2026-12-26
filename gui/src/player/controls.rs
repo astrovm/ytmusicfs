@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use gpui::Role;
+use gpui::{Bounds, Pixels, Role, point, px};
 
 use super::list::Order;
 use super::settings::{BarStyle, Picture, Settings, WaveStyle};
@@ -253,6 +253,39 @@ pub fn size(pane: Pane, settings: &Settings) -> (i32, i32) {
     };
     let is_shaded = is_shaded(pane, settings);
     (width, if is_shaded { TITLE } else { height })
+}
+
+/// How large a pixel of the skin is.
+#[must_use]
+pub fn zoom(settings: &Settings) -> f32 {
+    if settings.is_double == Some(false) {
+        1.
+    } else {
+        2.
+    }
+}
+
+/// Where the visible windows are in the real one.
+pub fn places(settings: &Settings) -> impl Iterator<Item = (Pane, Bounds<Pixels>)> {
+    let zoom = zoom(settings);
+    let shown = PANES.into_iter().filter(|pane| is_shown(*pane, settings));
+    shown.scan(0., move |top, pane| {
+        let (width, height) = size(pane, settings);
+        let place = Bounds::new(
+            point(px(0.), px(*top)),
+            gpui::size(px(width as f32 * zoom), px(height as f32 * zoom)),
+        );
+        *top += height as f32 * zoom;
+        Some((pane, place))
+    })
+}
+
+/// The size of all visible windows together.
+#[must_use]
+pub fn whole(settings: &Settings) -> gpui::Size<Pixels> {
+    places(settings).fold(gpui::Size::default(), |whole, (_, place)| {
+        gpui::size(whole.width.max(place.size.width), place.bottom())
+    })
 }
 
 /// Where the songs of the playlist are.

@@ -83,8 +83,8 @@ fn hsla([blue, green, red, opacity]: Color) -> Hsla {
 impl Player {
     /// The part of the real window where this part of a skin is.
     fn area(&self, pane: Pane, place: Rect) -> Bounds<Pixels> {
-        let zoom = self.zoom();
-        let mut places = self.places();
+        let zoom = controls::zoom(&self.settings);
+        let mut places = controls::places(&self.settings);
         let top = places
             .find(|shown| shown.0 == pane)
             .map_or(px(0.), |shown| shown.1.top());
@@ -100,7 +100,8 @@ impl Player {
     /// The pixel of a window at this position, which can be outside of it.
     fn pixel(&self, pane: Pane, position: Point<Pixels>) -> (i32, i32) {
         let corner = self.area(pane, Rect::default()).origin;
-        let pixel = |length: Pixels| (f32::from(length) / self.zoom()).floor() as i32;
+        let pixel =
+            |length: Pixels| (f32::from(length) / controls::zoom(&self.settings)).floor() as i32;
         (pixel(position.x - corner.x), pixel(position.y - corner.y))
     }
 
@@ -112,9 +113,8 @@ impl Player {
         // Otherwise the keyboard would press what the pointer pressed.
         self.focus.focus(window, cx);
         cx.notify();
-        let hit = self
-            .places()
-            .find(|(_, place)| place.contains(&event.position));
+        let hit =
+            controls::places(&self.settings).find(|(_, place)| place.contains(&event.position));
         let Some((pane, _)) = hit else {
             return;
         };
@@ -278,9 +278,8 @@ impl Player {
     }
 
     fn wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let hit = self
-            .places()
-            .find(|(_, place)| place.contains(&event.position));
+        let hit =
+            controls::places(&self.settings).find(|(_, place)| place.contains(&event.position));
         let Some((pane, _)) = hit else {
             return;
         };
@@ -601,7 +600,7 @@ impl Player {
             first_row: self.first_row,
         };
         let canvas = draw::draw(pane, &scene);
-        let scale = self.zoom() * window.scale_factor();
+        let scale = controls::zoom(&self.settings) * window.scale_factor();
         self.shown[pane as usize].update(canvas, scale, window)
     }
 
@@ -614,7 +613,7 @@ impl Player {
         color: Color,
     ) -> gpui::Div {
         let area = self.area(pane, place);
-        let zoom = self.zoom();
+        let zoom = controls::zoom(&self.settings);
         div()
             .absolute()
             .left(area.left())
@@ -902,7 +901,7 @@ fn act(name: &str, active: Pane) -> Option<Act> {
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_client_inset(px(0.));
-        let places: Vec<_> = self.places().collect();
+        let places: Vec<_> = controls::places(&self.settings).collect();
         let images: Vec<_> = places
             .iter()
             .map(|(pane, place)| (self.draw(*pane, window), *place))
