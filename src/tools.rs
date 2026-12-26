@@ -23,8 +23,9 @@ const CHECKSUM_LENGTH: usize = 64;
 const LIST_LIMIT: u64 = 1024 * 1024;
 /// How long after its last use a file that nobody needs any more is deleted.
 const LEFTOVER: Duration = Duration::from_secs(24 * 60 * 60);
-/// How long a program may be busy because another process is just being started.
-const BUSY_PATIENCE: Duration = Duration::from_secs(2);
+/// How often to try a program that is busy because another process is just being started. That
+/// takes 10 milliseconds each time.
+const BUSY_RETRIES: usize = 200;
 
 /// A program and the file of its newest release that has it.
 struct Tool {
@@ -172,7 +173,7 @@ impl Tools {
         let pending = file.into_temp_path();
         std::fs::set_permissions(&pending, PermissionsExt::from_mode(0o755))?;
         // One that does not work here must not replace one that does.
-        let version = version(&pending, BUSY_PATIENCE)?;
+        let version = version(&pending, BUSY_RETRIES)?;
         let (link, current) = self.places(tool, expected);
         let previous = std::fs::read_link(&link);
         pending.persist(self.folder.join(&current))?;
@@ -267,24 +268,20 @@ fn save(from: &mut dyn Read, to: &mut dyn Write, wanted: &dyn Fn() -> bool) -> R
 }
 
 /// Asks a program for its version, which also shows that it works on this computer.
-fn version(program: &TempPath, patience: Duration) -> Result<String> {
-    let start = std::time::Instant::now();
-    let output = loop {
-        let output = Command::new(program)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .output();
-        match output {
-            // A process that another thread is just starting still has our file open.
-            Err(error)
-                if error.kind() == io::ErrorKind::ExecutableFileBusy
-                    && is_within(start.elapsed(), patience) =>
-            {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            output => break output.context("It does not run on this computer")?,
+fn version(program: &TempPath, retries: usize) -> Result<String> {
+    let mut command = Command::new(program);
+    command.arg("--version").stdin(Stdio::null());
+    let mut output = command.output();
+    for _ in 0..retries {
+        // A process that another thread is just starting still has our file open.
+        let is_busy = |error: &io::Error| error.kind() == io::ErrorKind::ExecutableFileBusy;
+        if !output.as_ref().is_err_and(is_busy) {
+            break;
         }
-    };
+        std::thread::sleep(Duration::from_millis(10));
+        output = command.output();
+    }
+    let output = output.context("It does not run on this computer")?;
     if !output.status.success() {
         bail!("It does not run on this computer ({})", output.status);
     }
@@ -658,13 +655,13 @@ pub mod tests {
         // The kernel does not run a file that someone can still write to.
         let program = file.into_temp_path();
         let writer = std::fs::File::options().write(true).open(&program).unwrap();
-        let error = version(&program, Duration::ZERO).unwrap_err();
+        let error = version(&program, 0).unwrap_err();
         assert!(format!("{error:#}").contains("Text file busy"), "{error:#}");
         let closes = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
             drop(writer);
         });
-        assert_eq!(version(&program, BUSY_PATIENCE).unwrap(), "2026.12.12");
+        assert_eq!(version(&program, BUSY_RETRIES).unwrap(), "2026.12.12");
         closes.join().unwrap();
     }
 }
