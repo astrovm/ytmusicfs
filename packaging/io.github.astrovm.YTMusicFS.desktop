@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=YTMusicFS
+Comment=Your YouTube Music library as a folder
+Exec=ytmusicfs-gui
+Icon=io.github.astrovm.YTMusicFS
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=music;youtube;mount;fuse;
+StartupWMClass=io.github.astrovm.YTMusicFS

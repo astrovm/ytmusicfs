@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Tries the packages in build/packages as someone who downloaded them would, in empty home
+# folders and on virtual screens.
+# Usage: scripts/tests/packages.sh archive|appimage|flatpak
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+arch=$(uname -m)
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+packages=$PWD/build/packages
+id=io.github.astrovm.YTMusicFS
+oldest=docker.io/library/ubuntu:22.04
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+mkdir "$scratch/home"
+
+fail() {
+    echo "$1" >&2
+    exit 1
+}
+
+# Runs a program without anything from this session.
+clean() {
+    env -i HOME="$scratch/home" PATH="$PATH" "$@"
+}
+
+is_ready() {
+    grep -qx 'ytmusicfs-gui: ready' "$1" || { cat "$1" >&2; fail 'The window did not open.'; }
+}
+
+case "${1:-}" in
+    archive)
+        folder=ytmusicfs-v$version-linux-$arch
+        tar -C "$scratch" -xzf "$packages/$folder.tar.gz"
+        program=$scratch/$folder/ytmusicfs
+        [[ $(clean "$program" --version) == "YTMusicFS $version" ]]
+        # It needs nothing from the system, also not its C library.
+        for system in "$oldest" docker.io/library/alpine:3; do
+            podman run --rm --volume "$program:/ytmusicfs:ro" "$system" /ytmusicfs status |
+                grep -qx "Version: $version" || fail "It does not start on $system."
+        done
+        ;;
+    appimage)
+        # A name in small letters once looked like a mount of its own.
+        image=$scratch/ytmusicfs.AppImage
+        cp "$packages/YTMusicFS-v$version-$arch.AppImage" "$image"
+        [[ $(clean "$image" --version) == "YTMusicFS $version" ]]
+        clean "$image" status | grep -qx 'Active mount: none' || fail 'It sees its own mount.'
+        clean xvfb-run --auto-servernum "$image" --smoke-test >"$scratch/log" 2>&1 || true
+        is_ready "$scratch/log"
+        # Only what every desktop has, on the oldest system it is for.
+        podman run --rm --env APPIMAGE_EXTRACT_AND_RUN=1 --env DEBIAN_FRONTEND=noninteractive \
+            --volume "$image:/ytmusicfs.AppImage:ro" "$oldest" sh -euc '
+                apt-get update >/dev/null
+                apt-get install -y --no-install-recommends libegl1 libfontconfig1 libfreetype6 \
+                    libgl1-mesa-dri libxcb1 mesa-vulkan-drivers xvfb xauth fonts-dejavu-core >/dev/null
+                xvfb-run --auto-servernum /ytmusicfs.AppImage --smoke-test
+            ' >"$scratch/log" 2>&1 || true
+        is_ready "$scratch/log"
+        ;;
+    flatpak)
+        # An own installation, so that this leaves nothing behind.
+        export FLATPAK_USER_DIR=$scratch/flatpak
+        flatpak install --user -y --noninteractive --no-deps \
+            "$packages/YTMusicFS-v$version-$arch.flatpak" >/dev/null
+        # The window asks the command outside the sandbox, through the session bus.
+        dbus-run-session -- xvfb-run --auto-servernum \
+            flatpak run --user "$id" --smoke-test >"$scratch/log" 2>&1 || true
+        is_ready "$scratch/log"
+        ;;
+    *)
+        echo 'Usage: scripts/tests/packages.sh archive|appimage|flatpak' >&2
+        exit 2
+        ;;
+esac
+echo "The $1 works."
