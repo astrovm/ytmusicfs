@@ -639,10 +639,12 @@ impl Core {
     /// Forgets the library when a mount has deleted what was saved.
     pub fn notice_clear(&self) {
         let cleared = self.store.cleared();
-        let known = std::mem::replace(&mut *lock(&self.cleared), cleared);
-        if cleared > known {
+        // Whoever asks at the same time waits.
+        let mut known = lock(&self.cleared);
+        if cleared > *known {
             self.audio.reload();
             self.library.reload();
+            *known = cleared;
         }
     }
 
@@ -974,6 +976,11 @@ pub mod tests {
     impl Setup {
         pub fn trigger(&self, trigger: Trigger) {
             std::fs::write(self.folder.path().join(trigger.file_name()), "").unwrap();
+        }
+
+        /// Whether the song is on disk, whatever this process knows.
+        pub fn has_file(&self, id: &str) -> bool {
+            self.folder.path().join(format!("audio/{id}.m4a")).exists()
         }
 
         pub fn is_downloaded(&self, id: &str) -> bool {

@@ -153,6 +153,8 @@ pub struct Library {
     pause: Duration,
     state: Mutex<State>,
     fetched: Condvar,
+    /// Held while a list is read, changed and saved.
+    changing: Mutex<()>,
 }
 
 impl Listing {
@@ -203,6 +205,7 @@ impl Library {
             pause,
             state: Mutex::default(),
             fetched: Condvar::new(),
+            changing: Mutex::default(),
         };
         library.reload();
         library
@@ -401,6 +404,7 @@ impl Library {
         };
         let ids = playlist.entries.iter().map(|entry| entry.id.clone());
         let ids: HashSet<_> = ids.collect();
+        let _changing = lock(&self.changing);
         let known = self.peek(&folder.path).unwrap_or_default();
         let Some(mut tracks) = merge(&playlist, &known.tracks) else {
             warn!(
@@ -705,21 +709,26 @@ impl Library {
 
     /// Puts replacements into a list that is known, and leaves out what nobody wants to keep.
     fn update_tracks(&self, path: &str, keep: impl Fn(&Track) -> bool) {
+        let _changing = lock(&self.changing);
         let Some(mut known) = self.peek(path) else {
             return;
         };
+        let saved = self.saved(path);
+        let is_saved = saved.is_some();
         // Another process can have changed the list, or saved a newer one.
-        if let Some((tracks, time, fetched)) = self.saved(path)
+        if let Some((tracks, time, fetched)) = saved
             && fetched >= known.fetched
         {
             known = Arc::new(Listing::new(tracks, time, fetched));
         }
         let mut tracks = self.with_replacements(known.tracks.clone());
         tracks.retain(keep);
-        if tracks == known.tracks {
-            self.remember(path, &known);
-        } else {
+        if is_saved && tracks != known.tracks {
             self.save(path, tracks, known.fetched);
+        } else {
+            // Without a saved list, someone has just deleted it because it is old.
+            let listing = Listing::new(tracks, known.time, known.fetched);
+            self.remember(path, &Arc::new(listing));
         }
     }
 }
@@ -972,30 +981,65 @@ mod tests {
     }
 
     #[test]
-    fn a_change_works_when_the_disk_has_less() {
-        for is_gone in [true, false] {
-            let setup = setup();
-            setup.library.set_folders(vec![mix()]);
-            setup.youtube.set_playlist("PL1", &[ONE]);
-            setup.library.refresh(&mix()).unwrap();
-            let store = &setup.library.store;
-            let key = tracks_key("/playlists/Mix");
-            if is_gone {
-                store.clear();
-            } else {
-                // This list is newer than what another process saved.
-                setup.youtube.set_playlist("PL1", &[ONE, TWO]);
-                let new = setup.library.refresh(&mix()).unwrap();
-                setup
-                    .library
-                    .save("/playlists/Mix", new.tracks.clone(), unix_now() + 60.);
-                store.set(&key, &new.tracks[..1]);
-            }
-            let expected = setup.library.peek("/playlists/Mix").unwrap().tracks.len();
-            setup.library.replace_track(ONE.0, &new_song("b1", "One"));
-            let saved: Vec<Track> = values(store.get(&key).map(|saved| saved.value));
-            assert_eq!((saved[0].id.as_str(), saved.len()), ("b1", expected));
-        }
+    fn a_change_does_not_bring_back_a_list_that_was_deleted() {
+        let setup = setup();
+        setup.library.set_folders(vec![mix()]);
+        setup.youtube.set_playlist("PL1", &[ONE, TWO]);
+        setup.library.refresh(&mix()).unwrap();
+        setup.library.store.clear();
+        setup.library.replace_track(ONE.0, &new_song("b1", "One"));
+        assert_eq!(setup.library.store.get(&tracks_key("/playlists/Mix")), None);
+        // This process still shows it.
+        let known = setup.library.peek("/playlists/Mix").unwrap();
+        assert_eq!((known.tracks[0].id.as_str(), known.tracks.len()), ("b1", 2));
+    }
+
+    #[test]
+    fn a_change_keeps_a_list_that_is_newer_than_the_saved_one() {
+        let setup = setup();
+        setup.library.set_folders(vec![mix()]);
+        setup.youtube.set_playlist("PL1", &[ONE, TWO]);
+        let new = setup.library.refresh(&mix()).unwrap();
+        let store = &setup.library.store;
+        let key = tracks_key("/playlists/Mix");
+        // For example because the disk was full.
+        store.set(&key, &new.tracks[..1]);
+        let later = unix_now() + 60.;
+        let new = Arc::new(Listing::new(new.tracks.clone(), later, later));
+        setup.library.remember("/playlists/Mix", &new);
+        setup.library.replace_track(ONE.0, &new_song("b1", "One"));
+        let saved: Vec<Track> = values(store.get(&key).map(|saved| saved.value));
+        assert_eq!((saved[0].id.as_str(), saved.len()), ("b1", 2));
+    }
+
+    #[test]
+    fn changes_of_a_list_wait_for_each_other() {
+        let setup = setup();
+        let library = &setup.library;
+        library.set_folders(vec![mix()]);
+        setup.youtube.set_playlist("PL1", &[ONE]);
+        library.refresh(&mix()).unwrap();
+        setup.youtube.set_playlist("PL1", &[ONE, TWO]);
+        std::thread::scope(|scope| {
+            let changing = lock(&library.changing);
+            let changes = [
+                scope.spawn(|| drop(library.refresh(&mix()))),
+                scope.spawn(|| library.replace_track(ONE.0, &new_song("b1", "One"))),
+            ];
+            eventually("both", || {
+                setup.youtube.calls_about("PL1") == 2 && library.replacement(ONE.0).is_some()
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(changes.iter().all(|change| !change.is_finished()));
+            let known = library.peek("/playlists/Mix").unwrap();
+            assert_eq!(
+                (known.tracks[0].id.as_str(), known.tracks.len()),
+                (ONE.0, 1)
+            );
+            drop(changing);
+        });
+        let known = library.peek("/playlists/Mix").unwrap();
+        assert_eq!((known.tracks[0].id.as_str(), known.tracks.len()), ("b1", 2));
     }
 
     fn liked() -> Folder {

@@ -367,9 +367,11 @@ fn send(
     }
 }
 
-/// Bytes that look like an M4A file and differ at every position and for every seed.
+/// An M4A file with two boxes. Its bytes differ at every position and for every seed.
 pub fn audio(size: usize, seed: u32) -> Vec<u8> {
     let mut data = b"\0\0\0\x1cftypM4A \0\0\0\0M4A mp42isom".to_vec();
+    let rest = u32::try_from(size.saturating_sub(data.len())).unwrap();
+    data.extend([rest.to_be_bytes(), *b"mdat"].concat());
     let mut number = seed;
     while data.len() < size {
         number = number.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);

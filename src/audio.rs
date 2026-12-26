@@ -1,7 +1,7 @@
 //! Audio on disk: finished tracks, pieces of others, and the downloads that finish them.
 //!
 //! `audio/ID.m4a` holds a track and `audio/ID.status` says how much to trust it:
-//! `complete:FORMAT:SIZE`, or `downloading:FORMAT` while it only has the start.
+//! `complete:FORMAT`, or `downloading:FORMAT` while it only has the start.
 //! `ranges/FORMAT/ID/START-END.part` holds pieces read before there was a download.
 
 use std::collections::HashMap;
@@ -162,12 +162,15 @@ impl AudioCache {
             let Some(id) = name_without(&file, ".status") else {
                 continue;
             };
-            let (Some((Status::Complete(size), format)), Ok(audio)) =
-                (read_status(&file), std::fs::metadata(self.audio_file(&id)))
+            let path = self.audio_file(&id);
+            let (Some((Status::Complete, format)), Ok(audio)) =
+                (read_status(&file), std::fs::metadata(&path))
             else {
                 continue;
             };
-            if size.or_else(|| sizes.get(&id).copied()) > Some(audio.len()) {
+            // The size can also be about another format, in which someone streamed it.
+            let is_shorter = sizes.get(&id).is_some_and(|size| audio.len() < *size);
+            if is_shorter && !File::open(&path).is_ok_and(|file| is_whole(&file)) {
                 // Its end never reached the disk, for example because the power went out.
                 warn!("The cached audio of {id} is cut off");
                 continue;
@@ -510,7 +513,7 @@ impl AudioCache {
             format,
             size,
         } = result?;
-        std::fs::write(self.status_file(id), format!("complete:{format}:{size}"))?;
+        std::fs::write(self.status_file(id), format!("complete:{format}"))?;
         self.finish(state, id, format, size);
         info!("Downloaded {id} ({size} bytes)");
         Ok(())
@@ -611,12 +614,9 @@ impl AudioCache {
 
     /// The format and size of a track that another process has finished.
     fn finished(&self, file: &File, id: &str) -> Option<(String, u64)> {
-        let (Status::Complete(known), format) = read_status(&self.status_file(id))? else {
-            return None;
-        };
-        let known = known.or_else(|| self.store.get(&size_key(id))?.value.as_u64());
+        let (status, format) = read_status(&self.status_file(id))?;
         let size = file.metadata().ok()?.len();
-        (known <= Some(size) && is_audio(file)).then_some((format, size))
+        (status == Status::Complete && is_whole(file)).then_some((format, size))
     }
 
     /// Returns the size of the whole track, if the server says it.
@@ -669,9 +669,7 @@ impl AudioCache {
 
 #[derive(Debug, PartialEq)]
 enum Status {
-    /// The file has all of the track, and this size. Earlier versions did not write the size, and
-    /// the saved one can be about another format.
-    Complete(Option<u64>),
+    Complete,
     /// The file has the start of the track.
     Partial,
 }
@@ -685,10 +683,9 @@ fn is_locked(file: &File) -> bool {
 /// Reads a status file. `None` means that nothing is known about the audio beside it.
 fn read_status(path: &Path) -> Option<(Status, String)> {
     let text = std::fs::read_to_string(path).ok()?;
-    let mut parts = text.trim().split(':');
-    let (status, format) = (parts.next()?, parts.next()?);
+    let (status, format) = text.trim().split_once(':')?;
     let status = match status {
-        "complete" => Status::Complete(parts.next().and_then(|size| size.parse().ok())),
+        "complete" => Status::Complete,
         "downloading" | "partial" | "interrupted" => Status::Partial,
         _ => return None,
     };
@@ -741,6 +738,38 @@ fn is_audio(file: &File) -> bool {
     let mut start = [0; 4096];
     let size = file.read_at(&mut start, 0).unwrap_or(0);
     size >= MIN_AUDIO_SIZE && start[..size].windows(4).any(|window| window == b"ftyp")
+}
+
+/// Whether a finished track is still there from its start to its end. An M4A file is made of
+/// boxes, and each says how long it is.
+fn is_whole(file: &File) -> bool {
+    if !is_audio(file) {
+        return false;
+    }
+    let read = |place| {
+        let mut bytes = [0; 8];
+        let read = file.read_exact_at(&mut bytes, place);
+        read.ok().map(|()| bytes)
+    };
+    let end = file.metadata().map_or(0, |file| file.len());
+    let mut place = 0;
+    while place < end {
+        let Some([a, b, c, d, kind @ ..]) = read(place) else {
+            return false;
+        };
+        let size = match u32::from_be_bytes([a, b, c, d]) {
+            // It goes on to the end, wherever that is.
+            0 if kind == *b"mdat" => return true,
+            // The real size does not fit there.
+            1 => read(place + 8).map_or(0, u64::from_be_bytes),
+            size => size.into(),
+        };
+        if size < 8 {
+            return false;
+        }
+        place = place.saturating_add(size);
+    }
+    place == end
 }
 
 #[cfg(test)]
@@ -814,7 +843,7 @@ mod tests {
         fn has(&self, data: &[u8], format: &str) {
             assert_eq!(std::fs::read(self.path("audio/a.m4a")).unwrap(), data);
             let status = std::fs::read_to_string(self.path("audio/a.status")).unwrap();
-            assert_eq!(status, format!("complete:{format}:{}", data.len()));
+            assert_eq!(status, format!("complete:{format}"));
             assert!(self.cache.is_complete("a"));
             assert_eq!(self.cache.size("a"), Some(data.len() as u64));
             assert!(!self.path("ranges/141/a").exists());
@@ -1363,7 +1392,7 @@ mod tests {
         for (status, size, kept) in [
             ("complete:141", 5000, half),
             ("complete:140", 5000, half),
-            ("complete:140:5000", 9, half),
+            ("complete:140", 9, half),
             ("complete:141", 5000, silence),
         ] {
             for is_dropped in [false, true] {
@@ -1511,8 +1540,7 @@ mod tests {
             ("good", "complete:141"),
             ("new", "complete:141"),
             ("longer", "complete:141"),
-            ("sized", "complete:141:5"),
-            ("short", "complete:141:6"),
+            ("whole", "complete:140"),
             ("cut", "complete:141"),
             ("half", "downloading:141"),
             ("odd", "complete"),
@@ -1525,22 +1553,59 @@ mod tests {
         setup.cache.store.set("filesize:longer", 4);
         setup.cache.store.set("filesize:cut", 6);
         // About another format.
-        setup.cache.store.set("filesize:sized", 9);
-        setup.cache.store.set("filesize:short", 3);
+        setup.cache.store.set("filesize:whole", 9000);
+        setup.write("audio/whole.m4a", &audio(5000, 1));
         setup.cache.store.set("filesize:other", 7);
         setup.cache.reload();
         let complete = |id: &&str| setup.cache.is_complete(id);
         let all = [
-            "good", "new", "longer", "sized", "short", "cut", "half", "odd", "gone",
+            "good", "new", "longer", "whole", "cut", "half", "odd", "gone",
         ];
         let trusted: Vec<_> = all.into_iter().filter(complete).collect();
-        assert_eq!(trusted, ["good", "new", "longer", "sized"]);
-        for id in trusted {
+        assert_eq!(trusted, ["good", "new", "longer", "whole"]);
+        assert_eq!(setup.cache.size("whole"), Some(5000));
+        for id in ["good", "new", "longer"] {
             assert_eq!(setup.cache.size(id), Some(5));
         }
         assert_eq!(setup.cache.size("cut"), Some(6));
         assert_eq!(setup.cache.size("other"), Some(7));
         assert_eq!(setup.cache.size("half"), None);
+    }
+
+    #[test]
+    fn a_whole_file_ends_with_its_last_box() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a.m4a");
+        let is_whole = |data: &[u8]| {
+            std::fs::write(&path, data).unwrap();
+            super::is_whole(&File::open(&path).unwrap())
+        };
+        let data = audio(5000, 1);
+        assert!(is_whole(&data));
+        let more = |more: &[u8]| [&data, more].concat();
+        for (end, expected) in [
+            (b"\0\0\0\x08free".as_slice(), true),
+            (b"\0\0\0\x0amoofab", true),
+            (b"\0\0\0\x0amoofa", false),
+            (b"\0\0\0\x0amoofabc", false),
+            // Not enough for a box.
+            (b"\0\0\0\x07free", false),
+            (b"\0\0\0\x07fre", false),
+            (b"\0\0\0\x01mdat\0\0\0", false),
+            (b"\0\0\0\x01mdat\0\0\0\0\0\0\0\x12ab", true),
+            (b"\0\0\0\x01mdat\0\0\0\0\0\0\0\x12a", false),
+            (b"\0\0\0\x01mdat\xff\xff\xff\xff\xff\xff\xff\xff", false),
+            (b"\0\0\0\0mdatabc", true),
+            // The disk was not ready.
+            (&[0; 100], false),
+        ] {
+            assert_eq!(is_whole(&more(end)), expected, "{end:?}");
+        }
+        for size in [0, 4, 28, 200, 4999] {
+            assert!(!is_whole(&data[..size]), "{size}");
+        }
+        assert!(!is_whole(&[0; 5000]));
+        assert!(!is_whole(&audio(99, 1)) && is_whole(&audio(100, 1)));
     }
 
     #[test]

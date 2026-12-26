@@ -133,6 +133,9 @@ impl Player<'_> {
     }
 
     fn perform(&self, id: u64, task: Task) -> Result<(Value, Vec<u8>)> {
+        if !matches!(task, Task::Read { .. } | Task::Close { .. }) {
+            self.core.notice_clear();
+        }
         let value = match task {
             Task::Folders { new } => self.folders(new)?,
             Task::Songs { folder } => self.songs(&folder)?,
@@ -181,7 +184,6 @@ impl Player<'_> {
 
     fn songs(&self, folder: &str) -> Result<Value> {
         let library = &self.core.library;
-        self.core.notice_clear();
         if library.folder(folder).is_none() {
             // The window can know the folders from an earlier run of this command.
             self.folders(false)?;
@@ -627,8 +629,17 @@ mod tests {
             let songs = [("a2", "Two", "Artist", 100), ("a3", "Three", "Artist", 61)];
             window.setup.youtube.set_playlist("PL1", &songs);
             assert_eq!(window.mix(), ["One", "Two"]);
+            window.setup.youtube.set_track("a2", "141", &audio(5000, 1));
+            let prepare = json!({"do": "prepare", "song": "a2"});
+            assert_eq!(window.ask(prepare.clone())["ok"], true);
             window.setup.trigger(trigger);
             window.setup.act_as_mount();
+            assert_eq!(
+                window.setup.has_file("a2"),
+                matches!(trigger, Trigger::Refresh)
+            );
+            assert_eq!(window.ask(prepare)["ok"], true);
+            assert!(window.setup.has_file("a2"));
             assert_eq!(window.mix(), ["Two", "Three"]);
             assert_eq!(window.mix(), ["Two", "Three"]);
             assert_eq!(window.setup.youtube.calls_about("PL1"), 2);

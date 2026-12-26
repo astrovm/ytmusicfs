@@ -356,7 +356,11 @@ impl Deck {
         let mut reached = from;
         let decoder = Decoder::new(self.songs.open(song)?)?;
         self.queue_rest(thread, turn, decoder, &mut reached)
-            .or_else(|_| {
+            .or_else(|error| {
+                if lock(&self.inner).thread != thread {
+                    // Nobody wants to hear the rest.
+                    return Err(error);
+                }
                 // YouTube can begin to send the song in another format, which is another file. Or
                 // the network was gone for a moment.
                 let decoder = Decoder::new(self.songs.open(song)?)?;
@@ -528,10 +532,10 @@ fn kilobits<'a>(blocks: impl Iterator<Item = &'a Block>) -> u32 {
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub mod tests {
     use super::*;
-    use crate::sound::decoder::tests::{Broken, MONO, TONE};
+    use crate::sound::decoder::tests::{Broken, Gate, MONO, TONE};
     use fake_youtube::eventually;
     use std::io::{Cursor, ErrorKind};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     /// Songs with the ID `tone` or `mono`, and `broken`, which is a tone that cannot be read to its
     /// end. Others do not exist.
@@ -541,6 +545,9 @@ pub mod tests {
         pub is_slow: AtomicBool,
         /// The next song that someone opens cannot be read to its end.
         pub is_torn: AtomicBool,
+        /// Before the part that cannot be read.
+        gate: Arc<Gate>,
+        opened: AtomicUsize,
     }
 
     impl Songs for Shelf {
@@ -548,11 +555,13 @@ pub mod tests {
             while self.is_slow.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(1));
             }
+            self.opened.fetch_add(1, Ordering::Relaxed);
             let is_torn = self.is_torn.swap(false, Ordering::Relaxed);
             match song.id.as_str() {
                 id if is_torn || id == "broken" => {
                     let middle = TONE.len() as u64 / 2;
-                    let file = Broken(Cursor::new(TONE), middle, ErrorKind::Other);
+                    let gate = Arc::clone(&self.gate);
+                    let file = Broken(Cursor::new(TONE), middle, ErrorKind::Other, gate);
                     Ok(Box::new(file))
                 }
                 "tone" => Ok(Box::new(Cursor::new(TONE))),
@@ -751,6 +760,22 @@ pub mod tests {
             let failure = End::Failed("YouTube did not send this song".into());
             assert_eq!(deck.status().end, Some(failure));
         }
+    }
+
+    #[test]
+    fn a_broken_song_that_nobody_wants_is_not_opened_again() {
+        let shelf = Arc::new(Shelf::default());
+        shelf.gate.is_shut.store(true, Ordering::Relaxed);
+        let deck = Deck::new(shelf.clone());
+        deck.play(&song("broken"));
+        let visitors = || shelf.gate.visitors.load(Ordering::Relaxed);
+        eventually("the second half", || visitors() == 1);
+        deck.play(&song("tone"));
+        shelf.gate.is_shut.store(false, Ordering::Relaxed);
+        hear(&deck, 0.5, 44_100);
+        // The thread of the first song keeps the deck until it ends.
+        eventually("the end", || Arc::strong_count(&deck) == 2);
+        assert_eq!(shelf.opened.load(Ordering::Relaxed), 2);
     }
 
     #[test]

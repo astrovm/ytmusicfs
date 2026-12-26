@@ -126,6 +126,9 @@ fn explain(error: &Error) -> String {
 pub mod tests {
     use super::*;
     use std::io::{Cursor, ErrorKind, Read, Seek, SeekFrom};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
 
     /// Three seconds of 440 Hz on the left and 880 Hz on the right, in pieces of one second like
     /// the songs of YouTube.
@@ -211,13 +214,12 @@ pub mod tests {
             let is_there = decoder.start_at(seconds).unwrap();
             is_there.then(|| decoder.decode().unwrap().unwrap().seconds)
         };
-        for (seconds, expected) in [
-            (0., Some(0.)),
-            (0.001, Some(0.)),
-            (blocks[80].seconds, Some(blocks[79].seconds)),
-            (100., None),
-        ] {
+        for (seconds, expected) in [(0., Some(0.)), (0.001, Some(0.)), (100., None)] {
             assert_eq!(start(seconds), expected, "{seconds}");
+        }
+        for pair in blocks.windows(2) {
+            let end = pair[0].seconds + pair[0].frames.len() as f64 / 44_100.;
+            assert_eq!(start(end), Some(pair[0].seconds));
         }
     }
 
@@ -237,12 +239,34 @@ pub mod tests {
         assert_eq!(error.err().unwrap(), UNKNOWN);
     }
 
-    /// A file that cannot be read from a place on.
-    pub struct Broken(pub Cursor<&'static [u8]>, pub u64, pub ErrorKind);
+    /// Where those who want to read something wait.
+    #[derive(Default)]
+    pub struct Gate {
+        pub is_shut: AtomicBool,
+        pub visitors: AtomicUsize,
+    }
+
+    impl Gate {
+        fn pass(&self) {
+            self.visitors.fetch_add(1, Ordering::Relaxed);
+            while self.is_shut.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// A file that cannot be read from a place on, and what is before that place.
+    pub struct Broken(
+        pub Cursor<&'static [u8]>,
+        pub u64,
+        pub ErrorKind,
+        pub Arc<Gate>,
+    );
 
     impl Read for Broken {
         fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
             if self.0.position() >= self.1 {
+                self.3.pass();
                 let reason = "YouTube did not send this song";
                 return Err(std::io::Error::new(self.2, reason));
             }
@@ -270,7 +294,7 @@ pub mod tests {
     #[test]
     fn a_failure_to_read_keeps_its_words() {
         let error = |kind| {
-            let broken = Broken(Cursor::new(TONE), 10_000, kind);
+            let broken = Broken(Cursor::new(TONE), 10_000, kind, Arc::default());
             let mut decoder = Decoder::new(Box::new(broken)).unwrap();
             loop {
                 if let Err(error) = decoder.decode() {
