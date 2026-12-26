@@ -12,10 +12,12 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use tempfile::{NamedTempFile, TempPath};
 
+use crate::system::Platform;
 use crate::util::is_within;
 
 pub const ORIGIN: &str = "https://github.com";
 
+const HOMEBREW: &str = "/opt/homebrew/bin:/usr/local/bin";
 const CHECKED: &str = "checked";
 /// Of a SHA-256 checksum as text.
 const CHECKSUM_LENGTH: usize = 64;
@@ -36,17 +38,28 @@ struct Tool {
     checksums: &'static str,
 }
 
-fn tools(arch: &str) -> Option<[Tool; 2]> {
-    let (ytdlp, deno, deno_checksums) = match arch {
-        "x86_64" => (
+fn tools(platform: Platform, arch: &str) -> Option<[Tool; 2]> {
+    let (ytdlp, deno, deno_checksums) = match (platform, arch) {
+        (Platform::Linux, "x86_64") => (
             "yt-dlp_linux",
             "deno-x86_64-unknown-linux-gnu.zip",
             "deno-x86_64-unknown-linux-gnu.zip.sha256sum",
         ),
-        "aarch64" => (
+        (Platform::Linux, "aarch64") => (
             "yt-dlp_linux_aarch64",
             "deno-aarch64-unknown-linux-gnu.zip",
             "deno-aarch64-unknown-linux-gnu.zip.sha256sum",
+        ),
+        // The same file for both processors.
+        (Platform::Mac, "x86_64") => (
+            "yt-dlp_macos",
+            "deno-x86_64-apple-darwin.zip",
+            "deno-x86_64-apple-darwin.zip.sha256sum",
+        ),
+        (Platform::Mac, "aarch64") => (
+            "yt-dlp_macos",
+            "deno-aarch64-apple-darwin.zip",
+            "deno-aarch64-apple-darwin.zip.sha256sum",
         ),
         _ => return None,
     };
@@ -74,6 +87,7 @@ fn tools(arch: &str) -> Option<[Tool; 2]> {
 pub struct Tools {
     pub folder: PathBuf,
     origin: String,
+    platform: Platform,
     arch: &'static str,
 }
 
@@ -83,13 +97,18 @@ impl Tools {
         Self {
             folder: home.join(".local/share/ytmusicfs/bin"),
             origin: origin.to_owned(),
+            platform: Platform::HERE,
             arch: std::env::consts::ARCH,
         }
     }
 
     /// The folders of `PATH` after ours, so that our copies are used once they exist.
+    ///
+    /// Programs that someone opens from the Dock of a Mac do not get the folders of Homebrew.
     pub fn path(&self) -> OsString {
-        let folders = [Some(self.folder.clone().into()), std::env::var_os("PATH")];
+        let homebrew = (self.platform == Platform::Mac).then(|| HOMEBREW.into());
+        let own = Some(self.folder.clone().into());
+        let folders = [own, std::env::var_os("PATH"), homebrew];
         let folders: Vec<OsString> = folders.into_iter().flatten().collect();
         folders.join(OsStr::new(":"))
     }
@@ -115,7 +134,7 @@ impl Tools {
     /// Downloads what is missing or old, and tells `report` about it. Stops early, with an
     /// error, once `wanted` is false.
     pub fn update(&self, wanted: &dyn Fn() -> bool, report: &mut dyn FnMut(String)) -> Result<()> {
-        let tools = tools(self.arch)
+        let tools = tools(self.platform, self.arch)
             .with_context(|| format!("There is no yt-dlp for this computer ({})", self.arch))?;
         std::fs::create_dir_all(&self.folder)
             .with_context(|| format!("Failed to create {}", self.folder.display()))?;
@@ -295,7 +314,7 @@ fn version(program: &TempPath, retries: usize) -> Result<String> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub mod tests {
     use super::*;
-    use fake_youtube::{Answer, YouTube};
+    use fake_youtube::{Answer, READ_ONLY, YouTube};
     use tempfile::TempDir;
 
     const SCRIPT: &str = "#!/bin/sh\necho 'yt-dlp 2026.12.12'\n";
@@ -339,7 +358,7 @@ pub mod tests {
 
     /// Makes releases of both programs, which only print a version.
     pub fn publish_both(server: &YouTube) {
-        let [ytdlp, deno] = tools(std::env::consts::ARCH).unwrap();
+        let [ytdlp, deno] = tools(Platform::HERE, std::env::consts::ARCH).unwrap();
         publish(server, &ytdlp, SCRIPT);
         publish(server, &deno, "#!/bin/sh\necho 'deno 2.9.10 (stable)'\n");
     }
@@ -382,7 +401,7 @@ pub mod tests {
         }
 
         fn ytdlp(&self) -> Tool {
-            let [ytdlp, _] = tools(self.tools.arch).unwrap();
+            let [ytdlp, _] = tools(Platform::HERE, self.tools.arch).unwrap();
             ytdlp
         }
 
@@ -394,9 +413,13 @@ pub mod tests {
     #[test]
     fn every_computer_gets_files_for_its_processor() {
         for arch in ["x86_64", "aarch64"] {
-            let [ytdlp, deno] = tools(arch).unwrap();
+            let [ytdlp, deno] = tools(Platform::Linux, arch).unwrap();
             assert_eq!(ytdlp.file.ends_with("aarch64"), arch == "aarch64");
             assert_eq!(deno.file, format!("deno-{arch}-unknown-linux-gnu.zip"));
+            assert_eq!(deno.checksums, format!("{}.sha256sum", deno.file));
+            let [ytdlp, deno] = tools(Platform::Mac, arch).unwrap();
+            assert_eq!(ytdlp.file, "yt-dlp_macos");
+            assert_eq!(deno.file, format!("deno-{arch}-apple-darwin.zip"));
             assert_eq!(deno.checksums, format!("{}.sha256sum", deno.file));
         }
         let mut setup = setup();
@@ -561,7 +584,7 @@ pub mod tests {
     #[test]
     fn a_strange_release_is_an_error() {
         let setup = setup();
-        let [ytdlp, deno] = tools(setup.tools.arch).unwrap();
+        let [ytdlp, deno] = tools(Platform::HERE, setup.tools.arch).unwrap();
         // The list has other files only.
         let list = Answer::WholeAudio(b"57fb  yt-dlp.exe\nnonsense\n".to_vec());
         setup
@@ -594,10 +617,10 @@ pub mod tests {
     #[test]
     fn a_folder_that_cannot_exist_is_reported() {
         let mut setup = setup();
-        setup.tools.folder = "/proc/self/no".into();
+        setup.tools.folder = Path::new(READ_ONLY).join("no");
         let error = setup.error();
         assert!(
-            error.starts_with("Failed to create /proc/self/no: "),
+            error.starts_with(&format!("Failed to create {READ_ONLY}/no: ")),
             "{error}"
         );
     }
@@ -636,16 +659,19 @@ pub mod tests {
 
     #[test]
     fn our_folder_comes_before_the_others() {
-        let tools = Tools::new(Path::new("/home/me"), ORIGIN);
-        let path = tools.path().into_string().unwrap();
+        let mut tools = Tools::new(Path::new("/home/me"), ORIGIN);
         let inherited = std::env::var("PATH").unwrap();
-        assert_eq!(
-            path,
-            format!("/home/me/.local/share/ytmusicfs/bin:{inherited}")
-        );
+        let usual = format!("/home/me/.local/share/ytmusicfs/bin:{inherited}");
+        tools.platform = Platform::Linux;
+        assert_eq!(tools.path(), *usual);
+        tools.platform = Platform::Mac;
+        let path = format!("{usual}:/opt/homebrew/bin:/usr/local/bin");
+        assert_eq!(tools.path(), *path);
     }
 
+    /// A Mac runs it anyway.
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_busy_program_gets_some_time() {
         let mut file = NamedTempFile::new().unwrap();
         file.write_all(SCRIPT.as_bytes()).unwrap();

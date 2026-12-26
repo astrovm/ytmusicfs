@@ -148,6 +148,8 @@ struct State {
     unsaved: Option<f64>,
     /// Changes when saved lists were deleted, so that nobody remembers one that was read before.
     version: u64,
+    /// When the folders or their dead tracks changed. The lists of tracks have their own time.
+    changed: f64,
 }
 
 pub struct Library {
@@ -262,6 +264,7 @@ impl Library {
             .map(|(index, folder)| (folder.path.clone(), index))
             .collect();
         state.folders = folders;
+        state.changed = unix_now();
     }
 
     /// Fetches the lists of playlists and albums.
@@ -607,6 +610,12 @@ impl Library {
         state.replaced = replaced
             .map(|(track, _)| (track.id.clone(), track))
             .collect();
+        state.changed = unix_now();
+    }
+
+    /// When a folder can have got other entries without a new list of its tracks.
+    pub fn changed(&self) -> SystemTime {
+        system_time(lock(&self.state).changed)
     }
 
     /// What is saved about dead tracks, and whether it is old.
@@ -693,7 +702,9 @@ impl Library {
             reason: Some(reason.to_owned()),
         };
         self.store.set(&unavailable_key(id), &track);
-        lock(&self.state).unavailable.insert(id.to_owned(), track);
+        let mut state = lock(&self.state);
+        state.unavailable.insert(id.to_owned(), track);
+        state.changed = unix_now();
     }
 
     /// Forgets that a track was dead.
@@ -704,6 +715,7 @@ impl Library {
         let mut state = lock(&self.state);
         state.unavailable.remove(id);
         state.replaced.remove(id);
+        state.changed = unix_now();
     }
 
     /// Remembers for a day that no replacement was found.
@@ -1009,6 +1021,24 @@ mod tests {
             artists: vec!["Artist".into()],
             duration: Some(61),
         }
+    }
+
+    #[test]
+    fn a_library_knows_when_it_changed() {
+        let setup = setup();
+        let library = &setup.library;
+        let changes = |change: &dyn Fn()| {
+            let before = (SystemTime::now(), library.changed());
+            assert!(before.1 < before.0);
+            std::thread::sleep(Duration::from_millis(2));
+            change();
+            library.changed() > before.0
+        };
+        assert!(changes(&|| library.reload()));
+        assert!(changes(&|| library.set_folders(vec![mix()])));
+        assert!(changes(&|| library.mark_unavailable("a1", "/x", "gone")));
+        assert!(changes(&|| library.forget("a1")));
+        assert!(!changes(&|| drop(library.folders())));
     }
 
     #[test]

@@ -1219,8 +1219,8 @@ fn whoever_quits_the_player_saves_it(cx: &TestAppContext) {
     let mut stage = Stage::new(&settings("tone"), cx);
     stage.drag_slider(Slider::Volume, 0.);
     assert_eq!(stage.saved().volume, 80);
-    // For example in the window that finds music.
-    stage.cx.quit();
+    // For example in the window that finds music. This frees `stage.cx`.
+    cx.quit();
     assert_eq!(stage.saved().volume, 0);
 }
 

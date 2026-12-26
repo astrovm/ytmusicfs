@@ -3,6 +3,7 @@
 use std::fs::OpenOptions;
 use std::io;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,6 +15,8 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::{Handle, Signals};
 
 use crate::fs::Core;
+use crate::fuse::Fuse;
+use crate::system::Platform;
 use crate::util::lock;
 
 /// The kernel keeps a mount alive for files that are still open. After a signal, their users
@@ -34,8 +37,9 @@ pub struct SignalWatch {
 
 impl SignalWatch {
     pub fn start(core: &Arc<Core>) -> io::Result<Self> {
-        let wanted = signals_to_watch(&std::fs::read_to_string("/proc/self/status")?);
-        let mut signals = Signals::new(wanted)?;
+        // Ignored signals stay ignored: `nohup` and similar programs ask to go on after them.
+        let wanted = [SIGHUP, SIGINT, SIGTERM].into_iter();
+        let mut signals = Signals::new(wanted.filter(|signal| !is_ignored(*signal)))?;
         let watch = Self {
             signals: signals.handle(),
             mount: Arc::default(),
@@ -54,7 +58,7 @@ impl SignalWatch {
                         std::process::exit(128 + signal);
                     };
                     drop(current);
-                    let result = mount.unmounter.unmount();
+                    let result = mount.unmounter.unmount().or_else(allow_busy);
                     std::thread::sleep(GRACE);
                     // Usually the program has ended by now.
                     let _sent = mount.ended.send(result);
@@ -70,25 +74,25 @@ impl SignalWatch {
         mount_point: &Path,
         ready: impl FnOnce(),
     ) -> io::Result<()> {
-        let mut config = Config::default();
-        config.mount_options = vec![MountOption::FSName("ytmusicfs".into()), MountOption::RO];
         let (ended, end) = mpsc::channel();
         let session = {
             // A signal that arrives now waits until there is something to unmount.
             let mut mount = lock(&self.mount);
-            let filesystem = crate::fuse::Fuse::new(Arc::clone(core));
-            let mut session = Session::new(filesystem, mount_point, &config)?;
+            let filesystem = Fuse::new(Arc::clone(core), Platform::HERE);
+            let mut session = Session::new(filesystem, mount_point, &config())?;
             *mount = Some(Mount {
                 unmounter: session.unmount_callable(),
                 ended: ended.clone(),
             });
             session
         };
+        // A Mac needs answers from the session before the folder is there. This waits for it.
+        let session = session.spawn()?;
         std::thread::Builder::new()
             .name("fuse".into())
             .spawn(move || {
                 // Fails when nobody waits for the end anymore.
-                let _sent = ended.send(session.run());
+                let _sent = ended.send(session.join());
             })?;
         ready();
         end.recv().unwrap_or(Ok(()))
@@ -104,16 +108,34 @@ impl Drop for SignalWatch {
     }
 }
 
-/// The signals that end a mount, except those this program was started to ignore: `nohup` and
-/// similar programs ask to go on after them.
-fn signals_to_watch(status: &str) -> Vec<i32> {
-    let mut lines = status.lines();
-    let ignored = lines.find_map(|line| line.strip_prefix("SigIgn:"));
-    // One bit for each signal.
-    let ignored = ignored.and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok());
-    let mut signals = vec![SIGHUP, SIGINT, SIGTERM];
-    signals.retain(|signal| ignored.unwrap_or(0) >> (signal - 1) & 1 == 0);
-    signals
+/// How this system mounts the library.
+pub fn config() -> Config {
+    let mut config = Config::default();
+    config.mount_options = vec![MountOption::FSName("ytmusicfs".into()), MountOption::RO];
+    #[cfg(target_os = "macos")]
+    config.mount_options.extend([
+        // The mount would stay for minutes, and everything that looks at it would wait.
+        MountOption::AutoUnmount,
+        // The size of a track can change when it opens, and it must be right at once.
+        MountOption::CUSTOM("actimeo=0".into()),
+    ]);
+    config
+}
+
+/// A Mac keeps a mount that someone uses, and unmounts it by force when this program ends.
+fn allow_busy(error: io::Error) -> io::Result<()> {
+    match error.kind() {
+        io::ErrorKind::ResourceBusy => Ok(()),
+        _ => Err(error),
+    }
+}
+
+/// Whether this program was started to ignore a signal. So is what it starts, which can try it.
+fn is_ignored(signal: i32) -> bool {
+    let mut shell = Command::new("/bin/sh");
+    shell.args(["-c", &format!("kill -{signal} $$")]);
+    let shell = shell.stdin(Stdio::null()).stderr(Stdio::null());
+    shell.status().is_ok_and(|status| status.success())
 }
 
 /// Lets go of the terminal, for a mount that continues in the background.
@@ -179,18 +201,16 @@ pub mod tests {
     }
 
     #[test]
-    fn signals_that_were_ignored_stay_ignored() {
-        let signals = |ignored: &str| {
-            let status = format!("SigBlk:\tffffffffffffffff\nSigIgn:\t{ignored}\nSigCgt:\t0\n");
-            signals_to_watch(&status)
-        };
-        assert_eq!(signals("0000000000000000"), [SIGHUP, SIGINT, SIGTERM]);
-        assert_eq!(signals("0000000000001001"), [SIGINT, SIGTERM]);
-        assert_eq!(signals("0000000000001002"), [SIGHUP, SIGTERM]);
-        assert_eq!(signals("0000000000005000"), [SIGHUP, SIGINT]);
-        assert_eq!(signals("0000000000004003"), [0; 0]);
-        assert_eq!(signals("x"), [SIGHUP, SIGINT, SIGTERM]);
-        assert_eq!(signals_to_watch(""), [SIGHUP, SIGINT, SIGTERM]);
+    fn a_mount_in_use_can_end() {
+        let result = |kind: io::ErrorKind| allow_busy(kind.into()).map_err(|error| error.kind());
+        assert_eq!(result(io::ErrorKind::ResourceBusy), Ok(()));
+        let other = io::ErrorKind::PermissionDenied;
+        assert_eq!(result(other), Err(other));
+    }
+
+    #[test]
+    fn signals_are_not_ignored_by_themselves() {
+        assert!(!is_ignored(SIGTERM));
     }
 
     /// Until a signal has ended the program, nothing else may end it with another code.
@@ -211,10 +231,10 @@ pub mod tests {
         fn drop(&mut self) {
             self.setup.core.stop();
             let path = std::env::var_os("PATH").unwrap();
-            let program = system::unmount_program(&path).unwrap();
+            let program = system::unmount_program(Platform::HERE, &path).unwrap();
             // A program that another test is starting can hold it for a moment.
             fake_youtube::eventually("the unmount", || {
-                system::unmount(&program, self.folder.path()).is_ok()
+                system::unmount(Platform::HERE, &program, self.folder.path()).is_ok()
             });
             self.server.take().unwrap().join().unwrap().unwrap();
         }
@@ -225,8 +245,8 @@ pub mod tests {
         let mounted = Mounted::new(quick());
         let path = mounted.path("");
         let is_active = || {
-            let active = system::active_mounts(Path::new("/proc/self/mountinfo"));
-            active.contains(&path)
+            let table = Path::new(Platform::HERE.mounts());
+            system::active_mounts(Platform::HERE, table).contains(&path)
         };
         assert!(is_active());
         assert_eq!(std::fs::read_dir(&path).unwrap().count(), 4);

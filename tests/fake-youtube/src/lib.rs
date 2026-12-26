@@ -526,6 +526,12 @@ pub fn queued((id, title, names, seconds): Track) -> Value {
     }}}]})
 }
 
+/// Nobody can write in this folder, whoever runs the test.
+#[cfg(target_os = "linux")]
+pub const READ_ONLY: &str = "/proc/self";
+#[cfg(target_os = "macos")]
+pub const READ_ONLY: &str = "/System";
+
 /// Waits until something is true, and fails the test when it takes too long.
 pub fn eventually(what: &str, mut check: impl FnMut() -> bool) {
     let start = Instant::now();

@@ -510,6 +510,14 @@ impl Core {
         self.wait_for(path, || self.peek_open(path))
     }
 
+    /// Whether the size of an open file is more than a guess.
+    pub fn knows_size(&self, file: &OpenFile) -> bool {
+        match file {
+            OpenFile::Status(_) => true,
+            OpenFile::Track(handle) => self.reader.knows_size(handle),
+        }
+    }
+
     /// Opens a song that does not have to be in the library. `path` is where the library has it,
     /// so that another video can replace a dead one.
     pub fn open_song(&self, id: &str, path: &str, seconds: Option<u64>) -> OpenFile {
