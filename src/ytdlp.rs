@@ -502,8 +502,7 @@ mod tests {
     fn yt_dlp_finds_its_programs_on_our_path() {
         let folder = tempfile::tempdir().unwrap();
         let program = folder.path().join("yt-dlp");
-        std::fs::write(&program, "#!/bin/sh\necho \"$PATH\"\n").unwrap();
-        std::fs::set_permissions(&program, Permissions::from_mode(0o755)).unwrap();
+        fake_youtube::write_program(&program, "echo \"$PATH\"");
         let ytdlp = YtDlp::new(program, "brave").unwrap();
         let path = |ytdlp: &YtDlp| {
             let output = ytdlp.run(Vec::new()).unwrap();

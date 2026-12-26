@@ -5,7 +5,6 @@
 
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output, Stdio};
@@ -199,8 +198,7 @@ fn a_service_starts_what_stays(home: &Path) {
     let ours = home.join(".local/share/ytmusicfs/bin");
     fs::create_dir_all(&ours).unwrap();
     for name in ["deno", "systemctl"] {
-        fs::write(ours.join(name), "#!/bin/sh\n").unwrap();
-        fs::set_permissions(ours.join(name), PermissionsExt::from_mode(0o755)).unwrap();
+        fake_youtube::write_program(&ours.join(name), "");
     }
     let run = |arguments: &[&str]| {
         let mut command = Command::new(program);
