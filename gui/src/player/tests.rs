@@ -750,6 +750,15 @@ fn a_song_goes_on_where_the_knob_is_left(cx: &TestAppContext) {
     stage.hold_slider(Slider::Position, 0.5);
     let words = stage.words();
     assert!(words.starts_with("Seek to: 0:01/0:03 ("), "{words}");
+    // Another knob says nothing about the position.
+    stage.up();
+    stage.press(Pane::Main, Act::Stop);
+    stage.press(Pane::Main, Act::Play);
+    stage.listen(1.);
+    stage.hold_slider(Slider::Volume, 1.);
+    assert!((value(&stage) - 1. / 3.).abs() < 0.01);
+    stage.up();
+    stage.hold_slider(Slider::Position, 0.5);
     // The knob is in the hand, and the music goes on until it is left.
     assert!((value(&stage) - 0.5).abs() < 0.02, "{}", value(&stage));
     assert!((stage.seconds() - 1.).abs() < 0.02);
@@ -874,6 +883,35 @@ fn a_jump_after_the_end_of_a_song_is_in_the_next_one(cx: &TestAppContext) {
         (stage.list(), stage.state()),
         ("tone tone".into(), State::Playing)
     );
+}
+
+#[gpui::test]
+fn the_position_is_about_the_song_that_is_heard(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("tone"), cx);
+    let short = Song {
+        seconds: Some(2),
+        ..song("tone")
+    };
+    stage.update(|player, _, cx| player.add(vec![short], false, cx));
+    let moves: [fn(&mut Player); 2] = [
+        |player| player.seek_part(0.5),
+        |player| player.adjust(Slider::Position, 0),
+    ];
+    for (change, expected) in moves.into_iter().zip([1., 0.3]) {
+        stage.update(|player, window, cx| {
+            player.list.set_current(None);
+            player.perform(Act::Stop, window, cx);
+            player.perform(Act::Play, window, cx);
+        });
+        stage.listen(2.9);
+        assert_eq!(stage.list(), ">tone tone");
+        // The next song begins, and the window has not looked since.
+        listen(&stage.deck, 0.4);
+        stage.update(|player, _, _| change(player));
+        assert_eq!(stage.list(), "tone >tone");
+        let seconds = stage.seconds();
+        assert!((seconds - expected).abs() < 0.15, "{seconds} {expected}");
+    }
 }
 
 #[gpui::test]
@@ -1068,6 +1106,23 @@ fn a_picture_shows_the_time(cx: &TestAppContext) {
     let first = image(1.1);
     assert!(Arc::ptr_eq(&first, &image(1.9)));
     assert!(!Arc::ptr_eq(&first, &image(2.)));
+
+    // It comes and goes during a pause.
+    stage.press(Pane::Main, Act::Pause);
+    let mut brightness = |ticks| {
+        stage.update(|player, _, cx| {
+            player.ticks = ticks;
+            cx.notify();
+        });
+        let image = stage.read(|player| player.shown[0].image.clone()).unwrap();
+        let bytes = image.as_bytes(0).unwrap().iter();
+        bytes.map(|byte| u64::from(*byte)).sum::<u64>()
+    };
+    let (shown, hidden) = (brightness(0), brightness(BLINK));
+    assert!(shown > hidden);
+    assert_eq!(brightness(BLINK - 1), shown);
+    assert_eq!(brightness(2 * BLINK - 1), hidden);
+    assert_eq!(brightness(2 * BLINK), shown);
 }
 
 #[gpui::test]

@@ -723,6 +723,14 @@ mod tests {
     }
 
     #[test]
+    fn an_open_menu_covers_its_button() {
+        let size = (275, 232);
+        assert_eq!(Drawer::Add.place(size), Rect::new(14, 202, 22, 18));
+        assert_eq!(Drawer::Add.acts().len(), 3);
+        assert_eq!(Drawer::Add.whole(size), Rect::new(11, 166, 25, 54));
+    }
+
+    #[test]
     fn a_larger_playlist_has_more_rows() {
         let mut settings = single();
         assert_eq!(rows(&settings), Rect::new(12, 23, 243, 110));

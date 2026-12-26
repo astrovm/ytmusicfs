@@ -869,6 +869,20 @@ mod tests {
         assert_picture("waiting", &picture);
     }
 
+    #[test]
+    fn a_low_rate_has_one_digit() {
+        let rate = |rate| Status { rate, ..playing() };
+        let mut show = Show {
+            status: rate(8000),
+            ..show()
+        };
+        let low = show.draw_held(Pane::Main, None, None);
+        show.status = rate(80_000);
+        assert!(low != show.draw_held(Pane::Main, None, None));
+        show.status = rate(8999);
+        assert!(low == show.draw_held(Pane::Main, None, None));
+    }
+
     const RED: Color = [200, 0, 0, 255];
 
     /// A skin that has only this sheet.

@@ -17,6 +17,8 @@ use super::{Frame, lock, spectrum};
 const AHEAD: usize = 2;
 /// After a song has waited for its sound, it goes on when this part of a second is there.
 const ENOUGH: u32 = 2;
+/// How exact the time of a block is, in seconds.
+const ROUNDING: f64 = 0.001;
 /// How long the sound server needs for what it has, in seconds.
 pub const LATENCY: f64 = 0.25;
 
@@ -351,9 +353,31 @@ impl Deck {
     }
 
     fn queue_song(&self, thread: u64, turn: u64, song: &Song, from: f64) -> Result<(), String> {
-        let mut decoder = Decoder::new(self.songs.open(song)?)?;
-        let is_there = from == 0. || decoder.seek(from)?;
+        let mut reached = from;
+        let decoder = Decoder::new(self.songs.open(song)?)?;
+        self.queue_rest(thread, turn, decoder, &mut reached)
+            .or_else(|_| {
+                // YouTube can begin to send the song in another format, which is another file. Or
+                // the network was gone for a moment.
+                let decoder = Decoder::new(self.songs.open(song)?)?;
+                self.queue_rest(thread, turn, decoder, &mut reached)
+            })
+    }
+
+    /// Queues a song from the time that was `reached`, and moves that on.
+    fn queue_rest(
+        &self,
+        thread: u64,
+        turn: u64,
+        mut decoder: Decoder,
+        reached: &mut f64,
+    ) -> Result<(), String> {
+        let is_there = decoder.start_at(*reached)?;
         while is_there && let Some(block) = decoder.decode()? {
+            if block.seconds + ROUNDING < *reached {
+                continue;
+            }
+            *reached = block.seconds + block.frames.len() as f64 / f64::from(block.rate);
             if !self.queue(thread, turn, block) {
                 break;
             }
@@ -504,16 +528,19 @@ fn kilobits<'a>(blocks: impl Iterator<Item = &'a Block>) -> u32 {
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub mod tests {
     use super::*;
-    use crate::sound::decoder::tests::{MONO, TONE};
+    use crate::sound::decoder::tests::{Broken, MONO, TONE};
     use fake_youtube::eventually;
-    use std::io::Cursor;
+    use std::io::{Cursor, ErrorKind};
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// Songs with the ID `tone` or `mono`. Others do not exist.
+    /// Songs with the ID `tone` or `mono`, and `broken`, which is a tone that cannot be read to its
+    /// end. Others do not exist.
     #[derive(Default)]
     pub struct Shelf {
         /// Nothing arrives while this is true.
         pub is_slow: AtomicBool,
+        /// The next song that someone opens cannot be read to its end.
+        pub is_torn: AtomicBool,
     }
 
     impl Songs for Shelf {
@@ -521,7 +548,13 @@ pub mod tests {
             while self.is_slow.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(1));
             }
+            let is_torn = self.is_torn.swap(false, Ordering::Relaxed);
             match song.id.as_str() {
+                id if is_torn || id == "broken" => {
+                    let middle = TONE.len() as u64 / 2;
+                    let file = Broken(Cursor::new(TONE), middle, ErrorKind::Other);
+                    Ok(Box::new(file))
+                }
                 "tone" => Ok(Box::new(Cursor::new(TONE))),
                 "mono" => Ok(Box::new(Cursor::new(MONO))),
                 id => Err(format!("There is no {id}")),
@@ -639,7 +672,9 @@ pub mod tests {
         assert_eq!(hear(&deck, length as f64 / 44_100., 44_100).len(), length);
         assert_eq!(lock(&deck.inner).played, 0);
         // The next one begins with its first frame.
+        let second = lock(&deck.inner).queue[0].block.seconds;
         let next = hear(&deck, 0.01, 44_100);
+        assert_eq!(deck.status().seconds, second + 0.01);
         assert_eq!(first(&deck), before.len());
         assert_eq!(next[..], before[..441]);
     }
@@ -663,6 +698,59 @@ pub mod tests {
         assert_eq!(deck.status().turn, next);
         hear(&deck, 0.5, 44_100);
         assert!((deck.status().seconds - 1.5).abs() < 0.05);
+    }
+
+    #[test]
+    fn a_song_goes_on_when_its_file_changes() {
+        let whole = deck();
+        whole.play(&song("tone"));
+        let whole = hear(&whole, 3., 44_100);
+        for start in [0, 2] {
+            let shelf = Arc::new(Shelf::default());
+            let deck = Deck::new(shelf.clone());
+            shelf.is_torn.store(start == 0, Ordering::Relaxed);
+            let turn = deck.play(&song("tone"));
+            if start > 0 {
+                // This one starts in the part that is missing.
+                hear(&deck, 0.1, 44_100);
+                shelf.is_torn.store(true, Ordering::Relaxed);
+                deck.seek(f64::from(start));
+            }
+            let frames = hear(&deck, 2.9 - f64::from(start), 44_100);
+            // Nothing is missing, and nothing comes twice. Seeking goes to the next whole block.
+            let first = (start as usize * 44_100).next_multiple_of(1024);
+            let pairs = frames.iter().zip(&whole[first..]);
+            let different = pairs.filter(|(a, b)| (a[0] - b[0]).abs() > 0.01).count();
+            assert_eq!(different, 0, "{start}");
+            let status = deck.status();
+            assert_eq!((status.turn, status.state), (turn, State::Playing));
+        }
+    }
+
+    #[test]
+    fn a_time_a_moment_after_the_start_of_a_block_is_its_start() {
+        let deck = deck();
+        deck.play(&song("tone"));
+        hear(&deck, 1., 44_100);
+        let block = lock(&deck.inner).queue[0].block.seconds;
+        deck.seek(block + ROUNDING);
+        eventually("sound", || !lock(&deck.inner).queue.is_empty());
+        assert_eq!(lock(&deck.inner).queue[0].block.seconds, block);
+    }
+
+    #[test]
+    fn a_song_fails_when_the_rest_never_arrives() {
+        for start in [0., 2.] {
+            let deck = deck();
+            deck.play(&song("broken"));
+            deck.seek(start);
+            eventually("the failure", || {
+                hear(&deck, 0.1, 44_100);
+                deck.status().state == State::Stopped
+            });
+            let failure = End::Failed("YouTube did not send this song".into());
+            assert_eq!(deck.status().end, Some(failure));
+        }
     }
 
     #[test]
@@ -737,6 +825,26 @@ pub mod tests {
         // Nobody can decide what comes after a song that is over.
         assert_eq!(deck.set_next(turn, Some(song("mono"))), None);
         assert_eq!(set_next(&deck, None), next + 1);
+    }
+
+    #[test]
+    fn a_slow_song_that_nobody_wants_anymore_stays_away() {
+        let shelf = Arc::new(Shelf::default());
+        let deck = Deck::new(shelf.clone());
+        deck.play(&song("tone"));
+        set_next(&deck, Some(song("mono")));
+        eventually("sound", || !lock(&deck.inner).queue.is_empty());
+        shelf.is_slow.store(true, Ordering::Relaxed);
+        hear(&deck, 1.5, 44_100);
+        eventually("the next song", || lock(&deck.inner).ahead.is_some());
+        // Its file does not open yet, and meanwhile someone wants another one.
+        let next = set_next(&deck, Some(song("tone")));
+        deck.seek(1.);
+        shelf.is_slow.store(false, Ordering::Relaxed);
+        listen(&deck, 4.5);
+        let status = deck.status();
+        assert_eq!((status.turn, status.channels), (next, 2));
+        assert!((status.seconds - 2.5).abs() < 0.1, "{status:?}");
     }
 
     #[test]

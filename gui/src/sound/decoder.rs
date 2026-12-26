@@ -30,6 +30,8 @@ pub struct Decoder {
     samples: Vec<f32>,
 }
 
+/// Less than the length of a block, in seconds.
+const A_MOMENT: f64 = 0.01;
 const UNKNOWN: &str = "This song has a format that YTMusicFS cannot play";
 
 impl Decoder {
@@ -53,6 +55,12 @@ impl Decoder {
             file,
             samples: Vec::new(),
         })
+    }
+
+    /// Goes to the block before a time, in a song that was just opened: a block only sounds right
+    /// after that one. Returns false when the song ends before it.
+    pub fn start_at(&mut self, seconds: f64) -> Result<bool, String> {
+        Ok(seconds == 0. || self.seek((seconds - A_MOMENT).max(0.))?)
     }
 
     /// Goes to a time in the song. Returns false when the song ends before it.
@@ -196,6 +204,24 @@ pub mod tests {
     }
 
     #[test]
+    fn a_song_starts_with_the_block_before_a_time() {
+        let blocks = decode(&mut open(TONE));
+        let start = |seconds| {
+            let mut decoder = open(TONE);
+            let is_there = decoder.start_at(seconds).unwrap();
+            is_there.then(|| decoder.decode().unwrap().unwrap().seconds)
+        };
+        for (seconds, expected) in [
+            (0., Some(0.)),
+            (0.001, Some(0.)),
+            (blocks[80].seconds, Some(blocks[79].seconds)),
+            (100., None),
+        ] {
+            assert_eq!(start(seconds), expected, "{seconds}");
+        }
+    }
+
+    #[test]
     fn broken_parts_are_skipped() {
         let mut bytes = TONE.to_vec();
         let middle = bytes.len() / 2;
@@ -211,8 +237,8 @@ pub mod tests {
         assert_eq!(error.err().unwrap(), UNKNOWN);
     }
 
-    /// A file whose end cannot be read.
-    struct Broken(Cursor<&'static [u8]>, u64, ErrorKind);
+    /// A file that cannot be read from a place on.
+    pub struct Broken(pub Cursor<&'static [u8]>, pub u64, pub ErrorKind);
 
     impl Read for Broken {
         fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {

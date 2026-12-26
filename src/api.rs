@@ -626,6 +626,16 @@ mod tests {
         youtube.set_answers("search", vec![Answer::Json(results)]);
         let songs = start(&youtube).search("smile").unwrap();
         assert_eq!(songs[0].duration, Some(290));
+        // So can an artist, and YouTube does not tell every duration.
+        let results = fake_youtube::search(&[("aaaaaaaaaa1", "Smile", "First", 290)]);
+        let results = results.to_string().replace("First", "4:44");
+        let results = serde_json::from_str(&results.replace("4:50", "2006")).unwrap();
+        youtube.set_answers("search", vec![Answer::Json(results)]);
+        let songs = start(&youtube).search("smile").unwrap();
+        assert_eq!(
+            (songs[0].artists[0].as_str(), songs[0].duration),
+            ("4:44", None)
+        );
     }
 
     #[test]

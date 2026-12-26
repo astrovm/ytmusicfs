@@ -165,6 +165,8 @@ struct Waiting {
     /// Paths and video IDs.
     queue: VecDeque<(String, String)>,
     running: bool,
+    /// The IDs of dead tracks that had their turn or wait for it.
+    seen: HashSet<String>,
 }
 
 impl Waiting {
@@ -172,6 +174,9 @@ impl Waiting {
     fn next(&mut self) -> Option<(String, String)> {
         let next = self.queue.pop_front();
         self.running = next.is_some();
+        if !self.running {
+            self.seen.clear();
+        }
         next
     }
 }
@@ -192,6 +197,8 @@ pub struct Core {
     precache: Mutex<Waiting>,
     /// Dead tracks that may play again.
     dead: Mutex<Waiting>,
+    /// When what is saved was last deleted, as far as this process knows.
+    cleared: Mutex<f64>,
 }
 
 impl Core {
@@ -202,6 +209,7 @@ impl Core {
         let store = Store::open(&database)
             .with_context(|| format!("Failed to open {}", database.display()))?;
         let store = Arc::new(store);
+        let cleared = Mutex::new(store.cleared());
         let tasks = Arc::new(Tasks::default());
         let stats = Arc::new(Stats::default());
         let ytdlp = YtDlp::new(settings.ytdlp.clone(), &settings.browser)?;
@@ -262,6 +270,7 @@ impl Core {
             }),
             precache: Mutex::default(),
             dead: Mutex::default(),
+            cleared,
         }))
     }
 
@@ -517,9 +526,14 @@ impl Core {
     /// Looks whether the dead tracks of a folder play again, without waiting for the answers.
     /// Only one at a time, because songs that play need `yt-dlp` too.
     pub fn check_dead(self: &Arc<Self>, folder: &str) {
-        let tracks = self.library.unavailable_in(folder).into_iter();
+        let tracks = self.library.unavailable_in(folder);
         let mut dead = lock(&self.dead);
-        dead.queue.extend(tracks.map(|(id, path)| (path, id)));
+        for (id, path) in tracks {
+            // It can be in several folders, and someone can look at them often.
+            if dead.seen.insert(id.clone()) {
+                dead.queue.push_back((path, id));
+            }
+        }
         if !dead.queue.is_empty() && !dead.running {
             dead.running = true;
             let core = Arc::clone(self);
@@ -533,7 +547,7 @@ impl Core {
             let Some((path, id)) = next.filter(|_| !self.tasks.stopping()) else {
                 return;
             };
-            // It can be in several folders.
+            // Someone can have played it since.
             if self.library.unavailable(&id).is_some() {
                 self.repairer.check(&id, Some(&path));
             }
@@ -620,6 +634,16 @@ impl Core {
         let folder = &self.settings.cache_dir;
         let is_asked = |trigger: Trigger| folder.join(trigger.file_name()).exists();
         is_asked(Trigger::Clear) || is_asked(Trigger::Refresh)
+    }
+
+    /// Forgets the library when a mount has deleted what was saved.
+    pub fn notice_clear(&self) {
+        let cleared = self.store.cleared();
+        let known = std::mem::replace(&mut *lock(&self.cleared), cleared);
+        if cleared > known {
+            self.audio.reload();
+            self.library.reload();
+        }
     }
 
     /// Does what other commands asked for. Returns whether the library must be fetched again.
@@ -960,6 +984,13 @@ pub mod tests {
         pub fn clear(&self) {
             self.trigger(Trigger::Clear);
             assert!(self.core.apply_triggers());
+        }
+
+        /// Does what the mount does with the same cache folder, in another process.
+        pub fn act_as_mount(&self) {
+            let mount = open(&self.youtube, &self.folder, quick());
+            assert!(mount.apply_triggers());
+            mount.stop();
         }
 
         /// Starts again some time later, with what is on disk.
@@ -1565,17 +1596,30 @@ pub mod tests {
     }
 
     #[test]
-    fn a_dead_track_of_two_folders_is_checked_once() {
+    fn dead_tracks_are_checked_once() {
         let setup = setup(quick());
         let core = &setup.core;
-        let path = "/playlists/Mix/Artist - One.m4a";
-        setup.youtube.set_track("a1", "141", &audio(5000, 1));
-        core.library.mark_unavailable("a1", path, "gone");
-        let track = (path.to_owned(), "a1".to_owned());
-        lock(&core.dead).queue.extend([track.clone(), track]);
+        core.ensure_tracks("/playlists/Mix");
+        for id in ["a1", "a2"] {
+            core.library.mark_unavailable(id, "/x", "gone");
+        }
+        // YouTube says nothing about this one, for example because there is no network.
+        setup.youtube.set_ytdlp("a1", &["ERROR: Offline".into()]);
+        // As if a thread is at it already.
+        lock(&core.dead).running = true;
+        core.check_dead("/playlists/Mix");
+        let first = lock(&core.dead).next().unwrap();
+        assert_eq!(first.1, "a1");
+        core.check_dead("/playlists/Mix");
+        lock(&core.dead).queue.push_front(first);
+        // Meanwhile, someone found out that this one plays.
+        core.library.forget("a2");
         core.run_dead();
-        assert!(core.library.unavailable("a1").is_none());
-        assert_eq!(setup.youtube.calls_about("a1"), 1);
+        let checked = |id| setup.youtube.calls_about(id);
+        assert_eq!((checked("a1"), checked("a2")), (1, 0));
+        // Someone who asks later gets another answer.
+        core.check_dead("/playlists/Mix");
+        eventually("the second check", || checked("a1") == 2);
     }
 
     #[test]

@@ -620,6 +620,8 @@ mod tests {
         ];
         assert_eq!(found, expected);
         assert_eq!((songs[0].seconds, songs[1].seconds), (None, Some(7)));
+        let text = "#EXTINF:5,Ana - One\n\n# More about it\nhttps://youtu.be/abcdefghij1";
+        assert_eq!(from_m3u(text)[0].title, "One");
         assert_eq!(from_m3u(""), []);
     }
 }

@@ -181,6 +181,7 @@ impl Player<'_> {
 
     fn songs(&self, folder: &str) -> Result<Value> {
         let library = &self.core.library;
+        self.core.notice_clear();
         if library.folder(folder).is_none() {
             // The window can know the folders from an earlier run of this command.
             self.folders(false)?;
@@ -612,6 +613,25 @@ mod tests {
             window.setup.trigger(trigger);
             window.ask(json!({"do": "folders", "new": false}));
             assert_eq!(window.mix(), ["Two", "Three"]);
+            window.close();
+        }
+    }
+
+    #[test]
+    fn a_window_notices_what_the_mount_deleted() {
+        for trigger in [Trigger::Refresh, Trigger::Clear] {
+            let mut window = window();
+            let library = &window.setup.core.library;
+            library.mark_unavailable("a3", "/x", "gone");
+            assert_eq!(window.mix(), ["One", "Two"]);
+            let songs = [("a2", "Two", "Artist", 100), ("a3", "Three", "Artist", 61)];
+            window.setup.youtube.set_playlist("PL1", &songs);
+            assert_eq!(window.mix(), ["One", "Two"]);
+            window.setup.trigger(trigger);
+            window.setup.act_as_mount();
+            assert_eq!(window.mix(), ["Two", "Three"]);
+            assert_eq!(window.mix(), ["Two", "Three"]);
+            assert_eq!(window.setup.youtube.calls_about("PL1"), 2);
             window.close();
         }
     }

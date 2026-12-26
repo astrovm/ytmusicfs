@@ -334,7 +334,7 @@ impl Reader {
                     "{path} is cached in format {format} and streams in {}; starting over",
                     stream.format
                 );
-                self.audio.drop_pieces(handle.id(), &stream.format);
+                self.audio.drop_pieces(handle.id());
                 return Err(Errno::EIO);
             }
             _ => state.format = Some(stream.format.clone()),
@@ -640,7 +640,7 @@ mod tests {
         // Someone downloads it in another format.
         setup.youtube.set_track("a", "140", &small);
         setup.reader.streams.forget("a");
-        setup.reader.audio.drop_pieces("a", "140");
+        setup.reader.audio.drop_pieces("a");
         assert!(setup.reader.precache("a", PATH));
         setup.youtube.set_track("a", "141", &large);
         assert_eq!(setup.reader.size(&handle), 3_000_000);

@@ -19,6 +19,8 @@ use crate::util::{is_within, lock, unix_now};
 pub const MAX_AGE_SECONDS: f64 = 30.0 * 24.0 * 3600.0;
 
 const MAX_KEY_LENGTH: usize = 200;
+/// The time of this row is when all others were deleted.
+const CLEARED: &str = "cleared";
 
 /// Rows the Python version derived from others. It rebuilds them when they are missing, but
 /// would trust them after this version changed what they describe. It also saved sizes by file
@@ -143,6 +145,12 @@ impl Store {
             lock(&self.connection).execute("DELETE FROM cache_entries", []),
             "clear",
         );
+        self.set(CLEARED, true);
+    }
+
+    /// When this process or another one last deleted everything, in seconds since 1970.
+    pub fn cleared(&self) -> f64 {
+        self.get_old(CLEARED).map_or(0., |saved| saved.time)
     }
 }
 
@@ -247,8 +255,11 @@ pub mod tests {
         assert_eq!(saved.value, json!([1, "ü"]));
         assert!((unix_now() - saved.time).abs() < 60.0);
         assert_eq!(store.get("gone"), None);
+        assert!(store.cleared() < 1.);
         store.clear();
         assert_eq!(store.get("/a_processed"), None);
+        let store = Store::open(&folder.path().join("cache.db")).unwrap();
+        assert!((unix_now() - store.cleared()).abs() < 60.);
     }
 
     #[test]
