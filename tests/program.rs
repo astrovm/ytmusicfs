@@ -195,6 +195,7 @@ fn the_installed_program_works() {
 /// Our copies of programs count too, and a service refers to an AppImage, not to its mount.
 fn a_service_starts_what_stays(home: &Path) {
     let program = Path::new(env!("CARGO_BIN_EXE_ytmusicfs"));
+    let is_mac = cfg!(target_os = "macos");
     let ours = home.join(".local/share/ytmusicfs/bin");
     fs::create_dir_all(&ours).unwrap();
     for name in ["deno", "systemctl"] {
@@ -212,12 +213,27 @@ fn a_service_starts_what_stays(home: &Path) {
     };
     let report: serde_json::Value = serde_json::from_str(&run(&["status", "--json"])).unwrap();
     assert_eq!(report["checks"]["js_runtime"], true);
-    assert_eq!(report["checks"]["yt_dlp"], false);
+    // A Mac may have the one of Homebrew, which is not in `PATH` for apps.
+    let homebrew = ["/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp"];
+    let is_there = is_mac && homebrew.iter().any(|program| Path::new(program).exists());
+    assert_eq!(report["checks"]["yt_dlp"], is_there);
     let config = r#"{"last_mount_point": "/music", "last_browser": "brave"}"#;
     fs::write(home.join(".config/ytmusicfs/config.json"), config).unwrap();
-    assert!(run(&["service", "install"]).contains("systemctl enable: ok"));
-    let service = fs::read_to_string(home.join(".config/systemd/user/ytmusicfs.service")).unwrap();
-    let start = "ExecStart=\"/apps/YTMusicFS.AppImage\" mount --foreground --log\n";
+    let (done, file, start) = if is_mac {
+        (
+            "Installed ",
+            "Library/LaunchAgents/io.github.astrovm.YTMusicFS.mount.plist",
+            "<string>/apps/YTMusicFS.AppImage</string>",
+        )
+    } else {
+        (
+            "systemctl enable: ok",
+            ".config/systemd/user/ytmusicfs.service",
+            "ExecStart=\"/apps/YTMusicFS.AppImage\" mount --foreground --log\n",
+        )
+    };
+    assert!(run(&["service", "install"]).contains(done));
+    let service = fs::read_to_string(home.join(file)).unwrap();
     assert!(service.contains(start), "{service}");
 }
 

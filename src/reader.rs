@@ -181,9 +181,16 @@ impl Reader {
 
     /// The size of an open track. It never waits, not even for a read.
     pub fn size(&self, handle: &Handle) -> u64 {
+        self.known_size(handle).unwrap_or(handle.estimated_size)
+    }
+
+    pub fn knows_size(&self, handle: &Handle) -> bool {
+        self.known_size(handle).is_some()
+    }
+
+    fn known_size(&self, handle: &Handle) -> Option<u64> {
         let known = handle.size.get().copied();
-        let known = known.or_else(|| self.audio.size(handle.id()));
-        known.unwrap_or(handle.estimated_size)
+        known.or_else(|| self.audio.size(handle.id()))
     }
 
     /// Reads without waiting for the network. `None` means that [`Self::read`] has to.

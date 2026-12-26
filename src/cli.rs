@@ -16,13 +16,14 @@ use crate::config::{self, BROWSER, Config, MOUNT_POINT};
 use crate::fs::{Core, Settings, Timing, Trigger, VERSION};
 use crate::mount::{SignalWatch, leave_terminal};
 use crate::repair::Plan;
+use crate::service::{self, Action};
+use crate::system::Platform;
 use crate::tools::{self, Tools};
 use crate::{audio, browsers, logging, player, skins, store, system};
 
 const JS_RUNTIMES: [&str; 4] = ["node", "bun", "deno", "qjs"];
 const MOUNT_HINT: &str = "ytmusicfs mount --mount-point ~/Music/ytmusic --browser brave";
 /// Exists while the service starts at login, inside the home folder.
-const SERVICE_LINK: &str = ".config/systemd/user/default.target.wants/ytmusicfs.service";
 /// A background mount prints this once it works. The command that started it then ends.
 const READY: &str = "ytmusicfs: ready";
 
@@ -33,9 +34,11 @@ pub struct Host {
     pub current_dir: PathBuf,
     /// Where programs are looked up.
     pub path: OsString,
-    pub mountinfo: PathBuf,
-    /// Says which distribution this is.
-    pub os_release: PathBuf,
+    pub platform: Platform,
+    /// The mount table, as [`Platform::mounts`] describes it.
+    pub mounts: PathBuf,
+    /// Says which distribution or version this is.
+    pub release: PathBuf,
     /// The address of YouTube Music.
     pub origin: String,
     /// The address of the museum of skins.
@@ -54,12 +57,12 @@ pub struct Terminal<'a> {
 }
 
 impl Terminal<'_> {
-    fn print(&mut self, line: impl Display) -> io::Result<()> {
+    pub fn print(&mut self, line: impl Display) -> io::Result<()> {
         writeln!(self.output, "{line}")
     }
 
     /// Prints what is wrong with what the user asked for.
-    fn complain(&mut self, line: impl Display) -> io::Result<()> {
+    pub fn complain(&mut self, line: impl Display) -> io::Result<()> {
         writeln!(self.errors, "{line}")
     }
 }
@@ -189,7 +192,7 @@ enum Command {
         #[arg(short, long)]
         debug: bool,
     },
-    /// Manage the systemd user service
+    /// Manage the mount that starts at login
     Service {
         /// Enable debug logging
         #[arg(short, long, global = true)]
@@ -253,8 +256,9 @@ pub fn main(origin: &str, museum: &str) -> ExitCode {
         home,
         current_dir: std::env::current_dir().unwrap_or_else(|_| "/".into()),
         path: tools.path(),
-        mountinfo: "/proc/self/mountinfo".into(),
-        os_release: "/etc/os-release".into(),
+        platform: Platform::HERE,
+        mounts: Platform::HERE.mounts().into(),
+        release: Platform::HERE.release().into(),
         origin: origin.to_owned(),
         museum: museum.to_owned(),
         program: system::lasting_program(
@@ -391,13 +395,29 @@ impl Host {
         system::resolve(path, &self.home, &self.current_dir)
     }
 
-    fn fuse_install_command(&self) -> Option<&'static str> {
-        let os_release = std::fs::read_to_string(&self.os_release).unwrap_or_default();
-        system::fuse_install_command(&os_release)
+    /// The text that says which distribution or version this is.
+    fn release(&self) -> String {
+        std::fs::read_to_string(&self.release).unwrap_or_default()
+    }
+
+    /// Whether the system has what a mount needs.
+    fn can_mount(&self) -> bool {
+        match self.platform {
+            Platform::Linux => self.unmount_program().is_some(),
+            Platform::Mac => system::is_new_mac(&self.release()),
+        }
+    }
+
+    fn unmount_program(&self) -> Option<PathBuf> {
+        system::unmount_program(self.platform, &self.path)
+    }
+
+    fn active_mounts(&self) -> Vec<PathBuf> {
+        system::active_mounts(self.platform, &self.mounts)
     }
 
     fn active_mount(&self) -> Option<PathBuf> {
-        system::active_mounts(&self.mountinfo).into_iter().next()
+        self.active_mounts().into_iter().next()
     }
 
     fn core(&self, config: &Config, browser: &str) -> Result<Arc<Core>> {
@@ -492,7 +512,7 @@ fn mount(
 }
 
 fn unmount(host: &Host, config: &Config, mount_point: Option<PathBuf>) -> Result<u8> {
-    let active = system::active_mounts(&host.mountinfo);
+    let active = host.active_mounts();
     let forget = |path: &Path| config.clear_mount("mount_point", &json!(path.to_string_lossy()));
     let mount_point = match mount_point {
         Some(path) => host.resolve(&path),
@@ -509,9 +529,11 @@ fn unmount(host: &Host, config: &Config, mount_point: Option<PathBuf>) -> Result
         forget(&mount_point);
         bail!("No active mount at {}", mount_point.display());
     }
-    let program = system::unmount_program(&host.path)
-        .context("Missing fusermount or fusermount3 in PATH.")?;
-    system::unmount(&program, &mount_point).context("Unmount failed")?;
+    let program = host.unmount_program().context(match host.platform {
+        Platform::Linux => "Missing fusermount or fusermount3 in PATH.",
+        Platform::Mac => "Missing umount in PATH.",
+    })?;
+    system::unmount(host.platform, &program, &mount_point).context("Unmount failed")?;
     forget(&mount_point);
     info!("Unmounted {}", mount_point.display());
     Ok(0)
@@ -582,8 +604,12 @@ fn settings(
 /// What a mount needs, and whether it is there.
 fn checks(host: &Host, config: &Config) -> [(&'static str, bool); 4] {
     let has = |program| system::which(program, &host.path).is_some();
+    let mount = match host.platform {
+        Platform::Linux => "fusermount",
+        Platform::Mac => "macOS 27 or later",
+    };
     [
-        ("fusermount", system::unmount_program(&host.path).is_some()),
+        (mount, host.can_mount()),
         ("yt-dlp", has("yt-dlp")),
         ("js runtime", JS_RUNTIMES.into_iter().any(has)),
         (
@@ -601,15 +627,12 @@ fn report(host: &Host, config: &Config) -> Value {
     let songs = std::fs::read_dir(config.cache_dir.join("audio")).into_iter();
     let songs = songs.flatten().flatten().map(|file| file.path());
     let songs = songs.filter(|file| file.extension() == Some(OsStr::new("m4a")));
-    let service = std::fs::read_to_string(service_path(host)).ok();
-    let service_program = service.iter().flat_map(|text| text.lines());
-    let service_program = service_program.filter_map(started_program).next();
     json!({
         "version": VERSION,
         "mount_point": config::text(&saved, MOUNT_POINT),
         "default_mount_point": host.home.join("Music/ytmusic"),
         "browser": config::text(&saved, BROWSER),
-        "browsers": browsers::installed(&host.home),
+        "browsers": browsers::installed(host.platform, &host.home),
         "active_mount": host.active_mount(),
         "checks": {
             "fusermount": fusermount,
@@ -617,14 +640,8 @@ fn report(host: &Host, config: &Config) -> Value {
             "js_runtime": js_runtime,
             "cache_writable": cache_writable,
         },
-        "fuse_install_command": host.fuse_install_command(),
-        "service": {
-            "available": system::which("systemctl", &host.path).is_some(),
-            // systemd ignores a link to a file that someone deleted.
-            "enabled": service.is_some() && host.home.join(SERVICE_LINK).is_symlink(),
-            // For example after an AppImage was moved.
-            "broken": service_program.is_some_and(|program| !program.exists()),
-        },
+        "fuse_install_command": system::fuse_install_command(&host.release()),
+        "service": service::report(host),
         "cache": {
             "songs": songs.count(),
             "bytes": audio_sizes(&config.cache_dir).iter().sum::<u64>(),
@@ -638,8 +655,8 @@ fn doctor(host: &Host, config: &Config, terminal: &mut Terminal) -> Result<u8> {
         let result = if works { "ok" } else { "missing" };
         terminal.print(format!("{name}: {result}"))?;
     }
-    let has_fuse = system::unmount_program(&host.path).is_some();
-    if let Some(command) = host.fuse_install_command().filter(|_| !has_fuse) {
+    let command = system::fuse_install_command(&host.release());
+    if let Some(command) = command.filter(|_| !host.can_mount()) {
         terminal.print(format!("Install FUSE with: {command}"))?;
     }
     Ok(u8::from(checks.iter().any(|(_, works)| !works)))
@@ -743,7 +760,7 @@ fn saved_browser(config: &Config) -> Result<String> {
 /// in the window.
 fn likely_browser(host: &Host, config: &Config) -> Result<String> {
     saved_browser(config).or_else(|error| {
-        let found = browsers::installed(&host.home);
+        let found = browsers::installed(host.platform, &host.home);
         let first = found.first().and_then(|browser| browser["value"].as_str());
         first.map(str::to_owned).ok_or(error)
     })
@@ -872,122 +889,25 @@ fn logs(file: &Path, tail: u32, only_path: bool, terminal: &mut Terminal) -> Res
 }
 
 fn service(host: &Host, action: ServiceAction, terminal: &mut Terminal) -> Result<u8> {
-    match action {
-        ServiceAction::Install => install_service(host, terminal),
-        ServiceAction::Uninstall => uninstall_service(host, terminal),
-        ServiceAction::Start => systemctl(host, "start", terminal),
-        ServiceAction::Stop => systemctl(host, "stop", terminal),
-        ServiceAction::Restart => systemctl(host, "restart", terminal),
-        ServiceAction::Status => systemctl(host, "status", terminal),
-    }
-}
-
-fn install_service(host: &Host, terminal: &mut Terminal) -> Result<u8> {
-    let saved = Config::new(&host.home, None)?.load();
-    if config::text(&saved, MOUNT_POINT).is_none() || config::text(&saved, BROWSER).is_none() {
-        terminal.complain(format!("Missing saved mount settings. Run: {MOUNT_HINT}"))?;
-        return Ok(1);
-    }
-    let file = service_path(host);
-    std::fs::create_dir_all(file.with_file_name(""))?;
-    std::fs::write(
-        &file,
-        service_file(
-            &host.program.to_string_lossy(),
-            &host.path.to_string_lossy(),
-        ),
-    )?;
-    terminal.print(format!("Installed {}", file.display()))?;
-    match systemctl(host, "daemon-reload", terminal)? {
-        0 => systemctl(host, "enable", terminal),
-        code => Ok(code),
-    }
-}
-
-fn uninstall_service(host: &Host, terminal: &mut Terminal) -> Result<u8> {
-    let file = service_path(host);
-    if !file.exists() {
-        terminal.complain("The service is not installed.")?;
-        return Ok(1);
-    }
-    let code = systemctl(host, "disable", terminal)?;
-    if code != 0 {
-        return Ok(code);
-    }
-    std::fs::remove_file(&file)?;
-    terminal.print(format!("Removed {}", file.display()))?;
-    systemctl(host, "daemon-reload", terminal)
-}
-
-fn service_path(host: &Host) -> PathBuf {
-    host.home.join(".config/systemd/user/ytmusicfs.service")
-}
-
-/// The program that a line of our service file starts.
-fn started_program(line: &str) -> Option<PathBuf> {
-    let quoted = line.strip_prefix("ExecStart=\"")?;
-    let (quoted, _) = quoted.rsplit_once("\" mount --foreground")?;
-    let mut program = String::new();
-    let mut characters = quoted.chars();
-    while let Some(character) = characters.next() {
-        program.push(character);
-        // The next one is escaped with the same character, or with a backslash before it.
-        match character {
-            '\\' => {
-                program.pop();
-                program.extend(characters.next());
+    let action = match action {
+        ServiceAction::Install => {
+            let saved = Config::new(&host.home, None)?.load();
+            if [MOUNT_POINT, BROWSER]
+                .map(|key| config::text(&saved, key))
+                .contains(&None)
+            {
+                terminal.complain(format!("Missing saved mount settings. Run: {MOUNT_HINT}"))?;
+                return Ok(1);
             }
-            '%' => {
-                characters.next();
-            }
-            _ => {}
+            return service::install(host, terminal);
         }
-    }
-    Some(program.into())
-}
-
-/// The service gets today's `PATH`, because systemd's own does not have the folders where
-/// `yt-dlp` and JavaScript runtimes usually are.
-fn service_file(program: &str, path: &str) -> String {
-    let quote = |text: &str| {
-        let text = text.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("\"{}\"", text.replace('%', "%%"))
+        ServiceAction::Uninstall => return service::uninstall(host, terminal),
+        ServiceAction::Start => Action::Start,
+        ServiceAction::Stop => Action::Stop,
+        ServiceAction::Restart => Action::Restart,
+        ServiceAction::Status => Action::Status,
     };
-    // systemd replaces variables in arguments, but not in the name of the program.
-    let program = quote(program);
-    let path = quote(&format!("PATH={path}"));
-    format!(
-        "[Unit]\n\
-         Description=YTMusicFS mount\n\
-         \n\
-         [Service]\n\
-         Type=simple\n\
-         Environment={path}\n\
-         ExecStart={program} mount --foreground --log\n\
-         ExecStop={program} unmount\n\
-         Restart=on-failure\n\
-         \n\
-         [Install]\n\
-         WantedBy=default.target\n"
-    )
-}
-
-fn systemctl(host: &Host, action: &str, terminal: &mut Terminal) -> Result<u8> {
-    let Some(program) = system::which("systemctl", &host.path) else {
-        terminal.complain("Missing systemctl in PATH.")?;
-        return Ok(1);
-    };
-    let mut command = Process::new(program);
-    command.args(["--user", action]);
-    if action != "daemon-reload" {
-        command.arg("ytmusicfs.service");
-    }
-    if let Err(error) = system::run(&mut command) {
-        terminal.complain(format!("systemctl {action} failed: {error:#}"))?;
-        return Ok(1);
-    }
-    terminal.print(format!("systemctl {action}: ok"))?;
-    Ok(0)
+    service::control(host, action, terminal)
 }
 
 #[cfg(test)]
@@ -996,7 +916,7 @@ mod tests {
     use super::*;
     use crate::fs::tests::quick;
     use crate::tools::tests::sha256;
-    use fake_youtube::{Answer, YouTube, playlist, search};
+    use fake_youtube::{Answer, READ_ONLY, YouTube, playlist, search};
     use std::time::Duration;
     use tempfile::TempDir;
 
@@ -1037,8 +957,9 @@ mod tests {
                 home: home.path().to_owned(),
                 current_dir: home.path().to_owned(),
                 path: youtube.programs().into(),
-                mountinfo: home.path().join("mountinfo"),
-                os_release: home.path().join("os-release"),
+                platform: Platform::Linux,
+                mounts: home.path().join("mountinfo"),
+                release: home.path().join("os-release"),
                 origin: youtube.origin.clone(),
                 museum: youtube.origin.clone(),
                 program: "/apps/ytmusicfs".into(),
@@ -1050,6 +971,25 @@ mod tests {
                 home,
                 host,
             }
+        }
+
+        /// A Mac with this version, and a mount table that is empty.
+        fn mac(version: &str) -> Self {
+            let mut computer = Self::new();
+            computer.host.platform = Platform::Mac;
+            computer.host.mounts = computer.path("mount");
+            computer.set_mac_mounts("");
+            computer.host.release = computer.path("SystemVersion.plist");
+            computer.write(
+                "SystemVersion.plist",
+                &format!("\t<key>ProductVersion</key>\n\t<string>{version}</string>\n"),
+            );
+            computer
+        }
+
+        fn set_mac_mounts(&self, table: &str) {
+            let script = format!("cat <<'END'\n/dev/disk1 on / (apfs, local)\n{table}END");
+            fake_youtube::write_program(&self.host.mounts, &script);
         }
 
         fn answer(&self, line: &str, input: &str) -> Outcome {
@@ -1480,11 +1420,10 @@ mod tests {
     #[test]
     fn a_cache_folder_that_is_read_only_is_reported() {
         let computer = Computer::new();
-        // Nobody can write there, whoever runs the test.
-        let (code, output, _) = computer.run("doctor -c /proc/self");
+        let (code, output, _) = computer.run(&format!("doctor -c {READ_ONLY}"));
         assert_eq!(code, Ok(1));
         assert!(output.contains("cache dir writable: missing\n"), "{output}");
-        let error = computer.error("status -c /proc/self/no");
+        let error = computer.error(&format!("status -c {READ_ONLY}/no"));
         assert!(error.starts_with("Failed to create the config folders: "));
     }
 
@@ -2018,19 +1957,6 @@ mod tests {
     }
 
     #[test]
-    fn a_service_file_names_its_program() {
-        for program in ["/usr/bin/ytmusicfs", "/a b/$x%\"\\n%%.AppImage"] {
-            let text = service_file(program, "/bin");
-            let started: Vec<_> = text.lines().filter_map(started_program).collect();
-            assert_eq!(started, [Path::new(program)]);
-        }
-        assert_eq!(started_program("ExecStart=\"/bin/other\" -x"), None);
-        // From before there was a log file for it.
-        let old = "ExecStart=\"/bin/ytmusicfs\" mount --foreground";
-        assert_eq!(started_program(old), Some("/bin/ytmusicfs".into()));
-    }
-
-    #[test]
     fn setup_downloads_what_a_mount_needs() {
         let computer = Computer::new();
         assert!(
@@ -2089,7 +2015,8 @@ mod tests {
         computer.write(".cache/ytmusicfs/audio/a.status", "1");
         computer.write(".cache/ytmusicfs/audio/b.m4a", "123");
         computer.print("service install");
-        let link = computer.path(SERVICE_LINK);
+        let link = ".config/systemd/user/default.target.wants/ytmusicfs.service";
+        let link = computer.path(link);
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink("anywhere", link).unwrap();
         assert_eq!(
@@ -2113,31 +2040,16 @@ mod tests {
                 "cache": {"songs": 2, "bytes": 9},
             })
         );
-        let text = service_file(&computer.display("mountinfo"), "/bin");
-        computer.write(".config/systemd/user/ytmusicfs.service", &text);
+        let program = computer.path("mountinfo");
+        let host = Host {
+            program,
+            ..computer.host.clone()
+        };
+        assert_eq!(answer(&host, "service install", "").0, Ok(0));
         assert_eq!(report()["service"]["broken"], false);
         std::fs::remove_file(computer.path(".config/systemd/user/ytmusicfs.service")).unwrap();
         let removed = json!({"available": true, "enabled": false, "broken": false});
         assert_eq!(report()["service"], removed);
-    }
-
-    #[test]
-    fn a_service_file_survives_special_characters() {
-        assert_eq!(
-            service_file("/a b/$x%\"\\", "/bin:/100%"),
-            "[Unit]\n\
-             Description=YTMusicFS mount\n\
-             \n\
-             [Service]\n\
-             Type=simple\n\
-             Environment=\"PATH=/bin:/100%%\"\n\
-             ExecStart=\"/a b/$x%%\\\"\\\\\" mount --foreground --log\n\
-             ExecStop=\"/a b/$x%%\\\"\\\\\" unmount\n\
-             Restart=on-failure\n\
-             \n\
-             [Install]\n\
-             WantedBy=default.target\n"
-        );
     }
 
     #[test]
@@ -2158,6 +2070,166 @@ mod tests {
             let expected = format!("systemctl --user {action} ytmusicfs.service");
             assert_eq!(calls.last(), Some(&expected));
         }
+    }
+
+    /// A `launchctl` that knows one agent. It ends a while after it was asked to.
+    const LAUNCHCTL: &str = r#"
+cd "${0%/*}"
+echo "launchctl $*" >>calls
+case $1 in
+    print)
+        [ -f state ] || exit 113
+        cat state
+        if [ -f ends ]; then mv state ended; fi
+        ;;
+    bootstrap) echo "state = running" >state ;;
+    bootout) echo "state = SIGTERMed" >state; : >ends ;;
+esac"#;
+
+    #[test]
+    fn a_mac_starts_an_agent_at_login() {
+        let computer = Computer::mac("27.0");
+        computer.print("config set mount-point music");
+        computer.print("config set browser brave");
+        let service = || {
+            let report: Value = serde_json::from_str(&computer.print("status --json")).unwrap();
+            report["service"].clone()
+        };
+        let expected = |available: bool, enabled: bool| json!({"available": available, "enabled": enabled, "broken": enabled});
+        assert_eq!(service(), expected(false, false));
+        for action in ["start", "stop", "restart", "status"] {
+            let (code, output, errors) = computer.run(&format!("service {action}"));
+            assert_eq!((code, output.as_str()), (Ok(1), ""));
+            assert_eq!(errors, "Missing launchctl in PATH.\n");
+        }
+
+        let folder = computer.youtube.programs();
+        fake_youtube::write_program(&folder.join("launchctl"), LAUNCHCTL);
+        let file = "Library/LaunchAgents/io.github.astrovm.YTMusicFS.mount.plist";
+        let file = computer.display(file);
+        assert_eq!(
+            computer.print("service install"),
+            format!("Installed {file}\n")
+        );
+        // Nothing is at /apps/ytmusicfs.
+        assert_eq!(service(), expected(true, true));
+
+        let domain = format!("gui/{}", nix::unistd::getuid());
+        let agent = format!("{domain}/io.github.astrovm.YTMusicFS.mount");
+        let calls = |line: &str, code: u8, text: &str, expected: &[&str]| {
+            let _none = std::fs::remove_file(folder.join("calls"));
+            let (result, output, errors) = computer.run(line);
+            assert_eq!(
+                (result, output, errors.as_str()),
+                (Ok(code), text.into(), "")
+            );
+            let expected = expected.iter().map(|call| format!("launchctl {call}"));
+            assert_eq!(computer.youtube.calls(), expected.collect::<Vec<_>>());
+        };
+        let print = format!("print {agent}");
+        let nothing = "The service does not run.\n";
+        calls("service stop", 0, nothing, &[&print]);
+        calls("service status", 1, nothing, &[&print]);
+        let bootstrap = format!("bootstrap {domain} {file}");
+        let started = "launchctl bootstrap: ok\n";
+        calls("service start", 0, started, &[&print, &bootstrap]);
+        calls("service status", 0, "The service runs.\n", &[&print]);
+        let started = "launchctl kickstart: ok\n";
+        let kickstart = format!("kickstart {agent}");
+        calls("service start", 0, started, &[&print, &kickstart]);
+        let kickstart = format!("kickstart -k {agent}");
+        calls("service restart", 0, started, &[&print, &kickstart]);
+        // It waits for the end.
+        let bootout = format!("bootout {agent}");
+        let stopped = "launchctl bootout: ok\n";
+        calls(
+            "service stop",
+            0,
+            stopped,
+            &[&print, &bootout, &print, &print],
+        );
+        std::fs::remove_file(folder.join("ends")).unwrap();
+        // The mount ended by itself.
+        std::fs::write(folder.join("state"), "state = not running\n").unwrap();
+        calls("service status", 1, nothing, &[&print]);
+        std::fs::remove_file(folder.join("state")).unwrap();
+        let started = "launchctl bootstrap: ok\n";
+        calls("service restart", 0, started, &[&print, &bootstrap]);
+
+        assert_eq!(
+            computer.print("service uninstall"),
+            format!("Removed {file}\n")
+        );
+        assert_eq!(service(), expected(true, false));
+    }
+
+    #[test]
+    fn a_mac_says_why_an_agent_does_not_stop() {
+        let computer = Computer::mac("27.0");
+        let script = "case $1 in bootout) echo 'not now' >&2; exit 5;; esac";
+        let program = computer.youtube.programs().join("launchctl");
+        fake_youtube::write_program(&program, script);
+        let (code, output, errors) = computer.run("service stop");
+        assert_eq!((code, output.as_str()), (Ok(1), ""));
+        assert_eq!(errors, "launchctl bootout failed: not now\n");
+    }
+
+    #[test]
+    fn a_mac_unmounts_with_its_own_program() {
+        let computer = Computer::mac("27.1");
+        assert_eq!(
+            computer.error("unmount"),
+            "No active ytmusicfs mount found."
+        );
+        let music = computer.display("my music");
+        let table = format!(
+            "</tmp/fuser-1/nfs>:/ytmusicfs on {music} (nfs, nodev, nosuid, read-only)\n\
+             </tmp/fuser-2/nfs>:/other on /other (nfs, nodev)\n\
+             server:/ytmusicfs on /server (nfs, nodev)\n\
+             </tmp/fuser-3/nfs>:/ytmusicfs on /strange (apfs, local)\n"
+        );
+        computer.set_mac_mounts(&table);
+        assert!(
+            computer
+                .print("status")
+                .ends_with(&format!("Active mount: {music}\n"))
+        );
+        assert_eq!(computer.error("unmount"), "Missing umount in PATH.");
+        computer.youtube.add_program("umount");
+        assert_eq!(computer.print("unmount"), "");
+        assert_eq!(computer.youtube.calls(), [format!("umount {music}")]);
+    }
+
+    #[test]
+    fn a_mac_needs_a_version_that_can_mount() {
+        for (version, works) in [
+            ("27.0", true),
+            ("27", true),
+            ("28.1.2", true),
+            ("26.9", false),
+            ("x", false),
+        ] {
+            let computer = Computer::mac(version);
+            computer.youtube.add_program("deno");
+            let (code, output, _) = computer.run("doctor");
+            let mount = if works { "ok" } else { "missing" };
+            assert_eq!(
+                (code, output),
+                (
+                    Ok(u8::from(!works)),
+                    format!(
+                        "macOS 27 or later: {mount}\nyt-dlp: ok\njs runtime: ok\n\
+                         cache dir writable: ok\n"
+                    )
+                )
+            );
+            let report: Value = serde_json::from_str(&computer.print("status --json")).unwrap();
+            assert_eq!(report["checks"]["fusermount"], works);
+            assert_eq!(report["fuse_install_command"], Value::Null);
+        }
+        let computer = Computer::mac("27.0");
+        std::fs::remove_file(computer.path("SystemVersion.plist")).unwrap();
+        assert!(computer.run("doctor").1.contains("later: missing\n"));
     }
 
     #[test]

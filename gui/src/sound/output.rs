@@ -14,7 +14,10 @@ use pulseaudio::protocol::{self, ChannelMap, Prop, SampleFormat, SampleSpec};
 use pulseaudio::{Client, ClientError, PlaybackSource, PlaybackStream};
 
 use super::Frame;
-use super::deck::{Action, Deck, LATENCY, Wanted};
+use super::deck::{Action, Deck, Wanted};
+
+/// How long the sound server needs for what it has, in seconds.
+pub const LATENCY: f64 = 0.25;
 
 /// How often to look whether the server is still there. What it has is heard long before.
 const CHECK: Duration = Duration::from_secs(1);

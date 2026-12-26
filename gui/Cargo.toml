@@ -15,7 +15,6 @@ futures = "0.3.32"
 gpui = { version = "0.3.0", default-features = false }
 gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
 image = { version = "0.25.10", default-features = false, features = ["bmp", "png"] }
-pulseaudio = "0.3.2"
 rustfft = "6.4.1"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -23,6 +22,15 @@ symphonia = { version = "0.6.1", default-features = false, features = ["aac", "i
 tempfile = "3.27.0"
 zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2"] }
 
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+pulseaudio = "0.3.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+coreaudio-rs = { version = "0.14.2", default-features = false, features = ["audio_toolbox"] }
+# Without this, only the whole Xcode can build it, not its command line tools.
+gpui_platform = { version = "0.3.0", default-features = false, features = ["runtime_shaders"] }
+objc2 = { version = "0.6.4", default-features = false }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSResponder", "NSWindow"] }
 
 [dev-dependencies]
 gpui = { version = "0.3.0", default-features = false, features = ["test-support"] }

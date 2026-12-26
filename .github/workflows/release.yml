@@ -32,6 +32,9 @@ jobs:
   packages:
     needs: version
     uses: ./.github/workflows/packages.yml
+    secrets:
+      MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
+      MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
 
   publish:
     name: Publish
@@ -54,6 +57,46 @@ jobs:
           cd packages
           sha256sum -- * > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes -- *
+
+  # Homebrew reads Casks/ytmusicfs.rb from this repository.
+  homebrew:
+    name: Update the Homebrew cask
+    needs: publish
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    env:
+      # A pull request of the usual token would not start its checks.
+      GH_TOKEN: ${{ secrets.HOMEBREW_REPO_TOKEN }}
+      VERSION: ${{ github.ref_name }}
+    steps:
+      - name: Look for the token
+        if: env.GH_TOKEN == ''
+        run: echo '::warning::Without the secret HOMEBREW_REPO_TOKEN, Homebrew keeps the old version.'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.GH_TOKEN != ''
+        with:
+          ref: main
+          token: ${{ secrets.HOMEBREW_REPO_TOKEN }}
+      - name: Ask for the new version
+        if: env.GH_TOKEN != ''
+        run: |
+          gh release download "$VERSION" --pattern SHA256SUMS --dir "$RUNNER_TEMP"
+          scripts/homebrew.sh "${VERSION#v}" "$RUNNER_TEMP/SHA256SUMS"
+          git add Casks
+          if git diff --cached --quiet; then
+            echo 'It already has this version.'
+            exit 0
+          fi
+          branch=release/homebrew-$VERSION
+          title="chore: publish $VERSION with Homebrew"
+          git switch --create "$branch"
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "$title"
+          git push --force origin "$branch"
+          gh pr view "$branch" --json state --jq .state | grep -qx OPEN ||
+            gh pr create --head "$branch" --title "$title" \
+              --body "The checksums of the apps for Macs in the release $VERSION."
+          gh pr merge "$branch" --auto --squash --delete-branch
 
   # Not part of `publish`, so that it can be repeated: a release can only be created once.
   flatpak:

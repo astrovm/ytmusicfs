@@ -13,6 +13,7 @@ use super::Player;
 use super::controls::{Act, Menu, Page, Pane};
 use super::list::Order;
 use super::settings::{BarStyle, Picture, Settings, WaveStyle};
+use crate::desktop;
 use crate::skin::ORIGINALS;
 use crate::sound::equalizer;
 use crate::theme::Theme;
@@ -253,7 +254,9 @@ impl Open {
         };
         let open = move |options, cx: &mut AsyncApp| {
             let view = view.clone();
-            cx.update(|cx| cx.open_window(options, |_, cx| cx.new(|_| view)))
+            cx.update(|cx| {
+                cx.open_window(options, |window, cx| cx.new(|cx| view.watch(window, cx)))
+            })
         };
         cx.spawn(async move |cx| {
             let origin = Point::default();
@@ -306,6 +309,23 @@ pub struct View {
     scroll: ScrollHandle,
 }
 
+impl View {
+    /// Gives the keyboard back to the player when a click brought it here.
+    fn watch(self, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe_window_activation(window, |view, window, cx| {
+            let player = view.window;
+            // The player can be closed already.
+            if window.is_window_active() {
+                let _gone = player.update(cx, |_, window, _| window.activate_window());
+            } else {
+                let _gone = view.player.update(cx, |_, cx| Player::leave(player, cx));
+            }
+        })
+        .detach();
+        self
+    }
+}
+
 impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(window.appearance());
@@ -342,7 +362,7 @@ impl Render for View {
                 })
                 .child(div().w(px(16.)).flex_none().child(item.mark()))
                 .child(div().flex_1().truncate().child(item.name.clone()))
-                .child(div().flex_none().text_sm().child(item.keys))
+                .child(div().flex_none().text_sm().child(desktop::keys(item.keys)))
                 .on_hover(move |is_over, _, cx| {
                     let row = is_over.then_some(index);
                     let _closed = hovered.update(cx, |player, cx| player.point_at_item(row, cx));

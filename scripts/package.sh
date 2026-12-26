@@ -6,10 +6,12 @@
 #                                      appimagetool and of the program that starts an AppImage
 #        scripts/package.sh flatpak    needs flatpak-builder and the runtime in packaging/*.yml
 # The last three pack what `build` made, into build/packages.
+#        scripts/package.sh mac        builds and packs the app, on a Mac. It is signed with
+#                                      SIGNING_IDENTITY from SIGNING_KEYCHAIN, when they are set.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 id=io.github.astrovm.YTMusicFS
-arch=$(uname -m)
+arch=$(uname -m | sed 's/^arm64$/aarch64/')
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 name=YTMusicFS-v$version
 programs=build/programs
@@ -27,6 +29,42 @@ copy_libraries() {
         [[ -n $path ]] || { echo "Missing $library" >&2; exit 1; }
         cp -L "$path" "$folder/"
     done
+}
+
+copy_licenses() {
+    local crates folder=$1
+    crates=$(echo "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/)
+    cp "$crates"gpui-0.*/LICENSE-APACHE "$folder/GPUI-LICENSE"
+    # This license asks to say where the source is.
+    {
+        echo 'YTMusicFS reads songs with Symphonia, without changes to it.'
+        echo 'Its source is at https://github.com/pdeljanov/Symphonia, with this license:'
+        echo
+        cat "$crates"symphonia-0.*/LICENSE
+    } >"$folder/SYMPHONIA-LICENSE"
+}
+
+# Every size of the icon, in the file that a Mac wants.
+draw_icon() {
+    local folder=build/YTMusicFS.iconset pair
+    rm -rf "$folder"
+    mkdir -p "$folder"
+    for pair in 16:16x16 32:16x16@2x 32:32x32 64:32x32@2x 128:128x128 256:128x128@2x \
+        256:256x256 512:256x256@2x 512:512x512 1024:512x512@2x; do
+        sips -s format png -z "${pair%%:*}" "${pair%%:*}" gui/assets/icon.svg \
+            --out "$folder/icon_${pair#*:}.png" >/dev/null
+    done
+    iconutil -c icns "$folder" -o "$1"
+    rm -r "$folder"
+}
+
+# Without a certificate, it can start, but macOS forgets what the user allowed at every update.
+sign() {
+    local options=(--force --timestamp=none --sign "${SIGNING_IDENTITY:--}")
+    [[ -z ${SIGNING_KEYCHAIN:-} ]] || options+=(--keychain "$SIGNING_KEYCHAIN")
+    codesign "${options[@]}" --identifier "$id.command" "$1/Contents/MacOS/ytmusicfs"
+    codesign "${options[@]}" --identifier "$id" "$1"
+    codesign --verify --deep --strict "$1"
 }
 
 case "${1:-}" in
@@ -52,14 +90,7 @@ case "${1:-}" in
         mkdir -p "$programs"
         cp "$CARGO_TARGET_DIR/$target/release/ytmusicfs" "$CARGO_TARGET_DIR/release/ytmusicfs-gui" \
             "$programs/"
-        cp "$CARGO_HOME"/registry/src/*/gpui-0.*/LICENSE-APACHE "$programs/GPUI-LICENSE"
-        # This license asks to say where the source is.
-        {
-            echo 'YTMusicFS reads songs with Symphonia, without changes to it.'
-            echo 'Its source is at https://github.com/pdeljanov/Symphonia, with this license:'
-            echo
-            cat "$CARGO_HOME"/registry/src/*/symphonia-0.*/LICENSE
-        } >"$programs/SYMPHONIA-LICENSE"
+        copy_licenses "$programs"
         copy_libraries "$programs/lib"
         ;;
     archive)
@@ -106,8 +137,27 @@ case "${1:-}" in
         flatpak build-bundle --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo \
             build/flatpak-repo "$packages/$name-$arch.flatpak" "$id"
         ;;
+    mac)
+        app=build/YTMusicFS.app
+        contents=$app/Contents
+        target=${CARGO_TARGET_DIR:-target}/release
+        # One after the other, as on Linux. Built together, they would share the features of
+        # their libraries.
+        cargo build --release --locked --package ytmusicfs
+        cargo build --release --locked --package ytmusicfs-gui
+        rm -rf "$app"
+        mkdir -p "$contents/MacOS" "$contents/Resources" "$packages"
+        cp "$target"/ytmusicfs{,-gui} "$contents/MacOS/"
+        cp LICENSE "$contents/Resources/"
+        copy_licenses "$contents/Resources"
+        draw_icon "$contents/Resources/YTMusicFS.icns"
+        sed "s/@VERSION@/$version/" packaging/Info.plist >"$contents/Info.plist"
+        plutil -lint "$contents/Info.plist" >/dev/null
+        sign "$app"
+        ditto -c -k --keepParent "$app" "$packages/$name-macos-$arch.zip"
+        ;;
     *)
-        echo 'Usage: scripts/package.sh build|archive|appimage|flatpak' >&2
+        echo 'Usage: scripts/package.sh build|archive|appimage|flatpak|mac' >&2
         exit 2
         ;;
 esac

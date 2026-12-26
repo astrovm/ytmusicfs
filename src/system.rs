@@ -9,6 +9,41 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
+/// The first version that can mount a folder without a kernel extension.
+const FIRST_MAC: u32 = 27;
+
+/// What kind of computer this is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    Linux,
+    Mac,
+}
+
+impl Platform {
+    /// The one that this program is for.
+    pub const HERE: Self = if cfg!(target_os = "macos") {
+        Self::Mac
+    } else {
+        Self::Linux
+    };
+
+    /// The mount table: a file on Linux, and a program that prints it on a Mac.
+    pub const fn mounts(self) -> &'static str {
+        match self {
+            Self::Linux => "/proc/self/mountinfo",
+            Self::Mac => "/sbin/mount",
+        }
+    }
+
+    /// The file that tells the version of the system.
+    pub const fn release(self) -> &'static str {
+        match self {
+            Self::Linux => "/etc/os-release",
+            Self::Mac => "/System/Library/CoreServices/SystemVersion.plist",
+        }
+    }
+}
+
 /// Finds a program the way a shell does.
 pub fn which(program: &str, path: &OsStr) -> Option<PathBuf> {
     std::env::split_paths(path)
@@ -21,13 +56,26 @@ fn is_program(path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
-/// Mount points of YTMusicFS in the kernel's mount table, oldest first.
-pub fn active_mounts(mountinfo: &Path) -> Vec<PathBuf> {
-    std::fs::read_to_string(mountinfo)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(mount_point)
-        .collect()
+/// Mount points of YTMusicFS in the mount table, oldest first. `mounts` is what
+/// [`Platform::mounts`] says.
+pub fn active_mounts(platform: Platform, mounts: &Path) -> Vec<PathBuf> {
+    let (table, read): (_, fn(&str) -> Option<PathBuf>) = match platform {
+        Platform::Linux => (std::fs::read(mounts), mount_point),
+        Platform::Mac => (
+            Command::new(mounts).output().map(|output| output.stdout),
+            mount_point_of_mac,
+        ),
+    };
+    let table = table.unwrap_or_default();
+    let table = String::from_utf8_lossy(&table);
+    table.lines().filter_map(read).collect()
+}
+
+/// The mount point of a line such as `</tmp/fuser-1/nfs>:/ytmusicfs on /Users/me/Music (nfs, ...)`.
+fn mount_point_of_mac(line: &str) -> Option<PathBuf> {
+    let (_, mount) = line.split_once(">:/ytmusicfs on ")?;
+    let (path, _) = mount.rsplit_once(" (nfs, ")?;
+    Some(path.into())
 }
 
 /// The mount point of a `mountinfo` line, when it is one of ours.
@@ -111,8 +159,20 @@ pub fn resolve(path: &Path, home: &Path, current: &Path) -> PathBuf {
     }
 }
 
-pub fn unmount_program(path: &OsStr) -> Option<PathBuf> {
-    which("fusermount3", path).or_else(|| which("fusermount", path))
+pub fn unmount_program(platform: Platform, path: &OsStr) -> Option<PathBuf> {
+    match platform {
+        Platform::Linux => which("fusermount3", path).or_else(|| which("fusermount", path)),
+        Platform::Mac => which("umount", path),
+    }
+}
+
+/// Whether macOS can mount a folder, from the file that tells its version.
+pub fn is_new_mac(release: &str) -> bool {
+    let version = release.split_once("<key>ProductVersion</key>");
+    let version = version.and_then(|(_, rest)| rest.split_once("<string>"));
+    let version = version.and_then(|(_, rest)| rest.split(['.', '<']).next());
+    let version = version.and_then(|version| version.parse::<u32>().ok());
+    version.is_some_and(|version| version >= FIRST_MAC)
 }
 
 /// How to install FUSE on the distribution that an `os-release` file describes.
@@ -133,8 +193,10 @@ pub fn fuse_install_command(os_release: &str) -> Option<&'static str> {
     })
 }
 
-pub fn unmount(program: &Path, mount_point: &Path) -> Result<()> {
-    run(Command::new(program).arg("-u").arg(mount_point))
+/// Unmounts with what [`unmount_program`] found.
+pub fn unmount(platform: Platform, program: &Path, mount_point: &Path) -> Result<()> {
+    let option = (platform == Platform::Linux).then_some("-u");
+    run(Command::new(program).args(option).arg(mount_point))
 }
 
 /// Runs a helper program and turns its complaint into the error message.
@@ -179,6 +241,20 @@ mod tests {
     }
 
     #[test]
+    fn this_computer_says_what_it_is() {
+        let release = std::fs::read_to_string(Platform::HERE.release()).unwrap();
+        let name = if cfg!(target_os = "macos") {
+            "macOS"
+        } else {
+            "ID="
+        };
+        assert!(release.contains(name), "{release}");
+        assert!(Path::new(Platform::HERE.mounts()).exists());
+        assert_ne!(Platform::Linux.mounts(), Platform::Mac.mounts());
+        assert_ne!(Platform::Linux.release(), Platform::Mac.release());
+    }
+
+    #[test]
     fn each_distribution_has_its_own_command_for_fuse() {
         for (os_release, command) in [
             ("NAME=x\nID=debian\n", Some("sudo apt install fuse3")),
@@ -209,17 +285,12 @@ mod tests {
     fn unmount_program_prefers_fuse_3() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().as_os_str();
-        assert_eq!(unmount_program(path), None);
-        program(&folder.path().join("fusermount"), "#!/bin/sh\n");
-        assert_eq!(
-            unmount_program(path),
-            Some(folder.path().join("fusermount"))
-        );
-        program(&folder.path().join("fusermount3"), "#!/bin/sh\n");
-        assert_eq!(
-            unmount_program(path),
-            Some(folder.path().join("fusermount3"))
-        );
+        let found = || unmount_program(Platform::Linux, path);
+        assert_eq!(found(), None);
+        for name in ["fusermount", "fusermount3"] {
+            program(&folder.path().join(name), "#!/bin/sh\n");
+            assert_eq!(found(), Some(folder.path().join(name)));
+        }
     }
 
     #[test]
@@ -237,8 +308,9 @@ mod tests {
              92 29 0:52 / /c ro - fuse\n",
         )
         .unwrap();
-        assert_eq!(active_mounts(&table), [Path::new("/home/me/My Music")]);
-        assert!(active_mounts(&folder.path().join("missing")).is_empty());
+        let mounts = |table: &Path| active_mounts(Platform::Linux, table);
+        assert_eq!(mounts(&table), [Path::new("/home/me/My Music")]);
+        assert!(mounts(&folder.path().join("missing")).is_empty());
     }
 
     #[test]
@@ -353,11 +425,12 @@ mod tests {
     fn unmount_names_the_mount_point() {
         let youtube = fake_youtube::YouTube::new();
         youtube.add_program("fusermount3");
-        let program = unmount_program(youtube.programs().as_os_str()).unwrap();
-        unmount(&program, Path::new("/my music")).unwrap();
+        let program = unmount_program(Platform::Linux, youtube.programs().as_os_str()).unwrap();
+        let unmount = || unmount(Platform::Linux, &program, Path::new("/my music"));
+        unmount().unwrap();
         assert_eq!(youtube.calls(), ["fusermount3 -u /my music"]);
         youtube.fail_program("fusermount3", "busy");
-        let error = unmount(&program, Path::new("/my music")).unwrap_err();
+        let error = unmount().unwrap_err();
         assert_eq!(error.to_string(), "busy");
     }
 }
