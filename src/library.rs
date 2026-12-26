@@ -971,6 +971,33 @@ mod tests {
         assert_eq!(titles(&known.tracks), [THREE.0]);
     }
 
+    #[test]
+    fn a_change_works_when_the_disk_has_less() {
+        for is_gone in [true, false] {
+            let setup = setup();
+            setup.library.set_folders(vec![mix()]);
+            setup.youtube.set_playlist("PL1", &[ONE]);
+            setup.library.refresh(&mix()).unwrap();
+            let store = &setup.library.store;
+            let key = tracks_key("/playlists/Mix");
+            if is_gone {
+                store.clear();
+            } else {
+                // This list is newer than what another process saved.
+                setup.youtube.set_playlist("PL1", &[ONE, TWO]);
+                let new = setup.library.refresh(&mix()).unwrap();
+                setup
+                    .library
+                    .save("/playlists/Mix", new.tracks.clone(), unix_now() + 60.);
+                store.set(&key, &new.tracks[..1]);
+            }
+            let expected = setup.library.peek("/playlists/Mix").unwrap().tracks.len();
+            setup.library.replace_track(ONE.0, &new_song("b1", "One"));
+            let saved: Vec<Track> = values(store.get(&key).map(|saved| saved.value));
+            assert_eq!((saved[0].id.as_str(), saved.len()), ("b1", expected));
+        }
+    }
+
     fn liked() -> Folder {
         Folder::liked_songs()
     }

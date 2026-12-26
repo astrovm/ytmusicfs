@@ -584,6 +584,11 @@ mod tests {
             self.stage.settle();
         }
 
+        /// Whether a screen reader calls these tabs chosen.
+        fn chosen(&mut self) -> [bool; 2] {
+            ["Search", "Library"].map(|name| nodes(self.cx, name)[0]["selected"] == true)
+        }
+
         fn message(&self) -> Option<(String, bool)> {
             self.finder.read_with(self.cx, |finder, _| {
                 let message = finder.message.clone();
@@ -703,7 +708,9 @@ mod tests {
     fn the_library_has_folders(cx: &TestAppContext) {
         let mut desk = Desk::new(Page::Search, "", cx);
         library(&desk);
+        assert_eq!(desk.chosen(), [true, false]);
         desk.click("Library");
+        assert_eq!(desk.chosen(), [false, true]);
         assert_eq!(desk.requests(), [json!({"do": "folders", "new": false})]);
         // It is there already.
         desk.click("Search");

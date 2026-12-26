@@ -127,11 +127,11 @@ impl Skin {
         &self.sheets[sheet as usize]
     }
 
-    /// The color of one pixel of a sprite.
+    /// The color where a row of a sprite begins.
     #[must_use]
-    pub fn color(&self, sprite: Sprite, x: i32, y: i32) -> Option<Color> {
+    pub fn color(&self, sprite: Sprite, row: i32) -> Option<Color> {
         self.sheet(sprite.sheet)
-            .get(sprite.place.x + x, sprite.place.y + y)
+            .get(sprite.place.x, sprite.place.y + row)
     }
 
     /// The color of the letters: the one that looks least like their background.
@@ -701,7 +701,7 @@ mod tests {
         assert_eq!(skin.text_color(), rgb(0, 200, 0));
         let nothing = Skin::new(&Files::new(), None);
         assert_eq!(nothing.text_color(), nothing.list.usual);
-        assert_eq!(nothing.color(sprites::GRAPH_COLORS, 0, 0), None);
+        assert_eq!(nothing.color(sprites::GRAPH_COLORS, 0), None);
     }
 
     /// Skins come from the internet, and nothing in them may stop the player.

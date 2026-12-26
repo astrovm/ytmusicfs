@@ -497,7 +497,7 @@ impl Scene<'_> {
             let y = row(value).clamp(0, height - 1);
             let from: i32 = last.unwrap_or(y);
             for row in from.min(y)..=from.max(y) {
-                let color = self.skin.color(sprite::GRAPH_COLORS, 0, row);
+                let color = self.skin.color(sprite::GRAPH_COLORS, row);
                 canvas.set(LEFT + x, TOP + row, color.unwrap_or(self.skin.list.usual));
             }
             last = Some(y);
