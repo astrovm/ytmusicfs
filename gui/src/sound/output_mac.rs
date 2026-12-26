@@ -36,16 +36,18 @@ fn play_to(deck: &Deck, open: impl Fn(u32) -> Result<Output, Error>) {
             Action::Rest if wanted != known => Ok(()),
             // Core Audio only has what is heard at once. The rest is still in the deck.
             Action::Pause | Action::Rest => {
-                output.as_mut().map_or(Ok(()), |output| output.unit.stop())
+                if let Some(output) = &mut output {
+                    // It has nothing more to play, and the next song starts it again.
+                    let _failed = output.unit.stop();
+                }
+                Ok(())
             }
         };
         known = wanted;
         if let Err(error) = result {
             // The next song tries again.
             output = None;
-            if let Action::Sound(_) = wanted.action {
-                deck.fail(format!("There is no sound output: {error}"));
-            }
+            deck.fail(format!("There is no sound output: {error}"));
         }
     }
 }

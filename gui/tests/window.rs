@@ -15,6 +15,7 @@ use std::time::Duration;
 use fake_youtube::sound::SoundServer;
 use fake_youtube::{Answer, YouTube, audio, eventually, search};
 use tempfile::TempDir;
+use ytmusicfs::system::{self, Platform};
 
 const ORIGIN: &str = "YTMUSICFS_TEST_ORIGIN";
 const WINDOW: &str = env!("CARGO_BIN_EXE_ytmusicfs-gui");
@@ -23,19 +24,18 @@ fn main() -> ExitCode {
     if let Ok(origin) = std::env::var(ORIGIN) {
         return ytmusicfs::cli::main(&origin, &origin);
     }
-    if cfg!(target_os = "macos") {
-        println!("These tests need an X server.");
-        return ExitCode::SUCCESS;
+    let mut tests: Vec<(&str, fn())> = vec![(
+        "a_package_test_ends_by_itself",
+        a_package_test_ends_by_itself,
+    )];
+    // The others need a virtual screen.
+    if cfg!(not(target_os = "macos")) {
+        tests.extend([
+            ("a_window_needs_a_display", a_window_needs_a_display as fn()),
+            ("a_person_mounts_and_unmounts", a_person_mounts_and_unmounts),
+            ("a_person_plays_music", a_person_plays_music),
+        ]);
     }
-    let tests: [(&str, fn()); 4] = [
-        ("a_window_needs_a_display", a_window_needs_a_display),
-        (
-            "a_package_test_ends_by_itself",
-            a_package_test_ends_by_itself,
-        ),
-        ("a_person_mounts_and_unmounts", a_person_mounts_and_unmounts),
-        ("a_person_plays_music", a_person_plays_music),
-    ];
     let filters: Vec<_> = std::env::args()
         .skip(1)
         .filter(|argument| !argument.starts_with('-'))
@@ -50,14 +50,20 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// An X server without a screen.
+/// An X server without a screen. On a Mac, it is the real screen.
 struct Screen {
-    server: Child,
+    server: Option<Child>,
     display: String,
 }
 
 impl Screen {
     fn new() -> Self {
+        if cfg!(target_os = "macos") {
+            return Self {
+                server: None,
+                display: String::new(),
+            };
+        }
         let (output, end) = pipe().unwrap();
         let server = Command::new("Xvfb")
             .args(["-displayfd", "1", "-screen", "0", "800x800x24"])
@@ -70,7 +76,7 @@ impl Screen {
         let mut number = String::new();
         BufReader::new(output).read_line(&mut number).unwrap();
         Self {
-            server,
+            server: Some(server),
             display: format!(":{}", number.trim()),
         }
     }
@@ -116,8 +122,10 @@ fn settle() {
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        self.server.kill().unwrap();
-        self.server.wait().unwrap();
+        if let Some(server) = &mut self.server {
+            server.kill().unwrap();
+            server.wait().unwrap();
+        }
     }
 }
 
@@ -214,8 +222,8 @@ impl User {
     }
 
     fn is_mounted(&self) -> bool {
-        let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
-        mounts.contains(&format!(" {} ", self.path("Music/ytmusic").display()))
+        let mounts = system::active_mounts(Platform::HERE, Platform::HERE.mounts().as_ref());
+        mounts.contains(&self.path("Music/ytmusic"))
     }
 }
 

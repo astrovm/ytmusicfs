@@ -69,8 +69,11 @@ fn remove_frame() {
 fn show_menu(window: WindowHandle<Player>, cx: &mut App) {
     let act = move |act: &Act, cx: &mut App| {
         let act = act.clone();
-        // The player can be closed already.
-        let _gone = window.update(cx, |player, window, cx| player.perform(act, window, cx));
+        // The window that is active is busy with this action, and it can be the player.
+        cx.defer(move |cx| {
+            // The player can be closed already.
+            let _gone = window.update(cx, |player, window, cx| player.perform(act, window, cx));
+        });
     };
     cx.on_action(move |_: &About, cx| act(&Act::About, cx));
     cx.on_action(move |_: &Settings, cx| act(&Act::Preferences, cx));
@@ -108,6 +111,60 @@ fn show_menu(window: WindowHandle<Player>, cx: &mut App) {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::player::tests::{Stage, settings};
+    use gpui::{TestAppContext, VisualContext as _};
+
+    #[gpui::test]
+    fn the_menu_bar_and_its_keys_work(cx: &TestAppContext) {
+        let mut stage = Stage::new(&settings(""), cx);
+        let player = stage.cx.window_handle().downcast::<Player>().unwrap();
+        stage.cx.update(|_, cx| adapt(player, cx));
+        let menus = stage.cx.update(|_, cx| cx.get_menus()).unwrap();
+        assert_eq!((menus.len(), &*menus[0].name), (1, "YTMusicFS"));
+        assert_eq!(menus[0].items.len(), 9);
+        stage.cx.dispatch_action(About);
+        assert!(stage.cx.opened_url().unwrap().ends_with("/ytmusicfs"));
+        stage.keys("cmd-,");
+        assert_eq!(stage.other().window_title().unwrap(), crate::panel::NAME);
+        let panel = stage.other();
+        panel.simulate_keystrokes("cmd-w");
+        assert_eq!(stage.others().len(), 0);
+
+        // The menu bar stays when the player is closed.
+        stage.keys("cmd-,");
+        let panel = stage.other();
+        stage.cx.update(|window, _| window.remove_window());
+        panel.dispatch_action(About);
+    }
+
+    /// The desktop of a test cannot hide a program, and says so.
+    fn hide(keys: &str, cx: &TestAppContext) {
+        let stage = Stage::new(&settings(""), cx);
+        let player = stage.cx.window_handle().downcast::<Player>().unwrap();
+        stage.cx.update(|_, cx| adapt(player, cx));
+        stage.cx.simulate_keystrokes(keys);
+    }
+
+    #[gpui::test]
+    #[should_panic(expected = "not implemented")]
+    fn the_player_can_hide(cx: &TestAppContext) {
+        hide("cmd-h", cx);
+    }
+
+    #[gpui::test]
+    #[should_panic(expected = "not implemented")]
+    fn other_programs_can_hide(cx: &TestAppContext) {
+        hide("alt-cmd-h", cx);
+    }
+
+    #[gpui::test]
+    #[should_panic(expected = "not implemented")]
+    fn everything_can_be_shown_again(cx: &TestAppContext) {
+        let stage = Stage::new(&settings(""), cx);
+        let player = stage.cx.window_handle().downcast::<Player>().unwrap();
+        stage.cx.update(|_, cx| adapt(player, cx));
+        stage.cx.dispatch_action(ShowAll);
+    }
 
     #[test]
     fn command_is_ctrl() {
