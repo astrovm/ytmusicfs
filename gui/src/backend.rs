@@ -4,6 +4,8 @@ use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, PipeReader, Read, Write, pipe};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -50,7 +52,7 @@ pub struct Service {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Cache {
-    pub files: usize,
+    pub songs: usize,
     pub bytes: u64,
 }
 
@@ -153,13 +155,19 @@ impl Backend {
         }))
     }
 
-    /// Shows a folder in the file manager.
-    pub fn open(&self, folder: &Path) -> Result<(), String> {
+    /// Shows a folder in the file manager. On some desktops the command only ends when someone
+    /// closes that, so it has this long to fail.
+    pub fn open(&self, folder: &Path, patience: Duration) -> Result<(), String> {
+        let failed = || format!("Could not open {}", folder.display());
         let mut command = self.command(OsStr::new("xdg-open"), &[folder.into()]);
-        let output = command.output();
-        match output {
-            Ok(output) if output.status.success() => Ok(()),
-            _ => Err(format!("Could not open {}", folder.display())),
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = command.spawn().map_err(|_| failed())?;
+        let (ended, end) = mpsc::channel();
+        // Nobody listens when it ends later.
+        std::thread::spawn(move || drop(ended.send(child.wait())));
+        match end.recv_timeout(patience) {
+            Ok(Ok(status)) if !status.success() => Err(failed()),
+            _ => Ok(()),
         }
     }
 
@@ -209,7 +217,13 @@ impl Question {
         let mut text = Vec::new();
         let _size = self.output.read_to_end(&mut text);
         let text = String::from_utf8_lossy(&text);
-        finish(&mut self.child, &text).map(|()| result(&text))
+        let counts = result(&text);
+        match finish(&mut self.child, &text) {
+            Ok(()) => Ok(counts),
+            // Some changes can have worked.
+            Err(error) if !counts.is_empty() => Err(format!("{error} (liked songs: {counts})")),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -254,10 +268,15 @@ fn result(text: &str) -> String {
 /// Reads the plan that `ytmusicfs repair` asks about.
 fn changes(text: &str) -> Vec<Change> {
     let mut changes: Vec<Change> = Vec::new();
+    let mut are_paths = false;
     for line in text.lines().filter(|line| log_line(line).is_none()) {
-        if let Some(song) = line.strip_prefix("- ") {
+        if line.starts_with("Planned removals ") {
+            are_paths = true;
+        } else if let Some(song) = line.strip_prefix("- ") {
+            // A title can have a slash too.
+            let name = song.rsplit('/').next().filter(|_| are_paths);
             changes.push(Change {
-                song: song.rsplit('/').next().unwrap_or(song).to_owned(),
+                song: name.unwrap_or(song).to_owned(),
                 replacement: None,
             });
         } else if let Some(song) = line.strip_prefix("  like:   ")
@@ -341,7 +360,7 @@ pub mod tests {
                 },
                 "fuse_install_command": "sudo apt install fuse3",
                 "service": {"available": true, "enabled": false, "broken": false},
-                "cache": {"files": 0, "bytes": 0},
+                "cache": {"songs": 0, "bytes": 0},
             });
             change(&mut report);
             std::fs::write(self.path("report"), report.to_string()).unwrap();
@@ -421,11 +440,11 @@ pub mod tests {
     #[test]
     fn the_report_is_read() {
         let fake = Fake::default();
-        fake.set_report(|report| report["cache"] = json!({"files": 3, "bytes": 9}));
+        fake.set_report(|report| report["cache"] = json!({"songs": 3, "bytes": 9}));
         let report = fake.backend().report().unwrap();
         assert_eq!(report.version, "1.2.3");
         assert_eq!(report.browsers[1].label, "Firefox");
-        assert_eq!(report.cache, Cache { files: 3, bytes: 9 });
+        assert_eq!(report.cache, Cache { songs: 3, bytes: 9 });
         fake.answer("status", "echo nonsense");
         let error = fake.backend().report().unwrap_err();
         assert!(
@@ -489,17 +508,21 @@ pub mod tests {
     #[test]
     fn a_folder_opens_in_the_file_manager() {
         // Runs the given script in place of xdg-open.
-        struct Case(&'static [&'static str], Result<(), String>);
-        for Case(prefix, result) in [
-            Case(&["true"], Ok(())),
-            Case(&["false"], Err("Could not open /music".to_owned())),
-            Case(&["/missing"], Err("Could not open /music".to_owned())),
+        struct Case(&'static [&'static str], u64, Result<(), String>);
+        let failed = || Err("Could not open /music".to_owned());
+        for Case(prefix, patience, result) in [
+            Case(&["true"], 60, Ok(())),
+            Case(&["false"], 60, failed()),
+            Case(&["/missing"], 60, failed()),
+            // The file manager itself, which stays open.
+            Case(&["sh", "-c", "sleep 60; exit 1"], 0, Ok(())),
         ] {
             let backend = Backend {
                 program: "ytmusicfs".into(),
                 prefix,
             };
-            assert_eq!(backend.open(Path::new("/music")), result);
+            let patience = Duration::from_secs(patience);
+            assert_eq!(backend.open(Path::new("/music"), patience), result);
         }
     }
 
@@ -507,9 +530,9 @@ pub mod tests {
     pub const PLAN: &str = "\
         echo '2026-12-25 10:00:00,000 - YTMusicFS - INFO - - not a song'\n\
         echo 'Planned liked-song account changes:'\n\
-        echo '- Old (Live)'\n\
+        echo '- 24/7 (Live)'\n\
         echo '  unlike: dead1'\n\
-        echo '  like:   new1 (New (Live))'\n\
+        echo '  like:   new1 (24 / 7 (Live))'\n\
         echo 'Planned removals (no replacement found):'\n\
         echo '- /liked_songs/Artist - Gone.m4a'\n\
         echo '  unlike: dead2'\n\
@@ -531,8 +554,8 @@ pub mod tests {
                 question.changes,
                 [
                     Change {
-                        song: "Old (Live)".into(),
-                        replacement: Some("New (Live)".into()),
+                        song: "24/7 (Live)".into(),
+                        replacement: Some("24 / 7 (Live)".into()),
                     },
                     Change {
                         song: "Artist - Gone.m4a".into(),
@@ -564,6 +587,19 @@ pub mod tests {
         };
         assert_eq!(question.changes, []);
         assert_eq!(question.answer(true).unwrap_err(), "no connection");
+        fake.answer(
+            "repair",
+            "printf 'Apply? [y/N] '; read -r answer
+             echo '2026-12-25 10:00:00,000 - YTMusicFS - ERROR - Failed to repair A: busy'
+             echo 'Liked songs repair: checked 9, failed 1'; exit 1",
+        );
+        let Repair::Asks(question) = fake.backend().repair().unwrap() else {
+            panic!("no question");
+        };
+        assert_eq!(
+            question.answer(true).unwrap_err(),
+            "Failed to repair A: busy (liked songs: checked 9, failed 1)"
+        );
     }
 
     #[test]

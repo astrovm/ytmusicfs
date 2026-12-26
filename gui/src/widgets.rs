@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use gpui::accesskit::Live;
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Div, ElementId, Pixels, Role, SharedString, Stateful,
     Toggled, Window, canvas, div, prelude::*, px, rems,
@@ -23,6 +24,16 @@ pub const SPACE: Pixels = px(16.);
 #[action(namespace = ytmusicfs, no_json)]
 pub struct FindFocus {
     pub place: Cell<Bounds<Pixels>>,
+}
+
+/// Scrolls the page by this many times its height.
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(namespace = ytmusicfs, no_json)]
+pub struct Scroll(pub f32);
+
+/// Makes a screen reader say the name of this element whenever it appears or changes.
+pub fn announced(element: Stateful<Div>, live: Live) -> Stateful<Div> {
+    element.a11y_synthetic_children(move |tree| tree.parent_node().set_live(live))
 }
 
 /// Text that a screen reader finds as well.

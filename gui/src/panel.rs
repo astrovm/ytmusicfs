@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use gpui::accesskit::Live;
 use gpui::{
     App, AppContext as _, AsyncApp, Bounds, ClipboardItem, Context, FocusHandle, FontWeight,
     KeyBinding, PathPromptOptions, Pixels, Role, ScrollHandle, SharedString, Stateful, Task,
@@ -13,7 +14,9 @@ use gpui::{
 use crate::backend::{Backend, Change, Question, Repair, Report};
 use crate::frame;
 use crate::theme::Theme;
-use crate::widgets::{FindFocus, Press, SPACE, button, card, choice, row, switch, text};
+use crate::widgets::{
+    FindFocus, Press, SPACE, Scroll, announced, button, card, choice, row, switch, text,
+};
 
 actions!(
     ytmusicfs,
@@ -49,6 +52,9 @@ const PAGES: [(Page, &str); 3] = [
     (Page::Cache, "Cache"),
     (Page::Logs, "Logs"),
 ];
+
+/// How long the file manager may take to say that it cannot open a folder.
+const OPEN_PATIENCE: Duration = Duration::from_secs(3);
 
 /// Something that takes a while. Only one runs at a time.
 #[derive(Clone, Debug)]
@@ -94,6 +100,12 @@ pub fn setup(cx: &mut App) {
         KeyBinding::new("ctrl-+", LargerText, None),
         KeyBinding::new("ctrl--", SmallerText, None),
         KeyBinding::new("ctrl-0", UsualText, None),
+        KeyBinding::new("up", Scroll(-0.1), None),
+        KeyBinding::new("down", Scroll(0.1), None),
+        KeyBinding::new("pageup", Scroll(-0.9), None),
+        KeyBinding::new("pagedown", Scroll(0.9), None),
+        KeyBinding::new("home", Scroll(f32::NEG_INFINITY), None),
+        KeyBinding::new("end", Scroll(f32::INFINITY), None),
         KeyBinding::new("ctrl-q", Quit, None),
         KeyBinding::new("ctrl-w", Quit, None),
     ]);
@@ -200,6 +212,9 @@ impl Panel {
         // A control that is gone or disabled takes the focus with it.
         cx.on_focus_lost(window, |this, window, cx| window.focus(&this.focus, cx))
             .detach();
+        // The desktop can switch between light and dark.
+        cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+            .detach();
         let poll = cx.spawn(async move |this, cx| Self::poll(this, cx).await);
         Self {
             backend,
@@ -238,6 +253,11 @@ impl Panel {
     #[must_use]
     pub const fn is_ready(&self) -> bool {
         self.report.is_some()
+    }
+
+    fn is_mounted(&self) -> bool {
+        let mount = |report: &Report| report.active_mount.is_some();
+        self.report.as_ref().is_some_and(mount)
     }
 
     fn fetch_report(&self, cx: &App) -> Task<Result<Report, String>> {
@@ -351,7 +371,8 @@ impl Panel {
     }
 
     fn open_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
-        let open = move |backend: &Backend, _: &dyn Fn(String)| backend.open(&folder);
+        let open =
+            move |backend: &Backend, _: &dyn Fn(String)| backend.open(&folder, OPEN_PATIENCE);
         self.start("Opening the folder", cx, open, |_, ()| {});
     }
 
@@ -387,7 +408,13 @@ impl Panel {
 
     /// Saves the folder that was chosen, if there is one.
     fn use_folder(&mut self, chosen: anyhow::Result<Option<Vec<PathBuf>>>, cx: &mut Context<Self>) {
+        let is_in_use = self.job.is_some() || self.is_mounted();
         match chosen.map(|folders| folders.unwrap_or_default().pop()) {
+            // The dialog was still open while something else began.
+            Ok(Some(_)) if is_in_use => {
+                self.fail("The folder did not change, because the old one is in use.".into());
+                cx.notify();
+            }
             Ok(Some(folder)) => {
                 let command = Self::save("mount-point", folder_for(&folder));
                 self.run("Saving", vec![command], None, cx);
@@ -430,7 +457,12 @@ impl Panel {
     }
 
     fn clear_cache(&mut self, cx: &mut Context<Self>) {
-        let done = Some("The cache is empty now.");
+        // A mount deletes its cache itself, and looks for this request every 5 seconds.
+        let done = if self.is_mounted() {
+            Some("The songs will be gone in a few seconds.")
+        } else {
+            Some("The songs are gone.")
+        };
         let command = words(&["cache", "clear"]);
         self.run("Deleting", vec![command], done, cx);
     }
@@ -442,7 +474,7 @@ impl Panel {
             cx,
             find,
             |this, repair| match repair {
-                Repair::Done(result) => this.say(format!("Nothing to repair: {result}")),
+                Repair::Done(result) => this.say(format!("Nothing to change now: {result}")),
                 Repair::Asks(question) => this.repair = Some(question),
             },
         );
@@ -499,9 +531,13 @@ impl Panel {
 
     /// Scrolls to the control that has the keyboard.
     fn reveal(&mut self, find: &FindFocus, cx: &mut Context<Self>) {
+        self.scroll_by(-distance(self.scroll.bounds(), find.place.get()), cx);
+    }
+
+    /// Moves down the page, or up when it is negative.
+    fn scroll_by(&mut self, distance: Pixels, cx: &mut Context<Self>) {
         let mut offset = self.scroll.offset();
-        offset.y += distance(self.scroll.bounds(), find.place.get());
-        offset.y = offset.y.clamp(-self.scroll.max_offset().y, px(0.));
+        offset.y = (offset.y - distance).clamp(-self.scroll.max_offset().y, px(0.));
         self.scroll.set_offset(offset);
         cx.notify();
     }
@@ -541,27 +577,31 @@ impl Panel {
 
     /// What went wrong, or the news about what was asked last.
     fn notice(&self, theme: Theme, cx: &Context<Self>) -> Option<Stateful<gpui::Div>> {
-        let unknown = self.unknown.as_ref().map(|error| (error, true, false));
-        let notice = self.notice.as_ref();
-        let notice = notice.map(|notice| (&notice.text, notice.failed, true));
-        let (words, failed, can_dismiss) = notice.or(unknown)?;
-        let (role, color) = if failed {
-            (Role::Alert, theme.bad)
+        let unknown = self.unknown.clone().map(|error| (error, true, false));
+        let notice = self.notice.clone();
+        let notice = notice.map(|notice| (notice.text, notice.failed, true));
+        // The first page has its own place for this.
+        let job = self.job.as_ref().filter(|_| self.page != Page::Home);
+        let job = job.map(|job| (format!("{}…", job.name).into(), false, false));
+        let (words, failed, can_dismiss) = notice.or(job).or(unknown)?;
+        let (role, live, color) = if failed {
+            (Role::Alert, Live::Assertive, theme.bad)
         } else {
-            (Role::Status, theme.good)
+            (Role::Status, Live::Polite, theme.good)
         };
         let dismiss = cx.listener(|this, _, _, cx| {
             this.notice = None;
             cx.notify();
         });
-        let words = div()
+        let words_box = div()
             .id("notice")
             .role(role)
             .aria_label(words.clone())
             .flex_1()
             .min_w_0()
             .text_color(color)
-            .child(words.clone());
+            .child(words);
+        let words = announced(words_box, live);
         let bar = div()
             .id("notice-bar")
             .flex()
@@ -618,6 +658,7 @@ impl Panel {
             .text_xl()
             .font_weight(FontWeight::SEMIBOLD)
             .child(state);
+        let state = announced(state, Live::Polite);
         card("mount-card", "Music folder", theme)
             .child(div().flex().items_center().gap_3().child(dot).child(state))
             .child(div().text_color(theme.muted).child(text("detail", detail)))
@@ -733,7 +774,7 @@ impl Panel {
 
     fn cache_card(&self, report: &Report, theme: Theme, cx: &Context<Self>) -> Stateful<gpui::Div> {
         let cache = &report.cache;
-        let saved = format!("{}, {}", songs(cache.files), size(cache.bytes));
+        let saved = format!("{}, {}", songs(cache.songs), size(cache.bytes));
         let about = "Songs you have played stay on this computer, so they start faster and need no connection.";
         let refresh = self.press(true, cx, Self::refresh_lists);
         let buttons = if self.confirms_clear {
@@ -750,7 +791,7 @@ impl Panel {
                     "confirm",
                     format!(
                         "Delete {} from this computer? Your YouTube Music account does not change.",
-                        songs(cache.files)
+                        songs(cache.songs)
                     ),
                 ))
                 .child(row([
@@ -909,6 +950,9 @@ impl Render for Panel {
             .bg(theme.background)
             .text_color(theme.text)
             .text_base()
+            .on_action(cx.listener(|this, Scroll(pages): &Scroll, _, cx| {
+                this.scroll_by(this.scroll.bounds().size.height * *pages, cx);
+            }))
             .on_action(|_: &FocusNext, window, cx| move_focus(true, window, cx))
             .on_action(|_: &FocusPrevious, window, cx| move_focus(false, window, cx))
             .on_action(cx.listener(|this, _: &LargerText, _, cx| {
@@ -1268,6 +1312,34 @@ mod tests {
                 [format!("config set mount-point {}", saved.display())]
             );
         }
+        // Something else began while the dialog was open.
+        let chosen = |panel: &mut Panel, cx: &mut Context<Panel>| {
+            panel.use_folder(Ok(Some(vec!["/other".into()])), cx);
+        };
+        let busy = "Alert: The folder did not change, because the old one is in use.";
+        cx.update(|_, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.mount(cx);
+                chosen(panel, cx);
+            });
+        });
+        assert_shown(cx, &[busy]);
+        cx.run_until_parked();
+        let calls = fake.calls();
+        assert!(
+            calls.len() == 1 && calls[0].starts_with("mount "),
+            "{calls:?}"
+        );
+        click(cx, "Dismiss");
+        fake.set_report(mounted);
+        wait_for_poll(cx);
+        cx.update(|_, cx| panel.update(cx, chosen));
+        cx.run_until_parked();
+        assert_shown(cx, &[busy]);
+        assert_eq!(fake.calls(), Vec::<String>::new());
+        click(cx, "Dismiss");
+        fake.set_report(|_| {});
+        wait_for_poll(cx);
         click(cx, "Change folder");
         cx.simulate_path_prompt_response(|_| None);
         cx.run_until_parked();
@@ -1344,7 +1416,7 @@ mod tests {
     #[gpui::test]
     fn the_cache_is_only_deleted_after_a_question(cx: &mut TestAppContext) {
         let fake = Fake::default();
-        fake.set_report(|report| report["cache"] = json!({"files": 12, "bytes": 84_250_000}));
+        fake.set_report(|report| report["cache"] = json!({"songs": 12, "bytes": 84_250_000}));
         let cx = open(&fake, cx);
         click(cx, "Cache");
         assert_shown(cx, &["Label: 12 songs, 84.2 MB"]);
@@ -1376,8 +1448,13 @@ mod tests {
         assert_eq!(fake.calls(), ["cache clear"]);
         assert_shown(
             cx,
-            &["Status: The cache is empty now.", "Button: Refresh lists"],
+            &["Status: The songs are gone.", "Button: Refresh lists"],
         );
+        fake.set_report(mounted);
+        wait_for_poll(cx);
+        click(cx, "Delete cache…");
+        click(cx, "Delete");
+        assert_shown(cx, &["Status: The songs will be gone in a few seconds."]);
     }
 
     #[gpui::test]
@@ -1385,15 +1462,19 @@ mod tests {
         let fake = Fake::default();
         fake.answer("repair", PLAN);
         fake.set_report(|report| report["browser"] = json!("brave"));
-        let cx = open(&fake, cx);
+        let (panel, cx) = open_view(&fake, cx);
         click(cx, "Cache");
-        click(cx, "Check liked songs");
+        cx.update(|_, cx| panel.update(cx, Panel::find_dead_songs));
+        assert_shown(cx, &["Status: Checking your liked songs…"]);
+        assert_not_shown(cx, "Dismiss");
+        cx.run_until_parked();
+        assert_not_shown(cx, "Status");
         assert_shown(
             cx,
             &[
                 "Label: These changes are for your YouTube Music account:",
-                "Label: Old (Live)",
-                "Label: Like instead: New (Live)",
+                "Label: 24/7 (Live)",
+                "Label: Like instead: 24 / 7 (Live)",
                 "Label: Artist - Gone.m4a",
                 "Label: Remove the like: no other version was found",
             ],
@@ -1416,7 +1497,7 @@ mod tests {
         fake.answer("repair", "echo 'Liked songs repair: checked 0'");
         click(cx, "Dismiss");
         click(cx, "Check liked songs");
-        assert_shown(cx, &["Status: Nothing to repair: checked 0"]);
+        assert_shown(cx, &["Status: Nothing to change now: checked 0"]);
     }
 
     #[gpui::test]
@@ -1479,6 +1560,21 @@ mod tests {
         let end = panel.read_with(cx, |panel, _| panel.scroll.max_offset().y);
         assert!(end > px(1000.));
         assert_eq!(offset(cx), -end);
+        let height = panel.read_with(cx, |panel, _| panel.scroll.bounds().size.height);
+        for (keys, expected) in [
+            ("home", px(0.)),
+            ("down", height * -0.1),
+            ("pagedown", height * -1.),
+            ("up", height * -0.9),
+            ("pageup", px(0.)),
+            ("pageup", px(0.)),
+            ("end", -end),
+            ("down", -end),
+        ] {
+            cx.simulate_keystrokes(keys);
+            let distance = offset(cx) - expected;
+            assert!(distance.abs() < px(0.1), "{keys}: {distance}");
+        }
         // Other pages start at their top.
         click(cx, "Home");
         assert_eq!(offset(cx), px(0.));
