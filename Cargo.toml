@@ -5,7 +5,7 @@ default-members = ["."]
 
 [package]
 name = "ytmusicfs"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Mount your YouTube Music library as a folder"

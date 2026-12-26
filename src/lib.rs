@@ -13,6 +13,7 @@ pub mod fuse;
 pub mod library;
 pub mod logging;
 pub mod mount;
+pub mod player;
 pub mod reader;
 pub mod repair;
 pub mod stats;

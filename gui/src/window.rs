@@ -1,17 +1,25 @@
-//! Opens the window.
+//! Opens the windows.
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use gpui::{
-    AppContext as _, AsyncApp, Bounds, GraphicalEnvironment, Pixels, QuitMode, TitlebarOptions,
-    WindowBounds, WindowDecorations, WindowOptions, WindowingRequest,
+    App, AppContext as _, AsyncApp, Bounds, Entity, GraphicalEnvironment, Pixels, QuitMode, Size,
+    Task, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
+    WindowHandle, WindowOptions, WindowingRequest, px, size,
 };
 
 use crate::backend::Backend;
-use crate::panel::{self, Panel, SMALLEST, USUAL};
+use crate::finder::Finder;
+use crate::panel::{self, Panel};
+use crate::player::controls::{Page, SIZE};
+use crate::player::{Places, Player, Services};
+use crate::sound::deck::Deck;
+use crate::sound::music::Music;
+use crate::sound::output;
 
 /// The name of the desktop file, which gives the window its icon.
 pub const APP_ID: &str = "io.github.astrovm.YTMusicFS";
@@ -26,38 +34,110 @@ static ICON_IMAGE: LazyLock<Option<Arc<image::RgbaImage>>> = LazyLock::new(|| {
 });
 
 /// A window in the middle of this screen, which can be a small one.
-fn options(screen: Bounds<Pixels>) -> WindowOptions {
-    let bounds = Bounds::centered_at(screen.center(), USUAL.min(&screen.size));
+fn options(title: &str, usual: Size<Pixels>, screen: Bounds<Pixels>) -> WindowOptions {
+    let bounds = Bounds::centered_at(screen.center(), usual.min(&screen.size));
     WindowOptions {
         app_id: Some(APP_ID.into()),
         titlebar: Some(TitlebarOptions {
-            title: Some("YTMusicFS".into()),
+            title: Some(title.to_owned().into()),
             ..TitlebarOptions::default()
         }),
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(SMALLEST),
+        window_min_size: Some(panel::SMALLEST),
         window_decorations: Some(WindowDecorations::Server),
         icon: ICON_IMAGE.clone(),
         ..WindowOptions::default()
     }
 }
 
-/// Connects to the display, which can fail, and opens the window.
-async fn open(cx: &mut AsyncApp, backend: Backend) -> anyhow::Result<gpui::WindowHandle<Panel>> {
+/// The player draws everything itself, up to its edges.
+fn player_options(screen: Bounds<Pixels>) -> WindowOptions {
+    let usual = size(px(SIZE.0 as f32 * 2.), px(SIZE.1 as f32 * 2.));
+    WindowOptions {
+        window_min_size: None,
+        window_decorations: Some(WindowDecorations::Client),
+        window_background: WindowBackgroundAppearance::Transparent,
+        ..options("YTMusicFS", usual, screen)
+    }
+}
+
+/// Opens the window with the mount, the cache and the browser.
+pub fn open_panel(
+    backend: Backend,
+    music: Music,
+    cx: &mut App,
+) -> Task<anyhow::Result<WindowHandle<Panel>>> {
+    let options = options(panel::NAME, panel::USUAL, Bounds::maximized(None, cx));
+    cx.open_window(options, |window, cx| {
+        let panel = cx.new(|cx| Panel::new(backend, window, cx));
+        let mut known = None;
+        let watch = cx.observe(&panel, move |panel, cx| {
+            let new = panel.read(cx).sources();
+            if known.is_some() && known != new {
+                // The command only looks at its start which browser to use.
+                music.close();
+            }
+            known = new;
+        });
+        watch.detach();
+        panel
+    })
+}
+
+/// The size of the window that finds music.
+const FINDER: Size<Pixels> = Size {
+    width: px(640.),
+    height: px(640.),
+};
+
+/// Opens the window that finds music.
+pub fn open_finder(
+    page: Page,
+    music: Music,
+    player: &Entity<Player>,
+    cx: &mut App,
+) -> Task<anyhow::Result<WindowHandle<Finder>>> {
+    let options = options(crate::finder::NAME, FINDER, Bounds::maximized(None, cx));
+    let player = player.clone();
+    cx.open_window(options, move |window, cx| {
+        cx.new(|cx| Finder::new(page, music, player, window, cx))
+    })
+}
+
+/// Connects to the display, which can fail, and opens the player.
+async fn open(cx: &mut AsyncApp, services: Services) -> anyhow::Result<WindowHandle<Player>> {
     let display = WindowingRequest::Windowed(GraphicalEnvironment::detect());
     cx.update(|cx| cx.request_windowing(display)).await?;
     let window = cx.update(|cx| {
         panel::setup(cx);
-        let options = options(Bounds::maximized(None, cx));
+        let options = player_options(Bounds::maximized(None, cx));
         cx.open_window(options, |window, cx| {
-            cx.new(|cx| Panel::new(backend, window, cx))
+            let player = cx.new(|cx| Player::new(services, window, cx));
+            let closing = player.clone();
+            window.on_window_should_close(cx, move |_, cx| {
+                closing.update(cx, |player, _| player.save());
+                // The other windows are parts of the player.
+                cx.quit();
+                true
+            });
+            player
         })
     });
     window.await
 }
 
-/// Shows the window until it is closed, or `only_once` until it works.
+/// Shows the player until it is closed, or `only_once` until it works.
 pub fn run(backend: Backend, only_once: bool) -> ExitCode {
+    let music = Music::new(backend.clone());
+    let deck = Deck::new(Arc::new(music.clone()));
+    let services = Services {
+        backend,
+        music,
+        deck: Arc::clone(&deck),
+        places: Places::new(|name| std::env::var_os(name).map(PathBuf::from)),
+    };
+    let sound = Arc::clone(&deck);
+    let sound = std::thread::spawn(move || output::play(&sound));
     let failed = Arc::new(AtomicBool::new(false));
     let result = Arc::clone(&failed);
     gpui_platform::application()
@@ -66,7 +146,7 @@ pub fn run(backend: Backend, only_once: bool) -> ExitCode {
         .with_windowing(WindowingRequest::Headless)
         .run(move |cx| {
             cx.spawn(async move |cx| {
-                match open(cx, backend).await {
+                match open(cx, services).await {
                     Ok(window) if only_once => wait_until_ready(cx, window).await,
                     Ok(_) => return,
                     Err(error) => {
@@ -78,6 +158,9 @@ pub fn run(backend: Backend, only_once: bool) -> ExitCode {
             })
             .detach();
         });
+    deck.close();
+    // It only plays, and has nothing to lose when it failed.
+    let _failed = sound.join();
     if result.load(Ordering::Relaxed) {
         ExitCode::FAILURE
     } else {
@@ -85,9 +168,20 @@ pub fn run(backend: Backend, only_once: bool) -> ExitCode {
     }
 }
 
-/// Waits for the first status. The one who started this decides how long that may take.
-async fn wait_until_ready(cx: &mut AsyncApp, window: gpui::WindowHandle<Panel>) {
-    while matches!(window.read_with(cx, |panel, _| panel.is_ready()), Ok(false)) {
+/// Waits until the player is on the screen and the command answers. The one who started this
+/// decides how long that may take.
+async fn wait_until_ready(cx: &mut AsyncApp, window: WindowHandle<Player>) {
+    let report = window.read_with(cx, |player, cx| player.check(cx));
+    if let Ok(report) = report
+        && let Err(error) = report.await
+    {
+        println!("ytmusicfs-gui: {error}");
+        return;
+    }
+    while matches!(
+        window.read_with(cx, |player, _| player.is_ready()),
+        Ok(false)
+    ) {
         cx.background_executor().timer(FRAME).await;
     }
     println!("ytmusicfs-gui: ready");
@@ -102,7 +196,7 @@ mod tests {
 
     #[test]
     fn desktops_know_the_window() {
-        let options = options(Bounds::default());
+        let options = options("YTMusicFS", panel::USUAL, Bounds::default());
         let id = options.app_id.unwrap();
         let file = format!("../packaging/{id}.desktop");
         assert!(Path::new(env!("CARGO_MANIFEST_DIR")).join(file).exists());
@@ -110,21 +204,24 @@ mod tests {
         assert_eq!(title.as_deref(), Some("YTMusicFS"));
         assert_eq!(options.window_decorations, Some(WindowDecorations::Server));
         assert_eq!(options.icon.unwrap().dimensions(), (64, 64));
-        assert_eq!(options.window_min_size, Some(SMALLEST));
+        assert_eq!(options.window_min_size, Some(panel::SMALLEST));
     }
 
     #[test]
     fn the_window_fits_in_the_middle_of_the_screen() {
         let bounds = |width: f32, height: f32| {
             let screen = Bounds::new(point(px(100.), px(0.)), size(px(width), px(height)));
-            let bounds = options(screen).window_bounds.unwrap().get_bounds();
+            let bounds = options("YTMusicFS", panel::USUAL, screen)
+                .window_bounds
+                .unwrap()
+                .get_bounds();
             assert_eq!(bounds.center(), screen.center());
             bounds.size
         };
-        assert_eq!(bounds(1920., 1080.), USUAL);
+        assert_eq!(bounds(1920., 1080.), panel::USUAL);
         let small = Size {
             height: px(600.),
-            ..USUAL
+            ..panel::USUAL
         };
         assert_eq!(bounds(1024., 600.), small);
     }

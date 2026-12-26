@@ -169,7 +169,8 @@ struct Precache {
 pub struct Core {
     settings: Settings,
     started: SystemTime,
-    ytdlp: Arc<YtDlp>,
+    pub ytdlp: Arc<YtDlp>,
+    pub api: Arc<Api>,
     store: Arc<Store>,
     pub library: Arc<Library>,
     audio: Arc<AudioCache>,
@@ -214,7 +215,7 @@ impl Core {
             Arc::clone(&stats),
             timing.stream_patience,
         ));
-        let repairer = Repairer::new(api, Arc::clone(&library), Arc::clone(&streams));
+        let repairer = Repairer::new(Arc::clone(&api), Arc::clone(&library), Arc::clone(&streams));
         let repairer = Arc::new(repairer);
         let reader = Reader::new(
             Arc::clone(&audio),
@@ -229,6 +230,7 @@ impl Core {
             settings,
             started: SystemTime::now(),
             ytdlp,
+            api,
             store,
             library,
             audio,
@@ -274,7 +276,11 @@ impl Core {
                 }
             }
         });
-        // Whoever installed another `yt-dlp` also updates it.
+        self.update_tools();
+    }
+
+    /// Keeps `yt-dlp` new in the background, unless someone else installed it and updates it.
+    pub fn update_tools(self: &Arc<Self>) {
         if self.settings.tools.has(&self.settings.ytdlp) {
             let core = Arc::clone(self);
             self.tasks
@@ -387,7 +393,7 @@ impl Core {
 
     fn track_size(&self, track: &Track) -> u64 {
         let known = self.audio.size(&track.id);
-        known.unwrap_or_else(|| estimated_size(track))
+        known.unwrap_or_else(|| estimated_size(track.duration_seconds))
     }
 
     pub fn peek_attributes(&self, path: &str) -> Option<Result<Attributes, Errno>> {
@@ -479,6 +485,20 @@ impl Core {
 
     pub fn open(&self, path: &str) -> Result<(OpenFile, Option<u64>), Errno> {
         self.wait_for(path, || self.peek_open(path))
+    }
+
+    /// Opens a song that does not have to be in the library. `path` is where the library has it,
+    /// so that another video can replace a dead one.
+    pub fn open_song(&self, id: &str, path: &str, seconds: Option<u64>) -> OpenFile {
+        let size = self.audio.size(id);
+        let size = size.unwrap_or_else(|| estimated_size(seconds));
+        let handle = Handle::new(path, id, size, SystemTime::now());
+        OpenFile::Track(Box::new(handle))
+    }
+
+    /// Downloads a song that will be played soon. Returns whether it is on disk.
+    pub fn download(&self, id: &str, path: &str) -> bool {
+        self.reader.precache(id, path)
     }
 
     /// An open file goes on, even when its path is gone.
@@ -796,8 +816,8 @@ impl Core {
     }
 }
 
-fn estimated_size(track: &Track) -> u64 {
-    let seconds = track.duration_seconds.unwrap_or(0);
+fn estimated_size(seconds: Option<u64>) -> u64 {
+    let seconds = seconds.unwrap_or(0);
     seconds.saturating_mul(BYTES_PER_SECOND).max(MIN_ESTIMATE)
 }
 
@@ -900,6 +920,12 @@ pub mod tests {
 
         pub fn is_downloaded(&self, id: &str) -> bool {
             self.core.audio.is_complete(id)
+        }
+    }
+
+    impl Core {
+        pub fn closed_songs(&self) -> usize {
+            self.reader.recent_handles().len()
         }
     }
 
@@ -1065,17 +1091,10 @@ pub mod tests {
 
     #[test]
     fn estimates_are_never_too_small() {
-        let track = |duration_seconds| Track {
-            id: "a".into(),
-            filename: "a.m4a".into(),
-            title: None,
-            artist: None,
-            duration_seconds,
-        };
-        assert_eq!(estimated_size(&track(None)), MIN_ESTIMATE);
-        assert_eq!(estimated_size(&track(Some(1))), MIN_ESTIMATE);
-        assert_eq!(estimated_size(&track(Some(200))), 200 * 34 * 1024);
-        assert_eq!(estimated_size(&track(Some(u64::MAX))), u64::MAX);
+        assert_eq!(estimated_size(None), MIN_ESTIMATE);
+        assert_eq!(estimated_size(Some(1)), MIN_ESTIMATE);
+        assert_eq!(estimated_size(Some(200)), 200 * 34 * 1024);
+        assert_eq!(estimated_size(Some(u64::MAX)), u64::MAX);
     }
 
     #[test]

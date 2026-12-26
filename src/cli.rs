@@ -17,7 +17,7 @@ use crate::fs::{Core, Settings, Timing, Trigger, VERSION};
 use crate::mount::{SignalWatch, leave_terminal};
 use crate::repair::Plan;
 use crate::tools::{self, Tools};
-use crate::{browsers, logging, store, system};
+use crate::{browsers, logging, player, store, system};
 
 const JS_RUNTIMES: [&str; 4] = ["node", "bun", "deno", "qjs"];
 const MOUNT_HINT: &str = "ytmusicfs mount --mount-point ~/Music/ytmusic --browser brave";
@@ -47,8 +47,8 @@ pub struct Host {
 /// Where a command reads answers and prints results.
 pub struct Terminal<'a> {
     pub input: &'a mut dyn BufRead,
-    pub output: &'a mut dyn Write,
-    pub errors: &'a mut dyn Write,
+    pub output: &'a mut (dyn Write + Send),
+    pub errors: &'a mut (dyn Write + Send),
 }
 
 impl Terminal<'_> {
@@ -146,6 +146,12 @@ enum Command {
     },
     /// Replace unavailable liked-song IDs with verified playable matches
     Repair {
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Play songs for the window, which asks through standard input
+    #[command(hide = true)]
+    Player {
         #[command(flatten)]
         common: Common,
     },
@@ -295,11 +301,12 @@ impl Command {
             | Self::Config { common, .. }
             | Self::Doctor { common }
             | Self::Repair { common }
+            | Self::Player { common }
             | Self::Cache { common, .. } => (common.debug, true),
             Self::Logs { debug, .. } => (*debug, false),
             Self::Service { debug, .. } => (*debug, true),
         };
-        let json = matches!(self, Self::Status { json: true, .. });
+        let json = matches!(self, Self::Status { json: true, .. } | Self::Player { .. });
         let file = config::log_file(&host.home);
         logging::init(debug, to_file.then_some(&file), json)
             .with_context(|| format!("Failed to write {}", file.display()))
@@ -345,6 +352,7 @@ impl Command {
             Self::Config { common, action } => settings(host, &config(common)?, action, terminal),
             Self::Doctor { common } => doctor(host, &config(common)?, terminal),
             Self::Repair { common } => repair(host, &config(common)?, terminal),
+            Self::Player { common } => play(host, &config(common)?, terminal),
             Self::Cache { common, action } => cache(host, &config(common)?, action, terminal),
             Self::Logs { tail, path, .. } => {
                 logs(&config::log_file(&host.home), tail, path, terminal)
@@ -692,10 +700,22 @@ fn audio_sizes(folder: &Path) -> Vec<u64> {
         .collect()
 }
 
+/// The browser that was chosen earlier.
+fn saved_browser(config: &Config) -> Result<String> {
+    config::text(&config.load(), BROWSER)
+        .context("Missing browser setting. Run: ytmusicfs config set browser brave")
+}
+
+fn play(host: &Host, config: &Config, terminal: &mut Terminal) -> Result<u8> {
+    let core = host.core(config, &saved_browser(config)?)?;
+    let _signals = SignalWatch::start(&core)?;
+    core.update_tools();
+    player::serve(&core, terminal.input, terminal.output);
+    Ok(0)
+}
+
 fn repair(host: &Host, config: &Config, terminal: &mut Terminal) -> Result<u8> {
-    let browser = config::text(&config.load(), BROWSER)
-        .context("Missing browser setting. Run: ytmusicfs config set browser brave")?;
-    let core = host.core(config, &browser)?;
+    let core = host.core(config, &saved_browser(config)?)?;
     let result = SignalWatch::start(&core)
         .map_err(Into::into)
         .and_then(|_signals| repair_with(&core, config, terminal));

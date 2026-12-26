@@ -480,23 +480,41 @@ pub fn album(artists: &[&str], tracks: &[Track]) -> Value {
     }}})
 }
 
+/// The names in "One & Two", and what is between them.
+fn artists(names: &str) -> Vec<&str> {
+    let mut artists = Vec::new();
+    for name in names.split_inclusive(" & ") {
+        match name.strip_suffix(" & ") {
+            Some(name) => artists.extend([name, " & "]),
+            None => artists.push(name),
+        }
+    }
+    artists
+}
+
 /// Search results. The artist of a track can be several names with " & " between them.
 pub fn search(tracks: &[Track]) -> Value {
     let rows: Vec<_> = tracks
         .iter()
-        .map(|track| {
-            let names: Vec<_> = track.2.split_inclusive(" & ").collect();
-            let mut artists = Vec::new();
-            for name in names {
-                match name.strip_suffix(" & ") {
-                    Some(name) => artists.extend([name, " & "]),
-                    None => artists.push(name),
-                }
-            }
-            song(track, &artists, &["An album", "TIME", "3M plays"])
-        })
+        .map(|track| song(track, &artists(track.2), &["An album", "TIME", "3M plays"]))
         .collect();
     json!({"contents": {"musicShelfRenderer": {"contents": rows}}})
+}
+
+/// What the player of the website gets about one video.
+pub fn queued((id, title, names, seconds): Track) -> Value {
+    let mut byline: Vec<_> = artists(names)
+        .iter()
+        .map(|name| json!({"text": name}))
+        .collect();
+    byline.extend([json!({"text": " • "}), json!({"text": "1.8B views"})]);
+    let time = format!("{}:{:02}", seconds / 60, seconds % 60);
+    json!({"queueDatas": [{"content": {"playlistPanelVideoRenderer": {
+        "title": {"runs": [{"text": title}]},
+        "longBylineText": {"runs": byline},
+        "lengthText": {"runs": [{"text": time}]},
+        "videoId": id,
+    }}}]})
 }
 
 /// Waits until something is true, and fails the test when it takes too long.

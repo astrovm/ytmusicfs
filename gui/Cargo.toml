@@ -1,6 +1,6 @@
 [package]
 name = "ytmusicfs-gui"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.100"
 description = "The window of YTMusicFS"
@@ -11,11 +11,17 @@ publish = false
 [dependencies]
 anyhow = "1.0.105"
 async-channel = "2.5.0"
+futures = "0.3.32"
 gpui = { version = "0.3.0", default-features = false }
 gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+image = { version = "0.25.10", default-features = false, features = ["bmp", "png"] }
+pulseaudio = "0.3.2"
+rustfft = "6.4.1"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+symphonia = { version = "0.6.1", default-features = false, features = ["aac", "isomp4", "opt-simd"] }
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2"] }
+
 
 [dev-dependencies]
 gpui = { version = "0.3.0", default-features = false, features = ["test-support"] }

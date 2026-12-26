@@ -3,7 +3,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, PipeReader, Read, Write, pipe};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -112,6 +112,17 @@ impl Backend {
             &format!("{text}\n{}", String::from_utf8_lossy(&output.stderr)),
             output.status,
         ))
+    }
+
+    /// Starts the command that plays songs. It ends when nobody can ask it anything anymore.
+    pub fn player(&self) -> Result<(Child, ChildStdin, ChildStdout), String> {
+        let mut command = self.ytmusicfs(&["player".into()]);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let child = command.stderr(Stdio::piped()).spawn();
+        let mut child = child.map_err(|error| self.missing(&error))?;
+        let pipes = child.stdin.take().zip(child.stdout.take());
+        let (input, output) = pipes.ok_or("The player has no input")?;
+        Ok((child, input, output))
     }
 
     pub fn report(&self) -> Result<Report, String> {
@@ -247,6 +258,14 @@ fn finish(child: &mut Child, text: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(complaint(text, status))
+    }
+}
+
+/// Waits for a command that should not end, and tells why it did.
+pub fn end(child: &mut Child, text: &str) -> String {
+    match child.wait() {
+        Ok(status) => complaint(text, status),
+        Err(error) => error.to_string(),
     }
 }
 

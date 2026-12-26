@@ -26,6 +26,7 @@ actions!(
         LargerText,
         SmallerText,
         UsualText,
+        Close,
         Quit
     ]
 );
@@ -91,23 +92,26 @@ pub struct Panel {
     _poll: Task<anyhow::Result<()>>,
 }
 
+/// The keys mean something else in the other windows.
+const CONTEXT: Option<&str> = Some("Panel");
+
 /// Makes the keyboard shortcuts work.
 pub fn setup(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("tab", FocusNext, None),
-        KeyBinding::new("shift-tab", FocusPrevious, None),
-        KeyBinding::new("ctrl-=", LargerText, None),
-        KeyBinding::new("ctrl-+", LargerText, None),
-        KeyBinding::new("ctrl--", SmallerText, None),
-        KeyBinding::new("ctrl-0", UsualText, None),
-        KeyBinding::new("up", Scroll(-0.1), None),
-        KeyBinding::new("down", Scroll(0.1), None),
-        KeyBinding::new("pageup", Scroll(-0.9), None),
-        KeyBinding::new("pagedown", Scroll(0.9), None),
-        KeyBinding::new("home", Scroll(f32::NEG_INFINITY), None),
-        KeyBinding::new("end", Scroll(f32::INFINITY), None),
-        KeyBinding::new("ctrl-q", Quit, None),
-        KeyBinding::new("ctrl-w", Quit, None),
+        KeyBinding::new("tab", FocusNext, CONTEXT),
+        KeyBinding::new("shift-tab", FocusPrevious, CONTEXT),
+        KeyBinding::new("ctrl-=", LargerText, CONTEXT),
+        KeyBinding::new("ctrl-+", LargerText, CONTEXT),
+        KeyBinding::new("ctrl--", SmallerText, CONTEXT),
+        KeyBinding::new("ctrl-0", UsualText, CONTEXT),
+        KeyBinding::new("up", Scroll(-0.1), CONTEXT),
+        KeyBinding::new("down", Scroll(0.1), CONTEXT),
+        KeyBinding::new("pageup", Scroll(-0.9), CONTEXT),
+        KeyBinding::new("pagedown", Scroll(0.9), CONTEXT),
+        KeyBinding::new("home", Scroll(f32::NEG_INFINITY), CONTEXT),
+        KeyBinding::new("end", Scroll(f32::INFINITY), CONTEXT),
+        KeyBinding::new("ctrl-q", Quit, CONTEXT),
+        KeyBinding::new("ctrl-w", Close, CONTEXT),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
 }
@@ -253,6 +257,13 @@ impl Panel {
     #[must_use]
     pub const fn is_ready(&self) -> bool {
         self.report.is_some()
+    }
+
+    /// What the player gets from the settings: the browser, and whether the tools are there.
+    #[must_use]
+    pub fn sources(&self) -> Option<(Option<String>, bool)> {
+        let report = self.report.as_ref()?;
+        Some((report.browser.clone(), report.has_tools()))
     }
 
     fn is_mounted(&self) -> bool {
@@ -948,8 +959,9 @@ impl Render for Panel {
         let page = div()
             .id("window")
             .role(Role::Application)
-            .aria_label("YTMusicFS")
+            .aria_label(NAME)
             .track_focus(&self.focus)
+            .key_context("Panel")
             .size_full()
             .flex()
             .flex_col()
@@ -959,6 +971,7 @@ impl Render for Panel {
             .on_action(cx.listener(|this, Scroll(pages): &Scroll, _, cx| {
                 this.scroll_by(this.scroll.bounds().size.height * *pages, cx);
             }))
+            .on_action(|_: &Close, window, _| window.remove_window())
             .on_action(|_: &FocusNext, window, cx| move_focus(true, window, cx))
             .on_action(|_: &FocusPrevious, window, cx| move_focus(false, window, cx))
             .on_action(cx.listener(|this, _: &LargerText, _, cx| {
@@ -973,10 +986,12 @@ impl Render for Panel {
             .child(self.tabs(theme, cx))
             .child(content)
             .children(self.notice(theme, cx));
-        frame::around(page, theme, window)
+        frame::around(NAME, page, theme, window)
     }
 }
 
+/// The title of the window.
+pub const NAME: &str = "YTMusicFS settings";
 /// The smallest useful window.
 pub const SMALLEST: gpui::Size<Pixels> = gpui::Size {
     width: px(360.),

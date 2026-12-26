@@ -8,5 +8,6 @@ RUN cargo install --locked cargo-llvm-cov --version 0.9.4 && cargo install cargo
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libfontconfig-dev \
     libfreetype-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libxcursor1 libxi6 \
     fonts-dejavu-core libegl1 libgl1-mesa-dri libvulkan1 mesa-vulkan-drivers xdotool xvfb \
+    pulseaudio pulseaudio-utils \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app

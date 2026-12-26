@@ -1,0 +1,332 @@
+//! Pictures made of whole pixels.
+
+use std::io::Cursor;
+use std::sync::Arc;
+
+use gpui::RenderImage;
+use image::{Frame, ImageBuffer, ImageFormat, ImageReader, Limits, Rgba};
+
+/// Blue, green, red and opacity, the order that GPUI wants.
+pub type Color = [u8; 4];
+
+pub const CLEAR: Color = [0; 4];
+
+#[must_use]
+pub const fn rgb(red: u8, green: u8, blue: u8) -> Color {
+    [blue, green, red, 255]
+}
+
+/// Sheets are smaller than this. Anything else is broken, or wants to fill the memory.
+const LARGEST: u32 = 2048;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Rect {
+    #[must_use]
+    pub const fn new(x: i32, y: i32, width: i32, height: i32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[must_use]
+    pub const fn right(self) -> i32 {
+        self.x + self.width
+    }
+
+    #[must_use]
+    pub const fn bottom(self) -> i32 {
+        self.y + self.height
+    }
+
+    #[must_use]
+    pub fn contains(self, (x, y): (i32, i32)) -> bool {
+        (self.x..self.right()).contains(&x) && (self.y..self.bottom()).contains(&y)
+    }
+
+    /// What both have in common, which can be nothing.
+    fn common(self, other: Self) -> Self {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        let width = self.right().min(other.right()) - x;
+        let height = self.bottom().min(other.bottom()) - y;
+        Self::new(x, y, width.max(0), height.max(0))
+    }
+
+    const fn moved(self, x: i32, y: i32) -> Self {
+        Self::new(self.x + x, self.y + y, self.width, self.height)
+    }
+}
+
+/// A picture. What is drawn outside of it is ignored.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Canvas {
+    width: i32,
+    height: i32,
+    pixels: Vec<Color>,
+}
+
+impl Canvas {
+    #[must_use]
+    pub fn new(width: i32, height: i32) -> Self {
+        let (width, height) = (width.max(0), height.max(0));
+        Self {
+            width,
+            height,
+            pixels: vec![CLEAR; (width * height) as usize],
+        }
+    }
+
+    /// Reads a BMP or PNG file. Nothing in it is transparent.
+    #[must_use]
+    pub fn decode(file: &[u8]) -> Option<Self> {
+        let mut reader = ImageReader::new(Cursor::new(file));
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(LARGEST);
+        limits.max_image_height = Some(LARGEST);
+        reader.limits(limits);
+        reader.set_format(if file.starts_with(b"BM") {
+            ImageFormat::Bmp
+        } else {
+            ImageFormat::Png
+        });
+        let image = reader.decode().ok()?.into_rgb8();
+        Some(Self {
+            width: i32::try_from(image.width()).ok()?,
+            height: i32::try_from(image.height()).ok()?,
+            pixels: image
+                .pixels()
+                .map(|pixel| rgb(pixel[0], pixel[1], pixel[2]))
+                .collect(),
+        })
+    }
+
+    #[must_use]
+    pub const fn width(&self) -> i32 {
+        self.width
+    }
+
+    #[must_use]
+    pub const fn height(&self) -> i32 {
+        self.height
+    }
+
+    const fn whole(&self) -> Rect {
+        Rect::new(0, 0, self.width, self.height)
+    }
+
+    #[must_use]
+    pub fn get(&self, x: i32, y: i32) -> Option<Color> {
+        let inside = self.whole().contains((x, y));
+        inside.then(|| self.pixels[(y * self.width + x) as usize])
+    }
+
+    pub fn set(&mut self, x: i32, y: i32, color: Color) {
+        if self.whole().contains((x, y)) {
+            self.pixels[(y * self.width + x) as usize] = color;
+        }
+    }
+
+    pub fn fill(&mut self, place: Rect, color: Color) {
+        for (first, last) in self.rows(place) {
+            self.pixels[first..last].fill(color);
+        }
+    }
+
+    /// Where the pixels of each row of this place are.
+    fn rows(&self, place: Rect) -> impl Iterator<Item = (usize, usize)> + use<> {
+        let place = place.common(self.whole());
+        let width = self.width;
+        (place.y..place.bottom()).map(move |y| {
+            let first = y * width + place.x;
+            (first as usize, (first + place.width) as usize)
+        })
+    }
+
+    /// Copies a part of another picture to this position.
+    pub fn draw(&mut self, from: &Self, part: Rect, x: i32, y: i32) {
+        let (right, down) = (x - part.x, y - part.y);
+        let part = part.common(from.whole());
+        let place = part.moved(right, down).common(self.whole());
+        let part = place.moved(-right, -down);
+        for (to, source) in self.rows(place).zip(from.rows(part)) {
+            self.pixels[to.0..to.1].copy_from_slice(&from.pixels[source.0..source.1]);
+        }
+    }
+
+    /// Makes everything transparent that this does not contain.
+    pub fn cut(&mut self, shape: &[Vec<(f32, f32)>]) {
+        for (index, pixel) in self.pixels.iter_mut().enumerate() {
+            let (x, y) = (index as i32 % self.width, index as i32 / self.width);
+            let middle = (x as f32 + 0.5, y as f32 + 0.5);
+            if !shape.iter().any(|corners| surrounds(corners, middle)) {
+                *pixel = CLEAR;
+            }
+        }
+    }
+
+    /// Whether nothing can be seen.
+    #[must_use]
+    pub fn is_clear(&self) -> bool {
+        self.pixels.iter().all(|pixel| *pixel == CLEAR)
+    }
+
+    /// The same picture in another size, still with hard edges, for the graphics card.
+    #[must_use]
+    pub fn render(&self, width: u32, height: u32) -> Arc<RenderImage> {
+        let columns: Vec<_> = (0..width).map(|x| nearest(x, width, self.width)).collect();
+        let mut bytes = Vec::with_capacity(width as usize * height as usize * 4);
+        for y in 0..height {
+            let row = nearest(y, height, self.height) * self.width as usize;
+            bytes.extend(columns.iter().flat_map(|column| self.pixels[row + column]));
+        }
+        let buffer: Option<ImageBuffer<Rgba<u8>, _>> = ImageBuffer::from_raw(width, height, bytes);
+        Arc::new(RenderImage::new([Frame::new(buffer.unwrap_or_default())]))
+    }
+}
+
+/// Which of `count` pixels is seen at this one of `wide`.
+fn nearest(at: u32, wide: u32, count: i32) -> usize {
+    (u64::from(at) * count as u64 / u64::from(wide)) as usize
+}
+
+/// Whether a point is inside of a polygon: a line from it to the left crosses an odd number of
+/// edges.
+fn surrounds(corners: &[(f32, f32)], (x, y): (f32, f32)) -> bool {
+    let next = corners.iter().cycle().skip(1);
+    let crossed = corners.iter().zip(next).filter(|(one, other)| {
+        let is_beside = (one.1 > y) != (other.1 > y);
+        is_beside && x > one.0 + (y - one.1) / (other.1 - one.1) * (other.0 - one.0)
+    });
+    crossed.count() % 2 == 1
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub mod tests {
+    use super::*;
+    use image::{ImageBuffer, Rgb};
+
+    pub const RED: Color = rgb(255, 0, 0);
+    pub const BLUE: Color = rgb(0, 0, 255);
+
+    /// A file with this picture.
+    pub fn encoded(canvas: &Canvas, format: ImageFormat) -> Vec<u8> {
+        let image = ImageBuffer::from_fn(canvas.width as u32, canvas.height as u32, |x, y| {
+            let [blue, green, red, _] = canvas.get(x as i32, y as i32).unwrap();
+            Rgb([red, green, blue])
+        });
+        let mut file = Cursor::new(Vec::new());
+        image.write_to(&mut file, format).unwrap();
+        file.into_inner()
+    }
+
+    /// Shows each color as a letter, and what is transparent as a point.
+    fn letters(canvas: &Canvas) -> Vec<String> {
+        let row = |y| {
+            let letter = |x| match canvas.get(x, y).unwrap() {
+                CLEAR => '.',
+                RED => 'r',
+                BLUE => 'b',
+                _ => '?',
+            };
+            (0..canvas.width()).map(letter).collect()
+        };
+        (0..canvas.height()).map(row).collect()
+    }
+
+    #[test]
+    fn a_rectangle_contains_its_first_pixel_and_not_the_one_after_its_last() {
+        let place = Rect::new(2, 3, 4, 5);
+        assert!(place.contains((2, 3)) && place.contains((5, 7)));
+        for outside in [(1, 3), (2, 2), (6, 3), (2, 8)] {
+            assert!(!place.contains(outside), "{outside:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_outside_is_not_drawn() {
+        let mut canvas = Canvas::new(4, 3);
+        assert!(canvas.is_clear());
+        canvas.fill(Rect::new(2, -5, 9, 7), RED);
+        canvas.set(0, 2, BLUE);
+        canvas.set(4, 0, BLUE);
+        canvas.set(0, 3, BLUE);
+        assert_eq!(letters(&canvas), ["..rr", "..rr", "b..."]);
+        assert!(!canvas.is_clear());
+        assert_eq!(canvas.get(-1, 0), None);
+
+        let mut other = Canvas::new(3, 4);
+        other.draw(&canvas, Rect::new(1, 1, 3, 9), -1, 2);
+        assert_eq!(letters(&other), ["...", "...", "rr.", "..."]);
+        other.draw(&canvas, Rect::new(-1, 1, 3, 2), 1, 0);
+        assert_eq!(letters(&other), ["...", "..b", "rr.", "..."]);
+        // Nothing is left of these.
+        other.draw(&canvas, Rect::new(9, 9, 2, 2), 0, 0);
+        other.fill(Rect::new(5, 5, -9, 1), RED);
+        assert_eq!(letters(&other), ["...", "..b", "rr.", "..."]);
+        assert!(Canvas::new(-1, 5).is_clear());
+    }
+
+    #[test]
+    fn files_are_read() {
+        let mut canvas = Canvas::new(3, 2);
+        canvas.fill(Rect::new(0, 0, 3, 2), BLUE);
+        canvas.set(1, 1, RED);
+        for format in [ImageFormat::Bmp, ImageFormat::Png] {
+            let read = Canvas::decode(&encoded(&canvas, format)).unwrap();
+            assert_eq!(letters(&read), ["bbb", "brb"]);
+        }
+        assert!(Canvas::decode(b"BM and nothing else").is_none());
+        let large = encoded(&Canvas::new(LARGEST as i32 + 1, 1), ImageFormat::Png);
+        assert!(Canvas::decode(&large).is_none());
+        let large = encoded(&Canvas::new(1, LARGEST as i32 + 1), ImageFormat::Bmp);
+        assert!(Canvas::decode(&large).is_none());
+        let fits = encoded(&Canvas::new(1, LARGEST as i32), ImageFormat::Bmp);
+        assert!(Canvas::decode(&fits).is_some());
+    }
+
+    #[test]
+    fn a_shape_cuts_the_rest_away() {
+        let cut = |shape: &[Vec<(f32, f32)>]| {
+            let mut canvas = Canvas::new(6, 4);
+            canvas.fill(canvas.whole(), RED);
+            canvas.cut(shape);
+            letters(&canvas)
+        };
+        let square = vec![(1., 1.), (4., 1.), (4., 3.), (1., 3.)];
+        assert_eq!(
+            cut(std::slice::from_ref(&square)),
+            ["......", ".rrr..", ".rrr..", "......"]
+        );
+        let slope = vec![(1.9, 0.), (6., 0.), (6., 4.1)];
+        assert_eq!(
+            cut(std::slice::from_ref(&slope)),
+            ["..rrrr", "...rrr", "....rr", ".....r"]
+        );
+        assert_eq!(
+            cut(&[square, slope]),
+            ["..rrrr", ".rrrrr", ".rrrrr", ".....r"]
+        );
+        assert_eq!(cut(&[]), ["......"; 4]);
+    }
+
+    #[test]
+    fn a_larger_picture_keeps_its_pixels() {
+        let mut canvas = Canvas::new(2, 1);
+        canvas.set(0, 0, RED);
+        canvas.set(1, 0, BLUE);
+        let image = canvas.render(5, 2);
+        assert_eq!((image.size(0).width.0, image.size(0).height.0), (5, 2));
+        let row = [RED, RED, RED, BLUE, BLUE].concat();
+        assert_eq!(image.as_bytes(0).unwrap(), [row.clone(), row].concat());
+    }
+}
