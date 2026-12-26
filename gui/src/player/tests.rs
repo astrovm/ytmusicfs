@@ -17,7 +17,6 @@ use gpui::{
     VisualContext as _, VisualTestContext, point, px, size,
 };
 use serde_json::{Value, json};
-use std::os::unix::ffi::OsStrExt as _;
 use std::sync::atomic::Ordering;
 
 /// A player with songs that it can play: `tone` lasts three seconds and `mono` one second. Others
@@ -1224,8 +1223,11 @@ fn whoever_quits_the_player_saves_it(cx: &TestAppContext) {
     assert_eq!(stage.saved().volume, 0);
 }
 
+/// A Mac has no such names.
 #[gpui::test]
+#[cfg(target_os = "linux")]
 fn a_skin_with_a_strange_name_is_only_worn(cx: &TestAppContext) {
+    use std::os::unix::ffi::OsStrExt as _;
     let mut stage = Stage::new(&settings("tone"), cx);
     let name = std::ffi::OsStr::from_bytes(b"R\xffd.wsz");
     let path = stage.fake.path("skins").join(name);
@@ -2228,9 +2230,12 @@ fn keys_are_those_of_winamp() {
     ] {
         assert_eq!(find(Pane::Main, key), Some(expected), "{key}");
     }
-    for key in ["k", "enter", "delete", "n", "super-r"] {
+    for key in ["k", "enter", "delete", "n"] {
         assert_eq!(find(Pane::Main, key), None, "{key}");
     }
+    // This is Command on a Mac.
+    let expected = cfg!(target_os = "macos").then_some(Act::Sort(Order::Reverse));
+    assert_eq!(find(Pane::Main, "super-r"), expected);
     for (pane, key, expected) in [
         (Pane::List, "enter", Act::PlaySelected),
         (Pane::List, "delete", Act::RemoveSelected),

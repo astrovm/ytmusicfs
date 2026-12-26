@@ -4,6 +4,8 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 pub mod backend;
+#[cfg_attr(target_os = "macos", path = "desktop_mac.rs")]
+mod desktop;
 mod field;
 pub mod finder;
 mod frame;

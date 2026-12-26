@@ -23,6 +23,10 @@ fn main() -> ExitCode {
     if let Ok(origin) = std::env::var(ORIGIN) {
         return ytmusicfs::cli::main(&origin);
     }
+    if cfg!(target_os = "macos") {
+        println!("These tests need an X server.");
+        return ExitCode::SUCCESS;
+    }
     let tests: [(&str, fn()); 4] = [
         ("a_window_needs_a_display", a_window_needs_a_display),
         (

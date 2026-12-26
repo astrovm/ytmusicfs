@@ -1,12 +1,13 @@
 //! Plays songs from YouTube Music.
 //!
 //! [`music::Music`] gets songs from the `ytmusicfs` command. [`deck::Deck`] decodes them ahead of
-//! time, and [`output::Output`] takes from there what the sound server asks for.
+//! time, and [`output::play`] takes from there what the sound server asks for.
 
 pub mod deck;
 pub mod decoder;
 pub mod equalizer;
 pub mod music;
+#[cfg_attr(target_os = "macos", path = "output_mac.rs")]
 pub mod output;
 pub mod spectrum;
 

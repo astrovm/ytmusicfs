@@ -13,6 +13,7 @@ use gpui::{
 };
 
 use crate::backend::Backend;
+use crate::desktop;
 use crate::finder::Finder;
 use crate::panel::{self, Panel};
 use crate::player::controls::{self, Page};
@@ -109,7 +110,9 @@ pub fn open_finder(
 async fn open(cx: &mut AsyncApp, services: Services) -> anyhow::Result<WindowHandle<Player>> {
     let display = WindowingRequest::Windowed(GraphicalEnvironment::detect());
     cx.update(|cx| cx.request_windowing(display)).await?;
-    cx.update(|cx| open_player(services, cx)).await
+    let window = cx.update(|cx| open_player(services, cx)).await?;
+    cx.update(|cx| desktop::show_menu(window, cx));
+    Ok(window)
 }
 
 /// Opens the player as it was left.

@@ -13,6 +13,7 @@ use super::Player;
 use super::controls::{Act, Menu, Page, Pane};
 use super::list::Order;
 use super::settings::{BarStyle, Picture, Settings, WaveStyle};
+use crate::desktop;
 use crate::sound::equalizer;
 use crate::theme::Theme;
 
@@ -320,7 +321,7 @@ impl Render for View {
                 })
                 .child(div().w(px(16.)).flex_none().child(item.mark()))
                 .child(div().flex_1().truncate().child(item.name.clone()))
-                .child(div().flex_none().text_sm().child(item.keys))
+                .child(div().flex_none().text_sm().child(desktop::keys(item.keys)))
                 .on_hover(move |is_over, _, cx| {
                     let row = is_over.then_some(index);
                     let _closed = hovered.update(cx, |player, cx| player.point_at_item(row, cx));

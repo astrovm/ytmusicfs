@@ -11,6 +11,7 @@ use symphonia::core::io::MediaSource;
 use super::decoder::{Block, Decoder};
 use super::equalizer::{Equalizer, Sliders};
 use super::music::{Music, Song};
+use super::output::LATENCY;
 use super::{Frame, lock, spectrum};
 
 /// How much is decoded ahead of time, in seconds.
@@ -19,8 +20,6 @@ const AHEAD: usize = 2;
 const ENOUGH: u32 = 2;
 /// How exact the time of a block is, in seconds.
 const ROUNDING: f64 = 0.001;
-/// How long the sound server needs for what it has, in seconds.
-pub const LATENCY: f64 = 0.25;
 
 /// Where songs come from.
 pub trait Songs: Send + Sync {
@@ -1171,16 +1170,15 @@ pub mod tests {
         let frames: Vec<_> = (0..3000).map(|number| [number as f32; 2]).collect();
         inner.remember(&frames, 1000);
         let then = inner.taken_at.unwrap();
-        for (milliseconds, last) in [(0, 2749.), (50, 2799.), (250, 2999.), (900, 2999.)] {
-            let heard = inner.heard(then + Duration::from_millis(milliseconds));
+        for (part, waits) in [(0., 1.), (0.2, 0.8), (1., 0.), (4., 0.)] {
+            let heard = inner.heard(then + Duration::from_secs_f64(LATENCY * part));
             assert_eq!(heard.len(), spectrum::FRAMES);
-            assert!(
-                (heard.last().unwrap()[0] - last).abs() < 2.,
-                "{milliseconds}"
-            );
+            let last = 2999. - LATENCY as f32 * waits * 1000.;
+            assert!((heard.last().unwrap()[0] - last).abs() < 2., "{part}");
         }
         inner.remember(&frames[..10], 1000);
-        assert_eq!(inner.taken.len(), spectrum::FRAMES + 250);
+        let waiting = (LATENCY * 1000.) as usize;
+        assert_eq!(inner.taken.len(), spectrum::FRAMES + waiting);
     }
 
     #[test]

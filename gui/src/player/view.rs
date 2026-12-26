@@ -17,6 +17,7 @@ use super::draw::{self, Scene, WORDS};
 use super::list::{Choice, Order};
 use super::settings::{MOST_COLUMNS, MOST_ROWS};
 use super::{BLINK, Player};
+use crate::desktop;
 use crate::skin::can_write;
 use crate::skin::canvas::{Canvas, Color, Rect};
 use crate::sound::deck::State;
@@ -218,7 +219,7 @@ impl Player {
 
     /// Changes the selection. Returns whether that has to wait for the end of the click.
     fn press_row(&mut self, row: usize, event: &MouseDownEvent) -> bool {
-        let modifiers = event.modifiers;
+        let modifiers = desktop::held(event.modifiers);
         if modifiers.shift {
             self.list.choose(row, Choice::Range);
         } else if modifiers.control {
@@ -899,7 +900,7 @@ pub(super) fn play_with(
 
 /// The name of a key with everything that is held down, such as "ctrl-shift-r".
 pub fn key_name(key: &Keystroke) -> String {
-    let modifiers = key.modifiers;
+    let modifiers = desktop::held(key.modifiers);
     let held = [
         (modifiers.control, "ctrl-"),
         (modifiers.alt, "alt-"),
