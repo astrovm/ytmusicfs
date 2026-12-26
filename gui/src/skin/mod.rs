@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Seek};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use canvas::{Canvas, Color, Rect, rgb};
@@ -25,6 +25,53 @@ const LARGEST_FILE: u64 = 4 * 1024 * 1024;
 const MOST_FILES: usize = 2000;
 
 pub const COLORS: usize = 24;
+
+/// The look of a version of Winamp.
+///
+/// These skins belong to the people who made them, so this program does not come with them. The
+/// [Winamp Skin Museum](https://skins.webamp.org) has them.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Original {
+    /// The name of the skin, and also of its file.
+    pub name: &'static str,
+    /// What the museum calls it.
+    pub id: &'static str,
+    /// The SHA-256 of the file.
+    pub checksum: &'static str,
+}
+
+/// The first one came with Winamp 2. Later ones did not come as classic skins, and others made these
+/// classic versions of them.
+pub const ORIGINALS: [Original; 4] = [
+    Original {
+        name: "Winamp 2",
+        id: "5e4f10275dcb1fb211d4a8b4f1bda236",
+        checksum: "0166fb878cd41de07e1cc51067525ccd3f055b94dc3c227d61124fe528788f6f",
+    },
+    Original {
+        name: "Winamp3 Classified",
+        id: "cd251187a5e6ff54ce938d26f1f2de02",
+        checksum: "da7ac7a7acd3bf76842c86644e23c88cff74cd7fc8826563285ca7c082a01067",
+    },
+    Original {
+        name: "Winamp5 Classified",
+        id: "b0fb83cc20af3abe264291bb17fb2a13",
+        checksum: "ad749cb68339f443537ce1167e69f9b4b6a28ba3d9690d02b6426175f8772976",
+    },
+    Original {
+        name: "Bento Classified",
+        id: "d6010aa35bed659bc1311820daa4b341",
+        checksum: "5a526d01240d8a4c642bda901a86726c4ede19327582b8b0be6189747542ab67",
+    },
+];
+
+impl Original {
+    /// Its place in the folder with the skins.
+    #[must_use]
+    pub fn file(&self, folder: &Path) -> PathBuf {
+        folder.join(format!("{}.wsz", self.name))
+    }
+}
 
 /// The parts of `pledit.txt`.
 #[derive(Clone, Debug, PartialEq, Eq)]

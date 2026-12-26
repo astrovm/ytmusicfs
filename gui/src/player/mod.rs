@@ -10,6 +10,7 @@ pub mod menu;
 pub mod settings;
 pub mod view;
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,11 +19,12 @@ use gpui::{
     AppContext as _, Bounds, ClipboardItem, Context, FocusHandle, PathPromptOptions, Pixels, Point,
     Size, Task, Window, WindowHandle,
 };
+use tempfile::NamedTempFile;
 
 use crate::backend::Backend;
 use crate::finder::Finder;
 use crate::panel::Panel;
-use crate::skin::Skin;
+use crate::skin::{Original, Skin};
 use crate::sound::deck::{Deck, End, State, Status};
 use crate::sound::equalizer::{self, Sliders};
 use crate::sound::music::{Music, Song};
@@ -86,6 +88,11 @@ impl Places {
         }
     }
 
+    /// Where new skins go.
+    fn new_skins(&self) -> &Path {
+        self.skins.first().map_or(Path::new(""), PathBuf::as_path)
+    }
+
     /// The skins in all folders, by name.
     fn find(&self) -> Vec<Found> {
         let mut folders: Vec<_> = self.skins.iter().collect();
@@ -95,21 +102,48 @@ impl Places {
         let entries = folders.filter_map(|folder| folder.read_dir().ok());
         let skins = entries.flatten().flatten().filter_map(|entry| {
             let path = entry.path();
-            let is_file = path.extension().is_some_and(|kind| {
-                kind.eq_ignore_ascii_case("wsz") || kind.eq_ignore_ascii_case("zip")
-            });
-            let name = if is_file {
-                path.file_stem()
-            } else {
-                path.file_name()
-            };
-            let name = name?.to_string_lossy().into_owned();
-            (is_file || path.is_dir()).then_some(Found { name, path })
+            let name = skin_name(&path);
+            (is_packed(&path) || path.is_dir()).then_some(Found { name, path })
         });
         let mut skins: Vec<_> = skins.collect();
         skins.sort_by_key(|skin| skin.name.to_lowercase());
         skins
     }
+}
+
+/// Whether a skin is in one file. The others are folders.
+fn is_packed(skin: &Path) -> bool {
+    skin.extension()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("wsz") || kind.eq_ignore_ascii_case("zip"))
+}
+
+fn skin_name(skin: &Path) -> String {
+    let name = if is_packed(skin) {
+        skin.file_stem()
+    } else {
+        skin.file_name()
+    };
+    name.unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// Copies a file. Under its new name it is only there when it is complete.
+fn copy_whole(from: &Path, to: &Path) -> std::io::Result<()> {
+    let folder = to.parent().unwrap_or(to);
+    std::fs::create_dir_all(folder)?;
+    let mut new = NamedTempFile::new_in(folder)?;
+    std::io::copy(&mut File::open(from)?, &mut new)?;
+    new.as_file().sync_all()?;
+    new.persist(to)?;
+    Ok(())
+}
+
+/// Words that replace the title.
+struct Message {
+    words: String,
+    /// The last tick with them.
+    until: u32,
+    /// Whether a screen reader already knows, because a control said it.
+    is_known: bool,
 }
 
 /// What the player needs from the rest of the program.
@@ -152,6 +186,10 @@ pub struct Player {
     pub list: List,
     skin: Arc<Skin>,
     skins: Vec<Found>,
+    /// The skins that are on their way.
+    coming: Vec<&'static Original>,
+    /// The one of them that is worn once it arrives.
+    wanted: Option<&'static Original>,
     status: Status,
     /// The last song that ended by itself, and how.
     ended: Option<(u64, End)>,
@@ -164,8 +202,7 @@ pub struct Player {
     ticks: u32,
     /// How many letters of a long title went by.
     letter: usize,
-    /// Replaces the title until this tick.
-    message: Option<(String, u32)>,
+    message: Option<Message>,
     spectrum: Spectrum,
     bars: Vec<Bar>,
     wave: Vec<usize>,
@@ -242,6 +279,8 @@ impl Player {
             list,
             skin: skin.unwrap_or_else(Skin::usual),
             skins: Vec::new(),
+            coming: Vec::new(),
+            wanted: None,
             status: Status::default(),
             ended: None,
             next: None,
@@ -334,7 +373,7 @@ impl Player {
         if self
             .message
             .as_ref()
-            .is_some_and(|message| before > message.1)
+            .is_some_and(|message| before > message.until)
         {
             self.message = None;
         }
@@ -425,7 +464,11 @@ impl Player {
 
     /// Shows a message instead of the title for some time.
     pub fn say(&mut self, message: impl Into<String>) {
-        self.message = Some((message.into(), self.ticks.wrapping_add(MESSAGE)));
+        self.message = Some(Message {
+            words: message.into(),
+            until: self.ticks.wrapping_add(MESSAGE),
+            is_known: false,
+        });
         self.letter = 0;
     }
 
@@ -671,6 +714,7 @@ impl Player {
             Act::SaveList => self.save_list(window, cx),
             Act::OpenList => self.open_file("Open a playlist", window, cx),
             Act::OpenSkin => self.open_file("Open a skin", window, cx),
+            Act::GetSkin(original) => self.get_skin(original, cx),
             Act::Minimize => window.minimize_window(),
             Act::Quit => {
                 self.save();
@@ -763,17 +807,62 @@ impl Player {
 
     /// Changes the skin. Without a path it is the one of this app.
     fn wear(&mut self, path: Option<PathBuf>) {
+        self.wanted = None;
         match path
             .as_deref()
             .map_or_else(|| Ok(Skin::usual()), Skin::load)
         {
             Ok(skin) => {
+                let name = path.as_deref().map_or("YTMusicFS".into(), skin_name);
+                self.say(format!("Skin: {name}"));
                 self.skin = skin;
                 // Others cannot be written into the settings.
                 self.settings.skin = path.filter(|path| path.to_str().is_some());
             }
             Err(error) => self.say(error),
         }
+    }
+
+    /// Downloads a skin, and wears it if nobody chose another one meanwhile.
+    fn get_skin(&mut self, original: &'static Original, cx: &mut Context<Self>) {
+        let name = original.name;
+        let file = original.file(self.services.places.new_skins());
+        if file.exists() {
+            // It arrived after the menu was opened.
+            self.wear(Some(file));
+            return;
+        }
+        self.say(format!("Downloading {name}…"));
+        self.wanted = Some(original);
+        if self.coming.contains(&original) {
+            return;
+        }
+        self.coming.push(original);
+        let arguments = [
+            "skin".into(),
+            original.id.into(),
+            original.checksum.into(),
+            file.clone().into(),
+        ];
+        let backend = self.services.backend.clone();
+        let done = cx.background_spawn(async move { backend.run(&arguments, &drop) });
+        cx.spawn(async move |this, cx| {
+            let done = done.await;
+            this.update(cx, |this, cx| {
+                this.coming.retain(|other| *other != original);
+                if this.wanted != Some(original) {
+                    return;
+                }
+                this.wanted = None;
+                match done {
+                    // Another player can have been faster.
+                    Err(error) if !file.exists() => this.say(error),
+                    _ => this.wear(Some(file)),
+                }
+                cx.notify();
+            })
+        })
+        .detach();
     }
 
     /// Opens a playlist or a skin from a file.
@@ -801,14 +890,11 @@ impl Player {
         }
         // Keeps a copy, so that it is still there tomorrow.
         let copy = self.services.places.skins.first().zip(path.file_name());
-        let copy = copy.map(|(folder, name)| (folder, folder.join(name)));
+        let copy = copy.map(|(folder, name)| folder.join(name));
         let result = Skin::load(path).and_then(|_| match copy {
-            Some((folder, copy)) if path.is_file() && copy != path => {
-                std::fs::create_dir_all(folder)
-                    .and_then(|()| std::fs::copy(path, &copy))
-                    .map(|_| copy)
-                    .map_err(|error| format!("Cannot keep this skin: {error}"))
-            }
+            Some(copy) if path.is_file() && copy != path => copy_whole(path, &copy)
+                .map(|()| copy)
+                .map_err(|error| format!("Cannot keep this skin: {error}")),
             _ => Ok(path.to_owned()),
         });
         match result {
@@ -985,7 +1071,13 @@ impl Player {
         let song = self.list.playing().map(|entry| entry.song.id.as_str());
         let menu = menu::Open {
             kind: menu,
-            items: menu::items(menu, &self.settings, &self.skins, song),
+            items: menu::items(
+                menu,
+                &self.settings,
+                &self.skins,
+                self.services.places.new_skins(),
+                song,
+            ),
             place,
             row: None,
             window: None,
@@ -1037,8 +1129,8 @@ impl Player {
 
     /// The text on the right of the main window.
     fn words(&self) -> String {
-        if let Some((message, _)) = &self.message {
-            return message.clone();
+        if let Some(message) = &self.message {
+            return message.words.clone();
         }
         let Some(entry) = self.list.playing() else {
             return if self.list.is_empty() {

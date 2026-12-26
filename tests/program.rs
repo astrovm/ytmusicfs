@@ -20,7 +20,7 @@ const ORIGIN: &str = "YTMUSICFS_TEST_ORIGIN";
 
 fn main() -> ExitCode {
     if let Ok(origin) = std::env::var(ORIGIN) {
-        return ytmusicfs::cli::main(&origin);
+        return ytmusicfs::cli::main(&origin, &origin);
     }
     let tests: [(&str, fn()); 11] = [
         ("the_installed_program_works", the_installed_program_works),

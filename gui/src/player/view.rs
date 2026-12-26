@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use gpui::accesskit::ActionData;
+use gpui::accesskit::{ActionData, Live};
 use gpui::{
     AccessibleAction, App, Bounds, Context, Corners, CursorStyle, Entity, ExternalPaths,
     FocusHandle, Hsla, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -21,6 +21,7 @@ use crate::skin::can_write;
 use crate::skin::canvas::{Canvas, Color, Rect};
 use crate::sound::deck::State;
 use crate::sound::equalizer::{BANDS, LIMIT};
+use crate::widgets::announced;
 
 /// How many pixels GPUI makes of one step of a wheel, and how many can be lost on the way.
 const NOTCH: f32 = 60.;
@@ -364,11 +365,27 @@ impl Player {
                 right => format!("Balance: {right}% right"),
             },
             Slider::Band(index) => {
-                let level = draw::level(&self.settings.sliders, index);
-                let decibels = (level * 2. - 1.) * LIMIT;
+                let decibels = self.decibels(index);
                 format!("{}: {decibels:+.1} dB", controls::band_name(index))
             }
             Slider::Scroll => format!("Song {}", self.first_row + 1),
+        }
+    }
+
+    fn decibels(&self, band: usize) -> f32 {
+        (draw::level(&self.settings.sliders, band) * 2. - 1.) * LIMIT
+    }
+
+    /// The value of a slider, the lowest and the highest one. On Linux, screen readers only get
+    /// these numbers and not the words.
+    fn numbers(&self, slider: Slider) -> [f64; 3] {
+        match slider {
+            Slider::Balance => [self.settings.balance.into(), -100., 100.],
+            Slider::Band(index) => {
+                let tenths = (self.decibels(index) * 10.).round();
+                [f64::from(tenths) / 10., f64::from(-LIMIT), LIMIT.into()]
+            }
+            _ => [(self.value(slider) * 100.).round(), 0., 100.],
         }
     }
 
@@ -436,6 +453,14 @@ impl Player {
                 self.slide(slider, one.mul_add(-step, value).clamp(0., 1.));
             }
             Slider::Scroll => self.scroll_to(self.first_row as i64 - 3 * step as i64),
+        }
+    }
+
+    /// Moves the slider that the user is at. It says its value itself.
+    fn adjust_here(&mut self, slider: Slider, step: i32) {
+        self.adjust(slider, step);
+        if let Some(message) = &mut self.message {
+            message.is_known = true;
         }
     }
 
@@ -818,20 +843,15 @@ impl Player {
         slider: Slider,
         cx: &Context<Self>,
     ) -> Stateful<gpui::Div> {
-        let value = self.value(slider);
-        let value = if matches!(slider, Slider::Band(_)) {
-            1. - value
-        } else {
-            value
-        };
+        let [value, lowest, highest] = self.numbers(slider);
         let step = |action| (action, step_with(cx.entity(), slider, action));
         let (up, more) = step(AccessibleAction::Increment);
         let (down, less) = step(AccessibleAction::Decrement);
         element
             .aria_value(self.say_value(slider))
-            .aria_numeric_value((value * 100.).round())
-            .aria_min_numeric_value(0.)
-            .aria_max_numeric_value(100.)
+            .aria_numeric_value(value)
+            .aria_min_numeric_value(lowest)
+            .aria_max_numeric_value(highest)
             .on_a11y_action(up, more)
             .on_a11y_action(down, less)
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
@@ -840,7 +860,7 @@ impl Player {
                     "down" | "left" => -1,
                     _ => return,
                 };
-                this.adjust(slider, step);
+                this.adjust_here(slider, step);
                 cx.stop_propagation();
                 cx.notify();
             }))
@@ -878,7 +898,7 @@ pub(super) fn step_with(
     };
     move |_, _, cx| {
         player.update(cx, |player, cx| {
-            player.adjust(slider, step);
+            player.adjust_here(slider, step);
             cx.notify();
         });
     }
@@ -1014,6 +1034,14 @@ impl Render for Player {
             .into_iter()
             .filter_map(|(key, place)| self.accessible(key, place, cx));
         let accessible: Vec<_> = accessible.collect();
+        let message = self.message.as_ref().filter(|message| !message.is_known);
+        let message = message.map(|message| {
+            let status = div()
+                .id("message")
+                .role(Role::Status)
+                .aria_label(message.words.clone());
+            announced(status, Live::Polite)
+        });
         div()
             .id("player")
             .role(Role::Group)
@@ -1043,6 +1071,7 @@ impl Render for Player {
             .children(self.texts().into_iter().map(|text| self.write(text)))
             .child(over.absolute().size_full())
             .children(accessible)
+            .children(message)
     }
 }
 
