@@ -223,7 +223,7 @@ fn write(frames: &[Frame], bytes: &mut [u8]) -> usize {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::sound::deck::tests::{Shelf, song};
+    use crate::sound::deck::tests::{Shelf, set_next, song};
     use crate::sound::deck::{End, State};
     use fake_youtube::eventually;
     use fake_youtube::sound::SoundServer;
@@ -281,7 +281,7 @@ mod tests {
     fn songs_are_heard_from_start_to_end_without_holes() {
         let room = room();
         room.deck.play(&song("tone"));
-        room.deck.set_next(Some(song("tone")));
+        set_next(&room.deck, Some(song("tone")));
         room.wait_for(1.);
         room.wait_for_the_end();
         assert_eq!(room.deck.status().end, Some(End::Finished));
@@ -335,7 +335,7 @@ mod tests {
     fn a_song_with_another_rate_waits_for_the_end_of_the_last_one() {
         let room = room();
         room.deck.play(&song("tone"));
-        room.deck.set_next(Some(song("mono")));
+        set_next(&room.deck, Some(song("mono")));
         room.wait_for(1.);
         room.wait_for_the_end();
         let parts = room.server.parts();
@@ -354,6 +354,34 @@ mod tests {
         let expected = "There is no sound server (PipeWire or PulseAudio)".to_owned();
         room.deck.play(&song("tone"));
         eventually("an error", || end() == Some(End::NoSound(expected.clone())));
+    }
+
+    #[test]
+    fn a_server_that_ends_during_a_pause_is_missed_later() {
+        let mut room = room();
+        room.deck.play(&song("tone"));
+        room.wait_for(0.5);
+        room.deck.pause();
+        room.server.stop();
+        std::thread::sleep(CHECK * 2);
+        let status = room.deck.status();
+        assert_eq!((status.state, status.end), (State::Paused, None));
+        room.deck.resume();
+        eventually("an error", || room.deck.status().end.is_some());
+        let expected = "There is no sound server (PipeWire or PulseAudio)".to_owned();
+        assert_eq!(room.deck.status().end, Some(End::NoSound(expected)));
+    }
+
+    #[test]
+    fn a_cookie_of_any_size_opens_the_server() {
+        let server = SoundServer::new();
+        let folder = tempfile::tempdir().unwrap();
+        let cookie = folder.path().join("cookie");
+        assert!(connect(&server.socket(), Some(&cookie)).is_ok());
+        for size in [1, COOKIE_BYTES, 2 * COOKIE_BYTES] {
+            std::fs::write(&cookie, vec![7; size]).unwrap();
+            assert!(connect(&server.socket(), Some(&cookie)).is_ok(), "{size}");
+        }
     }
 
     #[test]

@@ -162,13 +162,37 @@ impl Canvas {
         }
     }
 
-    /// Makes everything transparent that this does not contain.
-    pub fn cut(&mut self, shape: &[Vec<(f32, f32)>]) {
-        for (index, pixel) in self.pixels.iter_mut().enumerate() {
-            let (x, y) = (index as i32 % self.width, index as i32 / self.width);
-            let middle = (x as f32 + 0.5, y as f32 + 0.5);
-            if !shape.iter().any(|corners| surrounds(corners, middle)) {
-                *pixel = CLEAR;
+    /// A picture where everything outside of these polygons is transparent. A point is inside
+    /// when a line from it to the left crosses an odd number of edges.
+    #[must_use]
+    pub fn shape(width: i32, height: i32, polygons: &[Vec<(f32, f32)>]) -> Self {
+        let mut shape = Self::new(width, height);
+        let column = |x: f32| (x + 0.5).floor().clamp(0., width as f32) as i32;
+        let rows = polygons
+            .iter()
+            .flat_map(|corners| (0..height).map(move |y| (corners, y)));
+        for (corners, y) in rows {
+            let middle = y as f32 + 0.5;
+            let edges = corners.iter().zip(corners.iter().cycle().skip(1));
+            let crossed = edges.filter(|(one, other)| (one.1 > middle) != (other.1 > middle));
+            let places = crossed.map(|(one, other)| {
+                one.0 + (middle - one.1) / (other.1 - one.1) * (other.0 - one.0)
+            });
+            let mut places: Vec<_> = places.map(column).collect();
+            places.sort_unstable();
+            for [left, right] in places.as_chunks().0 {
+                shape.fill(Rect::new(*left, y, right - left, 1), rgb(0, 0, 0));
+            }
+        }
+        shape
+    }
+
+    /// Makes everything transparent that is transparent in this shape.
+    pub fn cut(&mut self, shape: &Self) {
+        let columns = 0..self.width;
+        for (x, y) in (0..self.height).flat_map(|y| columns.clone().map(move |x| (x, y))) {
+            if shape.get(x, y).unwrap_or(CLEAR) == CLEAR {
+                self.set(x, y, CLEAR);
             }
         }
     }
@@ -196,17 +220,6 @@ impl Canvas {
 /// Which of `count` pixels is seen at this one of `wide`.
 fn nearest(at: u32, wide: u32, count: i32) -> usize {
     (u64::from(at) * count as u64 / u64::from(wide)) as usize
-}
-
-/// Whether a point is inside of a polygon: a line from it to the left crosses an odd number of
-/// edges.
-fn surrounds(corners: &[(f32, f32)], (x, y): (f32, f32)) -> bool {
-    let next = corners.iter().cycle().skip(1);
-    let crossed = corners.iter().zip(next).filter(|(one, other)| {
-        let is_beside = (one.1 > y) != (other.1 > y);
-        is_beside && x > one.0 + (y - one.1) / (other.1 - one.1) * (other.0 - one.0)
-    });
-    crossed.count() % 2 == 1
 }
 
 #[cfg(test)]
@@ -299,7 +312,7 @@ pub mod tests {
         let cut = |shape: &[Vec<(f32, f32)>]| {
             let mut canvas = Canvas::new(6, 4);
             canvas.fill(canvas.whole(), RED);
-            canvas.cut(shape);
+            canvas.cut(&Canvas::shape(6, 4, shape));
             letters(&canvas)
         };
         let square = vec![(1., 1.), (4., 1.), (4., 3.), (1., 3.)];
@@ -317,6 +330,17 @@ pub mod tests {
             ["..rrrr", ".rrrrr", ".rrrrr", ".....r"]
         );
         assert_eq!(cut(&[]), ["......"; 4]);
+        // What goes around twice is a hole, and what is far away does no harm.
+        let hole = [(2., 1.), (3., 1.), (3., 2.), (2., 2.), (2., 1.)];
+        let ring = [(-9e9, 0.), (9e9, 0.), (9e9, 9e9), (-9e9, 9e9), (-9e9, 0.)];
+        assert_eq!(
+            cut(&[[ring.as_slice(), &hole].concat()]),
+            ["rrrrrr", "rr.rrr", "rrrrrr", "rrrrrr"]
+        );
+        let mut large = Canvas::new(3, 1);
+        large.fill(large.whole(), BLUE);
+        large.cut(&Canvas::shape(2, 1, &[ring.to_vec()]));
+        assert_eq!(letters(&large), ["bb."]);
     }
 
     #[test]

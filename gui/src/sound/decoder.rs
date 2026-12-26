@@ -1,7 +1,7 @@
 //! Turns the bytes of a song into sound.
 
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
-use symphonia::core::errors::Error;
+use symphonia::core::errors::{Error, SeekErrorKind};
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
@@ -55,15 +55,19 @@ impl Decoder {
         })
     }
 
-    /// Goes to a time in the song.
-    pub fn seek(&mut self, seconds: f64) -> Result<(), String> {
+    /// Goes to a time in the song. Returns false when the song ends before it.
+    pub fn seek(&mut self, seconds: f64) -> Result<bool, String> {
         let to = SeekTo::Time {
             time: Time::try_from_secs_f64(seconds).unwrap_or_default(),
             track_id: Some(self.track),
         };
         let found = self.file.seek(SeekMode::Accurate, to);
         self.decoder.reset();
-        found.map(|_| ()).map_err(|error| explain(&error))
+        match found {
+            Ok(_) => Ok(true),
+            Err(Error::SeekError(SeekErrorKind::OutOfRange)) => Ok(false),
+            Err(error) => Err(explain(&error)),
+        }
     }
 
     /// The next block, or `None` at the end of the song.
@@ -81,19 +85,14 @@ impl Decoder {
             let (seconds, rate) = (time.as_secs_f64(), sound.spec().rate());
             let channels = sound.num_planes();
             sound.copy_to_vec_interleaved(&mut self.samples);
-            // What the encoder put before the start of the song.
-            let early = (-seconds * f64::from(rate)).round() as usize;
-            let frames = self.samples.chunks_exact(channels).skip(early);
-            let frames: Vec<_> = frames.map(stereo).collect();
-            if !frames.is_empty() {
-                return Ok(Some(Block {
-                    seconds: seconds.max(0.),
-                    frames,
-                    rate,
-                    channels,
-                    bytes: packet.data.len(),
-                }));
-            }
+            let frames = self.samples.chunks_exact(channels).map(stereo);
+            return Ok(Some(Block {
+                seconds,
+                frames: frames.collect(),
+                rate,
+                channels,
+                bytes: packet.data.len(),
+            }));
         }
     }
 }
@@ -119,7 +118,7 @@ fn explain(error: &Error) -> String {
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub mod tests {
     use super::*;
-    use std::io::{Cursor, Read, Seek, SeekFrom};
+    use std::io::{Cursor, ErrorKind, Read, Seek, SeekFrom};
 
     /// Three seconds of 440 Hz on the left and 880 Hz on the right, in pieces of one second like
     /// the songs of YouTube.
@@ -186,7 +185,7 @@ pub mod tests {
     fn seeking_goes_to_any_time() {
         let mut decoder = open(TONE);
         for seconds in [2.5, 0.5, 1.7, 0.] {
-            decoder.seek(seconds).unwrap();
+            assert!(decoder.seek(seconds).unwrap());
             let block = decoder.decode().unwrap().unwrap();
             assert!(
                 (block.seconds - seconds).abs() < 0.05,
@@ -194,8 +193,7 @@ pub mod tests {
                 block.seconds
             );
         }
-        assert_eq!(decoder.seek(100.).unwrap_err(), UNKNOWN);
-        assert_eq!(decoder.seek(-1.).unwrap_err(), UNKNOWN);
+        assert!(!decoder.seek(100.).unwrap());
     }
 
     #[test]
@@ -215,12 +213,13 @@ pub mod tests {
     }
 
     /// A file whose end cannot be read.
-    struct Broken(Cursor<&'static [u8]>, u64);
+    struct Broken(Cursor<&'static [u8]>, u64, ErrorKind);
 
     impl Read for Broken {
         fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
             if self.0.position() >= self.1 {
-                return Err(std::io::Error::other("YouTube did not send this song"));
+                let reason = "YouTube did not send this song";
+                return Err(std::io::Error::new(self.2, reason));
             }
             let size = buffer.len().min(1000);
             self.0.read(&mut buffer[..size])
@@ -245,13 +244,17 @@ pub mod tests {
 
     #[test]
     fn a_failure_to_read_keeps_its_words() {
-        let broken = |after| Box::new(Broken(Cursor::new(TONE), after));
-        let mut decoder = Decoder::new(broken(10_000)).unwrap();
-        let error = loop {
-            if let Err(error) = decoder.decode() {
-                break error;
+        let error = |kind| {
+            let broken = Broken(Cursor::new(TONE), 10_000, kind);
+            let mut decoder = Decoder::new(Box::new(broken)).unwrap();
+            loop {
+                if let Err(error) = decoder.decode() {
+                    return error;
+                }
             }
         };
-        assert_eq!(error, "YouTube did not send this song");
+        assert_eq!(error(ErrorKind::Other), "YouTube did not send this song");
+        // Only the words of the command are for people.
+        assert_eq!(error(ErrorKind::InvalidData), UNKNOWN);
     }
 }

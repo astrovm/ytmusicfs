@@ -17,6 +17,7 @@ use gpui::{
     VisualContext as _, VisualTestContext, point, px, size,
 };
 use serde_json::{Value, json};
+use std::os::unix::ffi::OsStrExt as _;
 use std::sync::atomic::Ordering;
 
 /// A player with songs that it can play: `tone` lasts three seconds and `mono` one second. Others
@@ -234,7 +235,8 @@ impl Stage {
     fn wheel(&mut self, pane: Pane, spot: (i32, i32), up: f32) {
         let event = ScrollEvent {
             position: self.at(pane, spot),
-            delta: ScrollDelta::Lines(point(0., up)),
+            // As many lines as GPUI makes of one step of a wheel.
+            delta: ScrollDelta::Lines(point(0., up * 3.)),
             ..ScrollEvent::default()
         };
         self.cx.simulate_event(event);
@@ -268,9 +270,15 @@ impl Stage {
         self.read(|player| player.services.music.clone())
     }
 
-    pub fn check(&self) -> Task<Result<(), String>> {
+    /// As if nothing was on the screen yet.
+    pub fn forget_pictures(&mut self) {
         self.player
-            .read_with(self.cx, |player, cx| player.check(cx))
+            .update(self.cx, |player, _| player.shown = Default::default());
+    }
+
+    /// Makes the player draw its windows again.
+    pub fn draw(&mut self) {
+        self.update(|_, _, cx| cx.notify());
     }
 
     pub fn state(&self) -> State {
@@ -328,6 +336,18 @@ fn the_player_comes_back_as_it_was(cx: &TestAppContext) {
     std::fs::remove_file(stage.fake.path("player.json")).unwrap();
     stage.tick(30);
     assert!(!stage.fake.path("player.json").exists());
+}
+
+#[gpui::test]
+fn the_current_song_is_visible_after_the_title_was_opened(cx: &TestAppContext) {
+    let before = Settings {
+        current: Some(9),
+        shades: [false, false, true],
+        ..settings("a b c d e f g h i j k l m n o p q r s t")
+    };
+    let mut stage = Stage::new(&before, cx);
+    stage.press(Pane::List, Act::Shade(Pane::List));
+    assert_eq!(stage.read(|player| player.first_row), 9);
 }
 
 #[gpui::test]
@@ -436,10 +456,6 @@ fn songs_follow_each_other_without_a_gap(cx: &TestAppContext) {
     stage.press(Pane::Main, Act::Play);
     stage.listen(3.5);
     assert_eq!(stage.list(), "tone >mono tone");
-    let requests = stage.fake.requests();
-    let prepared = requests.iter().map(|request| &request["song"]);
-    // The song after this one is loaded before it is needed.
-    assert_eq!(prepared.collect::<Vec<_>>(), ["mono", "tone"]);
     stage.listen(1.);
     assert_eq!(stage.list(), "tone mono >tone");
     stage.listen(4.);
@@ -538,6 +554,29 @@ fn shuffle_plays_every_song_once(cx: &TestAppContext) {
     stage.press(Pane::Main, Act::Play);
     let first = stage.read(|player| player.list.neighbor(false, true, false));
     assert_eq!(first, None);
+}
+
+#[gpui::test]
+fn a_shuffled_list_starts_with_the_chosen_song(cx: &TestAppContext) {
+    let before = Settings {
+        shuffles: true,
+        current: Some(2),
+        ..settings("a b c d e f g h")
+    };
+    let mut stage = Stage::new(&before, cx);
+    let is_first = |stage: &Stage| {
+        stage
+            .read(|player| player.list.neighbor(false, true, false))
+            .is_none()
+    };
+    assert!(is_first(&stage));
+    stage.update(|player, _, cx| player.add(tunes("i j k l m n o p"), true, cx));
+    assert!(is_first(&stage));
+    stage.press(Pane::Main, Act::Next);
+    assert!(!is_first(&stage));
+    stage.click(Pane::List, stage.row(3));
+    stage.keys("enter");
+    assert!(is_first(&stage));
 }
 
 #[gpui::test]
@@ -697,7 +736,9 @@ fn sliders_say_their_value_while_they_are_held(cx: &TestAppContext) {
 fn a_song_goes_on_where_the_knob_is_left(cx: &TestAppContext) {
     let mut stage = Stage::new(&settings("tone"), cx);
     // Nothing plays.
-    stage.drag_slider(Slider::Position, 0.5);
+    stage.hold_slider(Slider::Position, 0.5);
+    assert_eq!(stage.words(), "YTMusicFS 0.3.0");
+    stage.up();
     assert_eq!(
         (stage.state(), stage.words()),
         (State::Stopped, "YTMusicFS 0.3.0".into())
@@ -745,14 +786,18 @@ fn each_song_can_have_its_own_sound(cx: &TestAppContext) {
     stage.perform(Act::KeepForSong);
     assert!(stage.read(|player| player.settings.is_automatic));
     stage.press(Pane::Main, Act::Next);
+    assert_eq!(bands(&stage), [0.; 10]);
     stage.press(Pane::Equalizer, Act::Level(-12));
     assert_eq!(bands(&stage), [-12.; 10]);
     stage.press(Pane::Main, Act::Previous);
     assert_eq!(bands(&stage), [12.; 10]);
-    // The other song has none, so it keeps what is there.
+    // The other song has none, so it gets what was there before.
     stage.press(Pane::Equalizer, Act::Level(0));
+    stage.update(|player, _, _| player.save());
+    assert_eq!(stage.saved().sliders.bands, [-12.; 10]);
     stage.press(Pane::Main, Act::Next);
-    assert_eq!(bands(&stage), [0.; 10]);
+    assert_eq!(bands(&stage), [-12.; 10]);
+    stage.press(Pane::Equalizer, Act::Level(0));
     stage.press(Pane::Equalizer, Act::Automatic);
     stage.press(Pane::Main, Act::Previous);
     assert_eq!(bands(&stage), [0.; 10]);
@@ -940,6 +985,47 @@ fn settings_are_saved_by_themselves(cx: &TestAppContext) {
         player.save();
     });
     assert_eq!(stage.words(), "YTMusicFS: press L to find music");
+    // But it goes on trying.
+    let path = stage.fake.path("player.json");
+    stage.update(|player, _, _| {
+        player.services.places.settings = path;
+        player.save();
+    });
+    assert_eq!(stage.saved().volume, 5);
+    let path = impossible(&stage);
+    stage.update(|player, _, _| {
+        player.services.places.settings = path;
+        player.settings.volume = 6;
+        player.save();
+    });
+    assert_eq!(stage.words(), words);
+}
+
+#[gpui::test]
+fn whoever_quits_the_player_saves_it(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("tone"), cx);
+    stage.drag_slider(Slider::Volume, 0.);
+    assert_eq!(stage.saved().volume, 80);
+    // For example in the window that finds music.
+    stage.cx.quit();
+    assert_eq!(stage.saved().volume, 0);
+}
+
+#[gpui::test]
+fn a_skin_with_a_strange_name_is_only_worn(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("tone"), cx);
+    let name = std::ffi::OsStr::from_bytes(b"R\xffd.wsz");
+    let path = stage.fake.path("skins").join(name);
+    std::fs::create_dir_all(stage.fake.path("skins")).unwrap();
+    write_skin_file(&path);
+    stage.update(|player, _, cx| player.open_path(&path, cx));
+    assert!(!stage.read(|player| Arc::ptr_eq(&player.skin, &Skin::usual())));
+    stage.update(|player, _, _| {
+        player.settings.volume = 7;
+        player.save();
+    });
+    let saved = stage.saved();
+    assert_eq!((saved.volume, saved.skin), (7, None));
 }
 
 #[gpui::test]
@@ -981,6 +1067,70 @@ fn the_deck_knows_when_the_next_song_changes(cx: &TestAppContext) {
     stage.keys("delete");
     stage.listen(3.5);
     assert_eq!(stage.list(), "tone >mono");
+}
+
+#[gpui::test]
+fn the_list_can_change_in_the_last_seconds_of_a_song(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("tone mono"), cx);
+    stage.press(Pane::Main, Act::Play);
+    // The deck has decoded the next song by now.
+    stage.listen(2.5);
+    stage.update(|player, _, cx| player.add(tunes("tone"), false, cx));
+    stage.listen(1.);
+    assert_eq!(stage.list(), "tone >mono tone");
+    stage.listen(1.5);
+    assert_eq!(stage.list(), "tone mono >tone");
+    stage.update(|player, _, _| player.seek(0.));
+    stage.listen(0.2);
+    assert_eq!(stage.read(|player| player.status.channels), 2);
+    stage.press(Pane::Main, Act::Previous);
+    stage.press(Pane::Main, Act::Previous);
+    stage.listen(2.5);
+    stage.click(Pane::List, stage.row(1));
+    stage.keys("delete");
+    stage.listen(1.);
+    assert_eq!(stage.list(), "tone >tone");
+}
+
+#[gpui::test]
+fn the_end_of_the_position_is_the_end_of_the_song(cx: &TestAppContext) {
+    // YouTube says that it is longer than it is.
+    let longer = Settings {
+        songs: vec![
+            Song {
+                seconds: Some(9),
+                ..song("tone")
+            },
+            song("mono"),
+        ],
+        ..settings("")
+    };
+    let mut stage = Stage::new(&longer, cx);
+    stage.press(Pane::Main, Act::Play);
+    stage.update(|player, _, _| player.seek(1.));
+    stage.listen(0.5);
+    assert_eq!(stage.list(), "tone >mono");
+}
+
+#[gpui::test]
+fn the_next_song_is_prepared_while_this_one_plays(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("tone mono tone"), cx);
+    let prepared = |stage: &Stage| {
+        let requests = stage.fake.requests().into_iter();
+        let prepared = requests.filter(|request| request["do"] == "prepare");
+        prepared
+            .map(|request| request["song"].clone())
+            .collect::<Vec<_>>()
+    };
+    // Whoever skips many songs waits for none of them.
+    stage.press(Pane::Main, Act::Play);
+    stage.press(Pane::Main, Act::Next);
+    stage.press(Pane::Main, Act::Previous);
+    stage.listen(1.9);
+    assert_eq!(prepared(&stage), Vec::<Value>::new());
+    stage.listen(0.2);
+    stage.tick(3);
+    eventually("the next song", || prepared(&stage) == [json!("mono")]);
 }
 
 #[gpui::test]
@@ -1224,11 +1374,18 @@ fn the_places_are_those_of_the_desktop() {
             path("/home/ana/.local/share/ytmusicfs/skins"),
             path("/home/ana/.local/share/audacious/Skins"),
             path("/usr/share/audacious/Skins"),
+            path("/run/host/usr/share/audacious/Skins"),
         ]
     );
     let places = variables(&[("XDG_CONFIG_HOME", "/config"), ("XDG_DATA_HOME", "/data")]);
     assert_eq!(places.settings, path("/config/ytmusicfs/player.json"));
     assert_eq!(places.skins[0], path("/data/ytmusicfs/skins"));
+    // A Flatpak has its own data, and the skins of Audacious stay where they are.
+    let places = variables(&[("HOME", "/home/ana"), ("XDG_DATA_HOME", "/data")]);
+    assert_eq!(
+        places.skins[1],
+        path("/home/ana/.local/share/audacious/Skins")
+    );
 }
 
 #[test]
@@ -1590,7 +1747,15 @@ fn the_wheel_changes_what_is_below_it(cx: &TestAppContext) {
     stage.wheel(Pane::Main, (150, 30), 1.);
     assert_eq!((volume(&stage), stage.words()), (84, "Volume: 84%".into()));
     stage.wheel(Pane::Main, (150, 30), -3.);
+    assert_eq!(volume(&stage), 72);
+    stage.wheel(Pane::Main, (150, 30), 2.);
     assert_eq!(volume(&stage), 80);
+    // A touchpad needs many small movements for one step.
+    for (count, expected) in [(19, 80), (1, 76), (39, 72), (1, 68)] {
+        (0..count).for_each(|_| stage.wheel(Pane::Main, (150, 30), -0.05));
+        assert_eq!(volume(&stage), expected);
+    }
+    stage.wheel(Pane::Main, (150, 30), 3.);
     stage.wheel(Pane::Main, (150, 30), 0.);
     stage.wheel(Pane::Main, (400, 30), 1.);
     assert_eq!(volume(&stage), 80);
@@ -1774,6 +1939,12 @@ fn keys_are_those_of_winamp() {
         ("ctrl-shift-1", Act::Sort(Order::Title)),
         ("ctrl-shift-2", Act::Sort(Order::Artist)),
         ("ctrl-shift-3", Act::Sort(Order::Length)),
+        // Real keyboards say what is written on the keys together with Shift.
+        ("ctrl-!", Act::Sort(Order::Title)),
+        ("ctrl-@", Act::Sort(Order::Artist)),
+        ("ctrl-\"", Act::Sort(Order::Artist)),
+        ("ctrl-#", Act::Sort(Order::Length)),
+        ("ctrl-·", Act::Sort(Order::Length)),
         ("alt-up", Act::Shift(false)),
         ("alt-down", Act::Shift(true)),
     ] {
@@ -1840,6 +2011,102 @@ fn every_control_can_be_used_without_a_pointer(cx: &TestAppContext) {
     assert_eq!(stage.read(|player| player.open), Some(Drawer::Add));
     stage.keys("enter");
     assert_eq!(stage.read(|player| player.open), None);
+}
+
+impl Stage {
+    /// Moves the keyboard to a control.
+    fn focus_on(&mut self, pane: Pane, control: &Control) {
+        for _ in 0..150 {
+            self.keys("tab");
+            let player = self.player.clone();
+            let is_there = |window: &mut Window, cx: &mut gpui::App| {
+                let focused = player.read(cx).focused(window);
+                focused.is_some_and(|key| key.pane == pane && key.control == *control)
+            };
+            if self.cx.update(is_there) {
+                return;
+            }
+        }
+        panic!("Tab does not get to {control:?}");
+    }
+}
+
+#[gpui::test]
+fn the_keyboard_stays_where_it_is_when_buttons_appear(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a b c"), cx);
+    for _ in 0..2 {
+        // Twice opens the drawer and closes it again, and presses nothing in it.
+        stage.focus_on(Pane::List, &Control::Drawer(Drawer::Remove));
+        stage.keys("enter enter");
+        assert_eq!(stage.read(|player| player.open), None);
+        assert_eq!(stage.list(), "a b c");
+    }
+    stage.keys("enter");
+    stage.focus_on(Pane::List, &Control::Button(Act::Clear));
+    stage.keys("enter");
+    assert_eq!(
+        (stage.list(), stage.read(|player| player.open)),
+        ("".into(), None)
+    );
+    // Its button is gone, and the one that showed it has the keyboard again.
+    stage.keys("enter");
+    assert_eq!(stage.read(|player| player.open), Some(Drawer::Remove));
+    stage.focus_on(Pane::List, &Control::Button(Act::Clear));
+    stage.keys("escape enter");
+    assert_eq!(stage.read(|player| player.open), Some(Drawer::Remove));
+    // Elsewhere, the drawer closes and the keyboard stays.
+    stage.focus_on(Pane::Main, &Control::Button(Act::Repeat));
+    stage.keys("enter enter enter");
+    assert!(stage.read(|player| player.settings.repeats && player.open.is_none()));
+}
+
+#[gpui::test]
+fn the_keyboard_is_not_lost_with_a_control(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("tone"), cx);
+    stage.focus_on(
+        Pane::Equalizer,
+        &Control::Button(Act::Show(Pane::Equalizer)),
+    );
+    assert_eq!(stage.read(|player| player.active), Pane::Equalizer);
+    stage.keys("enter r");
+    assert!(stage.read(|player| !player.settings.has_equalizer && player.settings.repeats));
+    assert_eq!(stage.read(|player| player.active), Pane::Main);
+}
+
+#[gpui::test]
+fn a_menu_gets_the_keys_before_the_controls(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("tone mono"), cx);
+    let volume = |stage: &Stage| stage.read(|player| player.settings.volume);
+    let row = |stage: &Stage| stage.read(|player| player.menu.as_ref().map(|menu| menu.row));
+    stage.focus_on(Pane::Main, &Control::Slider(Slider::Volume));
+    stage.keys("alt-f down down");
+    assert_eq!((row(&stage), volume(&stage)), (Some(Some(1)), 80));
+    stage.keys("escape up");
+    assert_eq!((row(&stage), volume(&stage)), (None, 85));
+    stage.focus_on(Pane::Main, &Control::Button(Act::Repeat));
+    // "Play a file" is not here: the second one searches.
+    stage.keys("alt-f down enter");
+    assert_eq!(row(&stage), None);
+    assert!(!stage.read(|player| player.settings.repeats));
+}
+
+#[gpui::test]
+fn the_enter_key_means_the_control_that_has_it(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("tone mono"), cx);
+    stage.click(Pane::List, stage.row(1));
+    stage.focus_on(Pane::List, &Control::Drawer(Drawer::Add));
+    stage.keys("enter");
+    assert_eq!(stage.read(|player| player.open), Some(Drawer::Add));
+    assert_eq!(stage.state(), State::Stopped);
+    // In the list, it is the selected song.
+    stage.focus_on(Pane::List, &Control::Rows);
+    stage.keys("enter");
+    assert_eq!(stage.list(), "tone >mono*");
+    // Another window gets the keyboard.
+    stage.focus_on(Pane::Main, &Control::Button(Act::Repeat));
+    stage.keys("ctrl-tab ctrl-tab up enter");
+    assert_eq!(stage.list(), ">tone* mono");
+    assert!(!stage.read(|player| player.settings.repeats));
 }
 
 /// What a screen reader finds in a window, by name.
@@ -1966,11 +2233,26 @@ fn every_step_of_a_slider_is_useful(cx: &TestAppContext) {
         "Song 4"
     );
     assert_eq!(stage.read(|player| player.value(Slider::Scroll)), 0.6);
+    // Nothing arrives, and it does not get to the end.
+    stage.shelf.is_slow.store(true, Ordering::Relaxed);
     stage.press(Pane::Main, Act::Play);
     stage.update(|player, _, _| player.adjust(Slider::Position, 1));
     assert_eq!(stage.read(|player| player.status.seconds), 5.);
     stage.update(|player, _, _| player.adjust(Slider::Position, -1));
     assert_eq!(stage.read(|player| player.status.seconds), 0.);
+    stage.shelf.is_slow.store(false, Ordering::Relaxed);
+}
+
+#[gpui::test]
+fn some_acts_belong_to_others(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("tone mono"), cx);
+    let before = stage.read(|player| player.settings.clone());
+    stage.perform(Act::Menu(Menu::Main));
+    stage.perform(Act::Skip(5));
+    stage.update(|player, _, _| player.edit(&Act::Quit));
+    assert_eq!(stage.list(), "tone mono");
+    assert!(stage.read(|player| player.settings == before && player.menu.is_none()));
+    assert_eq!(stage.state(), State::Stopped);
 }
 
 #[gpui::test]

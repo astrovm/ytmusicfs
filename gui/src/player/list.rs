@@ -23,8 +23,9 @@ pub struct List {
     last: u64,
     /// The song that plays, or would play.
     current: Option<u64>,
-    /// Where the current song was before someone removed it.
+    /// Where the current song was before someone removed it, also in the shuffled order.
     gap: usize,
+    chance: u64,
     /// The last row that was chosen, where a range begins.
     pub row: usize,
     random: RandomState,
@@ -101,6 +102,7 @@ impl List {
     /// Shuffles again. This song comes first.
     pub fn shuffle(&mut self, first: Option<u64>) {
         self.random = RandomState::new();
+        self.chance = 0;
         for entry in &mut self.entries {
             let is_first = Some(entry.id) == first;
             entry.chance = if is_first {
@@ -121,11 +123,16 @@ impl List {
         let current = order
             .iter()
             .position(|entry| Some(entry.id) == self.current);
+        let gap = if shuffled {
+            order.partition_point(|entry| entry.chance < self.chance)
+        } else {
+            self.gap
+        };
         let next = match (current, forward) {
             (Some(place), true) => Some(place + 1),
             (Some(place), false) => place.checked_sub(1),
-            (None, true) => Some(if shuffled { 0 } else { self.gap }),
-            (None, false) => self.gap.checked_sub(1),
+            (None, true) => Some(gap),
+            (None, false) => gap.checked_sub(1),
         };
         let next = next.and_then(|next| order.get(next));
         let around = if forward { order.first() } else { order.last() };
@@ -165,10 +172,12 @@ impl List {
     }
 
     pub fn remove(&mut self, is_unwanted: impl Fn(&Entry) -> bool) {
-        if let Some(current) = self.current() {
-            let before = self.entries.iter().take(current);
-            self.gap = before.filter(|entry| !is_unwanted(entry)).count();
+        if let Some(current) = self.playing() {
+            self.chance = current.chance;
         }
+        let place = self.current().unwrap_or(self.gap);
+        let before = self.entries.iter().take(place);
+        self.gap = before.filter(|entry| !is_unwanted(entry)).count();
         self.entries.retain(|entry| !is_unwanted(entry));
         self.row = self.row.min(self.entries.len().saturating_sub(1));
     }
@@ -372,6 +381,31 @@ mod tests {
         assert_eq!(title(&list, list.neighbor(true, false, false)), Some("d"));
         list.remove(|entry| entry.song.title == "d");
         assert_eq!(list.neighbor(true, false, false), None);
+    }
+
+    #[test]
+    fn the_order_goes_on_after_several_songs_were_removed() {
+        for shuffled in [false, true] {
+            let mut list = list("a b c d e f g h");
+            let mut order: Vec<_> = list.entries().to_vec();
+            if shuffled {
+                order.sort_by_key(|entry| entry.chance);
+            }
+            let ids: Vec<_> = order.iter().map(|entry| entry.id).collect();
+            list.set_current(Some(ids[4]));
+            list.remove(|entry| entry.id == ids[4]);
+            list.remove(|entry| [ids[0], ids[2], ids[5]].contains(&entry.id));
+            assert_eq!(
+                list.neighbor(true, shuffled, false),
+                Some(ids[6]),
+                "{shuffled}"
+            );
+            assert_eq!(
+                list.neighbor(false, shuffled, false),
+                Some(ids[3]),
+                "{shuffled}"
+            );
+        }
     }
 
     #[test]

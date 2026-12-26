@@ -4,14 +4,15 @@ use std::sync::Arc;
 
 use gpui::accesskit::ActionData;
 use gpui::{
-    AccessibleAction, App, Bounds, Context, Corners, CursorStyle, Entity, ExternalPaths, Hsla,
-    KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, RenderImage, Rgba, Role, ScrollEvent, SharedString, Stateful, Toggled, Window, canvas,
-    div, point, prelude::*, px, size,
+    AccessibleAction, App, Bounds, Context, Corners, CursorStyle, Entity, ExternalPaths,
+    FocusHandle, Hsla, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, RenderImage, Rgba, Role, ScrollEvent, SharedString, Stateful,
+    Toggled, Window, canvas, div, point, prelude::*, px, size,
 };
 
 use super::controls::{
-    self, Act, Control, Menu, PANES, Page, Pane, Slider, controls, describe, is_shaded, is_shown,
+    self, Act, Control, Key, Menu, PANES, Page, Pane, Slider, controls, describe, is_shaded,
+    is_shown,
 };
 use super::draw::{self, Scene, WORDS};
 use super::list::{Choice, Order};
@@ -22,6 +23,10 @@ use crate::skin::canvas::{Canvas, Color, Rect};
 use crate::sound::deck::State;
 use crate::sound::equalizer::{BANDS, LIMIT};
 
+/// How many pixels GPUI makes of one step of a wheel, and how many can be lost on the way.
+const NOTCH: f32 = 60.;
+const LOST: f32 = 0.5;
+
 /// What the pointer holds while its button is down.
 #[derive(Clone, Debug)]
 pub struct Held {
@@ -29,7 +34,7 @@ pub struct Held {
     pub what: (Pane, Control),
     place: Rect,
     is_inside: bool,
-    /// The new position in the song, from 0 to 1.
+    /// The new value of a slider, from 0 to 1.
     pub value: f64,
     /// Where the pointer was at the start, and the size of the playlist or the row.
     start: (i32, i32),
@@ -137,9 +142,8 @@ impl Player {
             .into_iter()
             .enumerate()
             .find(|(_, (_, place))| place.contains(spot));
-        let Some((index, (control, place))) = found else {
-            return;
-        };
+        let nothing = (usize::MAX, (Control::Title, Rect::default()));
+        let (index, (control, place)) = found.unwrap_or(nothing);
         let pointer = Bounds::new(event.position, size(px(1.), px(1.)));
         let row = (control == Control::Rows)
             .then(|| self.row_at(spot))
@@ -190,8 +194,10 @@ impl Player {
                 }
             }
             Control::Slider(slider) => {
+                held.value = slider.value(place, spot);
+                let value = held.value;
                 self.held = Some(held);
-                self.slide(slider, slider.value(place, spot));
+                self.slide(slider, value);
             }
             Control::Button(_) | Control::Resize => {
                 // The buttons that opened from another one stay until the end.
@@ -237,8 +243,10 @@ impl Player {
         match &held.what.1 {
             Control::Slider(slider) => {
                 let slider = *slider;
+                held.value = slider.value(place, spot);
+                let value = held.value;
                 self.held = Some(held);
-                self.slide(slider, slider.value(place, spot));
+                self.slide(slider, value);
                 cx.notify();
                 return;
             }
@@ -295,17 +303,18 @@ impl Player {
         let Some((pane, _)) = hit else {
             return;
         };
-        let up = f32::from(event.delta.pixel_delta(px(20.)).y);
-        if up == 0. {
+        // A touchpad sends many small movements.
+        self.wheel += f32::from(event.delta.pixel_delta(px(20.)).y);
+        let steps = ((self.wheel.abs() + LOST) / NOTCH).floor() * self.wheel.signum();
+        self.wheel -= steps * NOTCH;
+        let step = steps as i32;
+        if step == 0 {
             return;
         }
         let spot = self.pixel(pane, event.position);
         let band = (0..=BANDS).find(|index| controls::band(*index).contains(spot));
-        let step = if up > 0. { 1 } else { -1 };
         match (pane, band) {
-            (Pane::Equalizer, Some(band)) if !is_shaded(pane, &self.settings) => {
-                self.adjust(Slider::Band(band), step);
-            }
+            (Pane::Equalizer, Some(band)) => self.adjust(Slider::Band(band), step),
             (Pane::List, _) => self.scroll_to(self.first_row as i64 - 3 * i64::from(step)),
             _ => self.perform(Act::Louder(4 * step), window, cx),
         }
@@ -368,9 +377,6 @@ impl Player {
         let whole = |value: f64| (value * 100.).round() as i32;
         match slider {
             Slider::Position => {
-                if let Some(held) = &mut self.held {
-                    held.value = value;
-                }
                 if self.length().is_none() || self.status.state == State::Stopped {
                     return;
                 }
@@ -437,8 +443,10 @@ impl Player {
     /// Finds what a key means and does it. Returns whether it means something.
     fn type_key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let name = key_name(key);
-        if self.menu.is_some() && self.type_in_menu(&name, window, cx) {
-            return true;
+        let is_button = |key: &Key| matches!(key.control, Control::Button(_) | Control::Drawer(_));
+        if name == "enter" && self.focused(window).is_some_and(is_button) {
+            // It presses that one.
+            return false;
         }
         let in_list = self.active == Pane::List && !is_shaded(Pane::List, &self.settings);
         if in_list && self.type_in_list(&name) {
@@ -468,11 +476,12 @@ impl Player {
                     .position(|pane| *pane == self.active)
                     .unwrap_or(0);
                 self.active = shown[(place + 1) % shown.len()];
+                self.focus.focus(window, cx);
                 cx.notify();
                 return true;
             }
             "escape" => {
-                self.open = None;
+                self.close_drawer(window, cx);
                 cx.notify();
                 return true;
             }
@@ -494,11 +503,57 @@ impl Player {
         is_known
     }
 
+    /// The control that has the keyboard, unless it is the player itself.
+    pub(super) fn focused(&self, window: &Window) -> Option<&Key> {
+        let mut focuses = self.focuses.iter();
+        let focused = focuses.find(|(_, focus)| focus.is_focused(window))?;
+        Some(&focused.0)
+    }
+
+    fn focus_of(&mut self, key: Key, cx: &App) -> FocusHandle {
+        if let Some((_, focus)) = self.focuses.iter().find(|known| known.0 == key) {
+            return focus.clone();
+        }
+        let focus = cx.focus_handle().tab_stop(true);
+        self.focuses.push((key, focus.clone()));
+        focus
+    }
+
+    /// The window of the control with the keyboard also gets the other keys. When the control is
+    /// gone, the player has the keyboard again.
+    fn follow_focus(&mut self, shown: &[(Key, Rect)], window: &mut Window, cx: &mut App) {
+        let Some(key) = self.focused(window) else {
+            return;
+        };
+        if shown.iter().any(|shown| shown.0 == *key) {
+            self.active = key.pane;
+        } else {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    /// Hides the buttons that opened from another one, which gets the keyboard back from them.
+    fn close_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let drawer = self.open.take();
+        let is_inside = self.focused(window).is_some_and(|key| key.is_in_drawer);
+        if let Some(drawer) = drawer.filter(|_| is_inside) {
+            let button = Key {
+                pane: Pane::List,
+                control: Control::Drawer(drawer),
+                is_in_drawer: false,
+            };
+            self.focus_of(button, cx).focus(window, cx);
+        }
+    }
+
     fn type_in_menu(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        match (name, &mut self.menu) {
-            ("up" | "down", Some(menu)) => menu.step(name == "down", cx),
-            ("escape" | "left", _) => self.close_menu(cx),
-            ("enter" | "space" | "right", Some(menu)) => {
+        let Some(menu) = &mut self.menu else {
+            return false;
+        };
+        match name {
+            "up" | "down" => menu.step(name == "down", cx),
+            "escape" | "left" => self.close_menu(cx),
+            "enter" | "space" | "right" => {
                 let item = menu.row.and_then(|row| menu.items.get(row));
                 if let Some(act) = item.map(|item| item.act.clone()) {
                     self.pick(act, window, cx);
@@ -689,17 +744,17 @@ impl Player {
 
     /// What screen readers and the Tab key find at the place of a control.
     fn accessible(
-        &self,
-        pane: Pane,
-        index: usize,
-        control: &Control,
+        &mut self,
+        key: Key,
         place: Rect,
         cx: &Context<Self>,
     ) -> Option<Stateful<gpui::Div>> {
-        let about = describe(control, pane, &self.settings)?;
+        let (pane, control) = (key.pane, key.control.clone());
+        let about = describe(&control, pane, &self.settings)?;
         let area = self.area(pane, place);
         let element = div()
-            .id((pane.name(), index))
+            .id(format!("{key:?}"))
+            .track_focus(&self.focus_of(key, cx))
             .debug_selector(|| about.name.clone())
             .role(about.role)
             .aria_label(about.name)
@@ -711,13 +766,13 @@ impl Player {
             .top(area.top())
             .w(area.size.width)
             .h(area.size.height)
-            .tab_index(0)
             .border_1()
             .border_color(gpui::transparent_black())
             .focus_visible(|style| style.border_color(gpui::white()));
         Some(match control {
-            Control::Slider(slider) => self.accessible_slider(element, *slider, cx),
-            Control::Rows => element
+            Control::Slider(slider) => self.accessible_slider(element, slider, cx),
+            // The others have no name, and are not here.
+            Control::Rows | Control::Title | Control::Resize => element
                 .aria_description(
                     self.list
                         .playing()
@@ -727,14 +782,10 @@ impl Player {
                 .children(self.accessible_rows(cx)),
             // The pointer never gets here, not even the one that a screen reader moves. This is for
             // the keyboard.
-            Control::Button(act) => {
-                let act = act.clone();
-                element.on_click(cx.listener(move |this, _, window, cx| {
-                    this.use_control(pane, place, act.clone(), window, cx);
-                }))
-            }
+            Control::Button(act) => element.on_click(cx.listener(move |this, _, window, cx| {
+                this.use_control(pane, place, act.clone(), window, cx);
+            })),
             Control::Drawer(drawer) => {
-                let drawer = *drawer;
                 element
                     .aria_expanded(self.open == Some(drawer))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -742,7 +793,6 @@ impl Player {
                         cx.notify();
                     }))
             }
-            Control::Title | Control::Resize => element,
         })
     }
 
@@ -755,7 +805,7 @@ impl Player {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open = None;
+        self.close_drawer(window, cx);
         match act {
             Act::Menu(menu) => self.show_menu(menu, self.area(pane, place), window, cx),
             act => self.perform(act, window, cx),
@@ -909,9 +959,10 @@ pub(super) fn act(name: &str, active: Pane) -> Option<Act> {
         "ctrl-s" => Act::SaveList,
         "ctrl-r" => Act::Sort(Order::Reverse),
         "ctrl-shift-r" => Act::Sort(Order::Random),
-        "ctrl-shift-1" => Act::Sort(Order::Title),
-        "ctrl-shift-2" => Act::Sort(Order::Artist),
-        "ctrl-shift-3" => Act::Sort(Order::Length),
+        // The key with 1, 2 or 3 together with Shift is another letter, not the same everywhere.
+        "ctrl-shift-1" | "ctrl-!" => Act::Sort(Order::Title),
+        "ctrl-shift-2" | "ctrl-@" | "ctrl-\"" => Act::Sort(Order::Artist),
+        "ctrl-shift-3" | "ctrl-#" | "ctrl-·" | "ctrl-£" | "ctrl-§" => Act::Sort(Order::Length),
         "alt-up" => Act::Shift(false),
         "alt-down" => Act::Shift(true),
         _ => return None,
@@ -922,6 +973,11 @@ impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_client_inset(px(0.));
         let places: Vec<_> = controls::places(&self.settings).collect();
+        let controls = places
+            .iter()
+            .flat_map(|(pane, _)| controls::keys(*pane, &self.settings, self.open));
+        let controls: Vec<_> = controls.collect();
+        self.follow_focus(&controls, window, cx);
         let images: Vec<_> = places
             .iter()
             .map(|(pane, place)| (self.draw(*pane, window), *place))
@@ -953,14 +1009,10 @@ impl Render for Player {
                 }
             },
         );
-        let mut accessible = Vec::new();
-        for (pane, _) in &places {
-            let controls = controls(*pane, &self.settings, self.open);
-            let controls = controls.iter().enumerate();
-            accessible.extend(controls.filter_map(|(index, (control, place))| {
-                self.accessible(*pane, index, control, *place, cx)
-            }));
-        }
+        let accessible = controls
+            .into_iter()
+            .filter_map(|(key, place)| self.accessible(key, place, cx));
+        let accessible: Vec<_> = accessible.collect();
         div()
             .id("player")
             .role(Role::Group)
@@ -970,6 +1022,12 @@ impl Render for Player {
             .track_focus(&self.focus)
             .key_context("Player")
             .cursor(CursorStyle::Arrow)
+            // Before the control that has the keyboard.
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.type_in_menu(&key_name(&event.keystroke), window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.type_key(&event.keystroke, window, cx) {
                     cx.stop_propagation();
@@ -990,12 +1048,10 @@ impl Render for Player {
 /// Listens to the pointer everywhere, because a slider goes on outside of its window.
 fn listen(entity: &Entity<Player>, window: &mut Window) {
     let player = entity.clone();
-    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-        if phase.capture() {
-            player.update(cx, |player, cx| player.press(event, window, cx));
-            // It must not reach the controls for screen readers.
-            cx.stop_propagation();
-        }
+    window.on_mouse_event(move |event: &MouseDownEvent, _, window, cx| {
+        player.update(cx, |player, cx| player.press(event, window, cx));
+        // It must not reach the controls for screen readers.
+        cx.stop_propagation();
     });
     let player = entity.clone();
     window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {

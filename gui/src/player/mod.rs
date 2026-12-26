@@ -27,7 +27,7 @@ use crate::sound::deck::{Deck, End, State, Status};
 use crate::sound::equalizer::{self, Sliders};
 use crate::sound::music::{Music, Song};
 use crate::sound::spectrum::{self, Bar, Spectrum};
-use controls::{Act, Menu, Page, Pane, is_shown};
+use controls::{Act, Key, Menu, Page, Pane, is_shown};
 use list::List;
 use menu::Found;
 use settings::{Picture, Settings};
@@ -43,6 +43,8 @@ const BLINK: u32 = 30;
 const MESSAGE: u32 = 120;
 /// How often the settings are saved.
 const SAVE: u32 = 150;
+/// After this many seconds, a song is probably played to its end.
+const SETTLED: f64 = 2.;
 /// After this many songs in a row that do not play, it is not the fault of the songs.
 const MOST_FAILURES: usize = 5;
 
@@ -67,12 +69,15 @@ impl Places {
             folder.unwrap_or_else(|| home.join(usual))
         };
         let data = folder("XDG_DATA_HOME", ".local/share");
+        let audacious = "usr/share/audacious/Skins";
         Self {
             settings: folder("XDG_CONFIG_HOME", ".config").join("ytmusicfs/player.json"),
             skins: vec![
                 data.join("ytmusicfs/skins"),
-                data.join("audacious/Skins"),
-                "/usr/share/audacious/Skins".into(),
+                home.join(".local/share/audacious/Skins"),
+                Path::new("/").join(audacious),
+                // Where a Flatpak sees the programs of the computer.
+                Path::new("/run/host").join(audacious),
             ],
         }
     }
@@ -92,8 +97,8 @@ impl Places {
                 path.file_stem()
             } else {
                 path.file_name()
-            }?;
-            let name = name.to_string_lossy().into_owned();
+            };
+            let name = name?.to_string_lossy().into_owned();
             (is_file || path.is_dir()).then_some(Found { name, path })
         });
         let mut skins: Vec<_> = skins.collect();
@@ -131,6 +136,12 @@ pub struct Player {
     pub settings: Settings,
     /// What the file with the settings has.
     saved: Settings,
+    /// Why they were not saved.
+    trouble: Option<String>,
+    /// The sliders from before this song.
+    earlier: Sliders,
+    /// This song has its own, and after it the earlier ones come back.
+    has_own_sliders: bool,
     pub list: List,
     skin: Arc<Skin>,
     skins: Vec<Found>,
@@ -139,6 +150,8 @@ pub struct Player {
     ended: Option<(u64, End)>,
     /// The number of the next song in the deck, and its ID in the list.
     next: Option<(u64, u64)>,
+    /// The last song that the command got ready.
+    prepared: Option<u64>,
     /// How many songs in a row did not play.
     failures: usize,
     ticks: u32,
@@ -153,6 +166,8 @@ pub struct Player {
     active: Pane,
     first_row: usize,
     held: Option<Held>,
+    /// How far the wheel was turned since the last whole step.
+    wheel: f32,
     open: Option<controls::Drawer>,
     pub(crate) menu: Option<menu::Open>,
     /// How many menus were opened.
@@ -161,6 +176,8 @@ pub struct Player {
     /// The size that the window was asked to have.
     size: Size<Pixels>,
     focus: FocusHandle,
+    /// The controls that had the keyboard, or could have had it.
+    focuses: Vec<(Key, FocusHandle)>,
     finder: Side<Finder>,
     panel: Side<Panel>,
     _ticks: Task<anyhow::Result<()>>,
@@ -180,6 +197,7 @@ impl Player {
         let current = current.and_then(|row| list.entries().get(row));
         let current = current.map(|entry| entry.id);
         list.set_current(current);
+        list.shuffle(current);
         let skin = settings
             .skin
             .as_ref()
@@ -193,6 +211,11 @@ impl Player {
             cx.notify();
         })
         .detach();
+        cx.on_app_quit(|this, _| {
+            this.save();
+            std::future::ready(())
+        })
+        .detach();
         let ticks = cx.spawn_in(window, async move |this, cx| {
             loop {
                 let wait = this.update(cx, Self::tick)?;
@@ -202,6 +225,9 @@ impl Player {
         let mut this = Self {
             services,
             saved,
+            trouble: None,
+            earlier: Sliders::default(),
+            has_own_sliders: false,
             settings,
             list,
             skin: skin.unwrap_or_else(Skin::usual),
@@ -209,6 +235,7 @@ impl Player {
             status: Status::default(),
             ended: None,
             next: None,
+            prepared: None,
             failures: 0,
             ticks: 0,
             letter: 0,
@@ -219,12 +246,14 @@ impl Player {
             active: Pane::Main,
             first_row: 0,
             held: None,
+            wheel: 0.,
             open: None,
             menu: None,
             menus: 0,
             shown: Default::default(),
             size: window.viewport_size(),
             focus,
+            focuses: Vec::new(),
             finder: Side::default(),
             panel: Side::default(),
             _ticks: ticks,
@@ -232,6 +261,7 @@ impl Player {
         this.set_volume();
         this.set_equalizer();
         this.show_current();
+        this.accept_pointer(window);
         this
     }
 
@@ -253,10 +283,15 @@ impl Player {
         if self.size != whole {
             self.size = whole;
             window.resize(whole);
-            let places = controls::places(&self.settings).map(|(_, place)| place);
-            let places: Vec<_> = places.collect();
-            window.set_input_region(Some(&places));
+            self.accept_pointer(window);
         }
+    }
+
+    /// Lets the pointer through where there is nothing.
+    fn accept_pointer(&self, window: &mut Window) {
+        let places = controls::places(&self.settings).map(|(_, place)| place);
+        let places: Vec<_> = places.collect();
+        window.set_input_region(Some(&places));
     }
 
     /// Looks what the deck does, and moves the pictures. Returns when to do it again.
@@ -315,6 +350,7 @@ impl Player {
         if self.status.seconds > 0. {
             self.failures = 0;
         }
+        self.prepare();
         let ended = self.status.end.clone().map(|end| (self.status.turn, end));
         if ended == self.ended {
             return;
@@ -348,8 +384,27 @@ impl Player {
         self.letter = 0;
     }
 
-    /// Plays a song in the list.
+    /// Lets the command download the next song, as soon as it seems that it will be played.
+    fn prepare(&mut self) {
+        let next = self.next.map(|(_, id)| id);
+        if self.status.seconds < SETTLED || next == self.prepared {
+            return;
+        }
+        self.prepared = next;
+        if let Some(entry) = next.and_then(|id| self.list.find(id)) {
+            self.services.music.prepare(&entry.song);
+        }
+    }
+
+    /// Plays the song in the list that someone has chosen. A shuffled list goes on with all the
+    /// others.
     pub fn play(&mut self, id: u64) {
+        self.list.shuffle(Some(id));
+        self.start(id);
+    }
+
+    /// Plays a song in the list.
+    fn start(&mut self, id: u64) {
         let Some(entry) = self.list.find(id) else {
             return;
         };
@@ -366,13 +421,15 @@ impl Player {
         self.letter = 0;
         self.show_current();
         self.plan();
-        if self.settings.is_automatic {
-            let song = self.list.playing().map(|entry| entry.song.id.clone());
-            let presets = &self.settings.songs_presets;
-            if let Some(sliders) = song.and_then(|song| presets.get(&song)).copied() {
-                self.settings.sliders = sliders;
-                self.set_equalizer();
-            }
+        if std::mem::take(&mut self.has_own_sliders) {
+            self.set_sliders(self.earlier);
+        }
+        self.earlier = self.settings.sliders;
+        let song = self.list.playing().map(|entry| &entry.song.id);
+        let own = song.and_then(|song| self.settings.songs_presets.get(song));
+        if let Some(own) = own.copied().filter(|_| self.settings.is_automatic) {
+            self.set_sliders(own);
+            self.has_own_sliders = true;
         }
     }
 
@@ -385,11 +442,10 @@ impl Player {
         let next = next.and_then(|id| self.list.find(id));
         let next = next.filter(|_| self.status.state != State::Stopped);
         let song = next.map(|entry| entry.song.clone());
-        if let Some(song) = &song {
-            self.services.music.prepare(song);
+        // When the deck is already further, it says so soon, and what comes next is another song.
+        if let Some(turn) = self.services.deck.set_next(self.status.turn, song) {
+            self.next = next.map(|entry| (turn, entry.id));
         }
-        let turn = self.services.deck.set_next(song);
-        self.next = next.map(|entry| (turn, entry.id));
     }
 
     /// Goes to the next song or back. Without music, it is only chosen.
@@ -400,7 +456,7 @@ impl Player {
             .list
             .neighbor(forward, settings.shuffles, settings.repeats);
         match id {
-            Some(id) if is_active => self.play(id),
+            Some(id) if is_active => self.start(id),
             Some(id) => {
                 self.list.set_current(Some(id));
                 self.show_current();
@@ -417,7 +473,8 @@ impl Player {
     }
 
     fn show_row(&mut self, row: usize) {
-        let count = controls::row_count(&self.settings);
+        // While only the title is there, this is the first row that comes back.
+        let count = controls::row_count(&self.settings).max(1);
         let first = (row + 1).saturating_sub(count);
         self.first_row = self.first_row.clamp(first, row.max(first));
     }
@@ -469,11 +526,22 @@ impl Player {
         let mut settings = self.settings.clone();
         settings.songs = self.list.songs().cloned().collect();
         settings.current = self.list.current();
-        if settings != self.saved {
-            if let Err(error) = settings.save(&self.services.places.settings) {
+        if self.has_own_sliders {
+            settings.sliders = self.earlier;
+        }
+        if settings == self.saved {
+            return;
+        }
+        let result = settings.save(&self.services.places.settings);
+        let trouble = result.err().map(|error| error.to_string());
+        if trouble.is_none() {
+            self.saved = settings;
+        }
+        if trouble != self.trouble {
+            if let Some(error) = &trouble {
                 self.say(format!("Cannot save the settings: {error}"));
             }
-            self.saved = settings;
+            self.trouble = trouble;
         }
     }
 
@@ -504,7 +572,7 @@ impl Player {
                 let settings = &self.settings;
                 let first = || self.list.neighbor(true, settings.shuffles, false);
                 match self.list.playing().map(|entry| entry.id).or_else(first) {
-                    Some(id) => self.play(id),
+                    Some(id) => self.start(id),
                     None => self.find(Page::Search, cx),
                 }
             }
@@ -522,7 +590,7 @@ impl Player {
                     .deck
                     .seek(self.status.seconds + f64::from(seconds));
             }
-            Act::Skip(_) => {}
+            Act::Skip(_) | Act::Menu(_) => {}
             Act::Louder(step) => {
                 self.settings.volume = (self.settings.volume + step).clamp(0, 100);
                 self.set_volume();
@@ -540,7 +608,6 @@ impl Player {
             }
             Act::Find(page) => self.find(page, cx),
             Act::Preferences => self.show_panel(cx),
-            Act::Menu(_) => {}
             Act::About => cx.open_url(HOME),
             Act::MoreSkins => cx.open_url(SKINS),
             Act::Information => {
@@ -605,6 +672,7 @@ impl Player {
                     if act == Act::KeepForSong {
                         settings.songs_presets.insert(song, settings.sliders);
                         settings.is_automatic = true;
+                        self.has_own_sliders = true;
                     }
                 }
             }
@@ -660,7 +728,8 @@ impl Player {
         {
             Ok(skin) => {
                 self.skin = skin;
-                self.settings.skin = path;
+                // Others cannot be written into the settings.
+                self.settings.skin = path.filter(|path| path.to_str().is_some());
             }
             Err(error) => self.say(error),
         }
@@ -936,9 +1005,3 @@ pub fn count(count: usize, name: &str) -> String {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub mod tests;
-
-impl gpui::Focusable for Player {
-    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
-        self.focus.clone()
-    }
-}

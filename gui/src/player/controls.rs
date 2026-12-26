@@ -355,6 +355,34 @@ pub fn controls(pane: Pane, settings: &Settings, open: Option<Drawer>) -> Vec<Pl
     controls
 }
 
+/// Tells a control from all the others, also while more buttons appear or go away.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Key {
+    pub pane: Pane,
+    pub control: Control,
+    /// The open buttons of the playlist can do the same as others.
+    pub is_in_drawer: bool,
+}
+
+/// The controls of a window with their keys.
+pub fn keys(
+    pane: Pane,
+    settings: &Settings,
+    open: Option<Drawer>,
+) -> impl Iterator<Item = (Key, Rect)> + use<> {
+    let open = open.filter(|_| pane == Pane::List && !is_shaded(pane, settings));
+    let count = open.map_or(0, |drawer| drawer.acts().len());
+    let controls = controls(pane, settings, open).into_iter().enumerate();
+    controls.map(move |(index, (control, place))| {
+        let key = Key {
+            pane,
+            control,
+            is_in_drawer: index < count,
+        };
+        (key, place)
+    })
+}
+
 const fn button(act: Act, x: i32, y: i32, width: i32, height: i32) -> Placed {
     (Control::Button(act), Rect::new(x, y, width, height))
 }
@@ -624,7 +652,9 @@ impl Act {
                 Menu::Remove => "More ways to remove",
                 Menu::Sort => "Sort",
                 Menu::Misc => "More options",
-                _ => "",
+                Menu::Playback => "Playback",
+                Menu::Skins => "Skins",
+                Menu::Song => "Song",
             },
             Self::EqualizerOn => "Use the equalizer",
             Self::Automatic => "Load the preset of each song",
@@ -736,6 +766,28 @@ mod tests {
                     let about = describe(control, pane, &settings);
                     let name = about.map(|about| about.name).unwrap_or_default();
                     assert_eq!(name.is_empty(), *control == Control::Resize, "{control:?}");
+                }
+            }
+        }
+    }
+
+    /// Otherwise the keyboard would not know which one it has.
+    #[test]
+    fn no_window_has_a_control_twice() {
+        let mut settings = single();
+        for shades in [[false; 3], [true; 3]] {
+            settings.shades = shades;
+            for pane in PANES {
+                for open in DRAWERS.map(Some).into_iter().chain([None]) {
+                    let keys: Vec<_> = keys(pane, &settings, open).map(|key| key.0).collect();
+                    for (index, key) in keys.iter().enumerate() {
+                        let first = keys.iter().position(|other| other == key);
+                        assert_eq!(first, Some(index), "{key:?}");
+                    }
+                    let extra = keys.iter().filter(|key| key.is_in_drawer);
+                    let expected = open.filter(|_| pane == Pane::List && !shades[2]);
+                    let expected = expected.map_or(0, |drawer| drawer.acts().len());
+                    assert_eq!(extra.count(), expected);
                 }
             }
         }

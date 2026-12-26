@@ -75,11 +75,17 @@ struct Queued {
 #[derive(Default)]
 struct Inner {
     status: Status,
-    /// Tells the threads of earlier songs that nobody needs them.
+    /// Tells the output that nobody wants what came before.
     session: u64,
+    /// The thread that decodes. Earlier ones end when they see another number here.
+    thread: u64,
     turns: u64,
+    /// What someone hears now.
     song: Song,
+    /// What comes after it, unless a thread already works on that.
     next: Option<(u64, Song)>,
+    /// What comes after it, as soon as a thread works on that.
+    ahead: Option<(u64, Song)>,
     queue: VecDeque<Queued>,
     /// How much of the first block was played.
     played: usize,
@@ -157,7 +163,7 @@ impl Deck {
         inner.turns += 1;
         let turn = inner.turns;
         inner.song = song.clone();
-        inner.next = None;
+        (inner.next, inner.ahead) = (None, None);
         self.start(inner, turn, 0.);
         turn
     }
@@ -176,19 +182,42 @@ impl Deck {
             waits: true,
             ..Status::default()
         };
-        let (session, song) = (inner.session, inner.song.clone());
+        // The new thread gets there again.
+        let ahead = inner.ahead.take();
+        inner.next = ahead.or_else(|| inner.next.take());
+        let (thread, song) = (inner.thread, inner.song.clone());
         drop(inner);
         let deck = Arc::clone(self);
-        std::thread::spawn(move || deck.decode(session, turn, song, seconds));
+        std::thread::spawn(move || {
+            let end = deck.decode_song(thread, turn, &song, seconds);
+            deck.decode_next(thread, turn, end);
+        });
     }
 
-    /// Decides what plays after this song. Returns its number.
-    pub fn set_next(&self, song: Option<Song>) -> u64 {
+    /// Decides what plays after the song with the number `turn`. Returns the number of the next
+    /// one, or nothing when `turn` is over.
+    pub fn set_next(self: &Arc<Self>, turn: u64, song: Option<Song>) -> Option<u64> {
         let mut inner = self.change();
+        if inner.status.turn != turn {
+            return None;
+        }
+        let ahead = inner.ahead.as_ref();
+        if let Some((next, _)) = ahead.filter(|(_, ahead)| song.as_ref() == Some(ahead)) {
+            return Some(*next);
+        }
         inner.turns += 1;
-        let turn = inner.turns;
-        inner.next = song.map(|song| (turn, song));
-        turn
+        let next = inner.turns;
+        inner.next = song.map(|song| (next, song));
+        let is_decoded = matches!(inner.end, Some((_, End::Finished)));
+        if inner.ahead.take().is_some() || is_decoded {
+            // All of this song is there, and maybe a part of another one that nobody wants now.
+            inner.queue.retain(|queued| queued.turn == turn);
+            inner.end = None;
+            inner.thread += 1;
+            let (deck, thread) = (Arc::clone(self), inner.thread);
+            std::thread::spawn(move || deck.decode_next(thread, turn, End::Finished));
+        }
+        Some(next)
     }
 
     pub fn pause(&self) {
@@ -208,6 +237,7 @@ impl Deck {
     pub fn stop(&self) {
         let mut inner = self.change();
         inner.end_session();
+        (inner.next, inner.ahead) = (None, None);
         inner.status = Status {
             turn: inner.status.turn,
             ..Status::default()
@@ -286,37 +316,42 @@ impl Deck {
         Poll::Ready(count)
     }
 
-    /// Decodes this song and the ones after it, until someone plays something else.
-    fn decode(&self, session: u64, mut turn: u64, mut song: Song, mut seconds: f64) {
-        loop {
-            let end = match self.decode_song(session, turn, &song, seconds) {
-                Ok(()) => End::Finished,
-                Err(error) => End::Failed(error),
-            };
-            let mut inner = lock(&self.inner);
-            if inner.session != session {
-                return;
-            }
-            let next = inner.next.take().filter(|_| end == End::Finished);
-            let Some(next) = next else {
-                inner.end = Some((turn, end));
-                inner.status.waits = false;
-                inner.finish();
-                self.tell(&mut inner);
-                return;
-            };
-            (turn, song) = next;
-            seconds = 0.;
+    /// Decodes what comes after a song, until someone plays something else.
+    fn decode_next(&self, thread: u64, mut turn: u64, mut end: End) {
+        while let Some((next, song)) = self.finish_song(thread, turn, end) {
+            turn = next;
+            end = self.decode_song(thread, turn, &song, 0.);
         }
     }
 
-    fn decode_song(&self, session: u64, turn: u64, song: &Song, from: f64) -> Result<(), String> {
-        let mut decoder = Decoder::new(self.songs.open(song)?)?;
-        if from > 0. {
-            decoder.seek(from)?;
+    /// All of this song is decoded, or it cannot be. Returns the next one.
+    fn finish_song(&self, thread: u64, turn: u64, end: End) -> Option<(u64, Song)> {
+        let mut inner = lock(&self.inner);
+        if inner.thread != thread {
+            return None;
         }
-        while let Some(block) = decoder.decode()? {
-            if !self.queue(session, turn, block) {
+        inner.ahead = inner.next.take().filter(|_| end == End::Finished);
+        if inner.ahead.is_none() {
+            inner.end = Some((turn, end));
+            inner.status.waits = false;
+            inner.finish();
+            self.tell(&mut inner);
+        }
+        inner.ahead.clone()
+    }
+
+    fn decode_song(&self, thread: u64, turn: u64, song: &Song, from: f64) -> End {
+        match self.queue_song(thread, turn, song, from) {
+            Ok(()) => End::Finished,
+            Err(error) => End::Failed(error),
+        }
+    }
+
+    fn queue_song(&self, thread: u64, turn: u64, song: &Song, from: f64) -> Result<(), String> {
+        let mut decoder = Decoder::new(self.songs.open(song)?)?;
+        let is_there = from == 0. || decoder.seek(from)?;
+        while is_there && let Some(block) = decoder.decode()? {
+            if !self.queue(thread, turn, block) {
                 break;
             }
         }
@@ -324,12 +359,12 @@ impl Deck {
     }
 
     /// Waits until there is room for a block. Returns false when nobody needs it anymore.
-    fn queue(&self, session: u64, turn: u64, block: Block) -> bool {
+    fn queue(&self, thread: u64, turn: u64, block: Block) -> bool {
         let inner = lock(&self.inner);
-        let is_full = |inner: &mut Inner| inner.session == session && inner.is_full();
+        let is_full = |inner: &mut Inner| inner.thread == thread && inner.is_full();
         let room = self.changed.wait_while(inner, is_full);
         let mut inner = room.unwrap_or_else(std::sync::PoisonError::into_inner);
-        let is_needed = inner.session == session;
+        let is_needed = inner.thread == thread;
         if is_needed {
             let enough = (block.rate / ENOUGH) as usize;
             inner.queue.push_back(Queued { turn, block });
@@ -343,6 +378,7 @@ impl Deck {
 impl Inner {
     fn end_session(&mut self) {
         self.session += 1;
+        self.thread += 1;
         self.queue.clear();
         self.played = 0;
         self.end = None;
@@ -387,7 +423,7 @@ impl Inner {
             }
             if self.status.turn != *turn {
                 self.status.turn = *turn;
-                self.status.end = None;
+                self.song = self.ahead.take().map(|(_, song)| song).unwrap_or_default();
             }
             let rest = &block.frames[self.played..];
             let count = rest.len().min(frames.len() - filled);
@@ -415,6 +451,7 @@ impl Inner {
         }
         self.status.waits = self.end.is_none();
         if let Some((turn, end)) = self.end.take() {
+            self.ahead = None;
             self.status = Status {
                 turn,
                 end: Some(end),
@@ -499,6 +536,11 @@ pub mod tests {
 
     fn deck() -> Arc<Deck> {
         Deck::new(Arc::new(Shelf::default()))
+    }
+
+    /// Decides what comes after the song that is heard.
+    pub fn set_next(deck: &Arc<Deck>, song: Option<Song>) -> u64 {
+        deck.set_next(deck.status().turn, song).unwrap()
     }
 
     /// What the output does. Returns how many frames there were.
@@ -587,8 +629,8 @@ pub mod tests {
     fn the_next_song_follows_without_a_gap() {
         let deck = deck();
         let first = deck.play(&song("tone"));
-        deck.set_next(Some(song("missing")));
-        let next = deck.set_next(Some(song("tone")));
+        set_next(&deck, Some(song("missing")));
+        let next = set_next(&deck, Some(song("tone")));
         assert!(next > first);
         let frames = hear(&deck, 5., 44_100);
         for part in frames[2000..].as_chunks::<4410>().0 {
@@ -608,17 +650,96 @@ pub mod tests {
     fn someone_can_change_the_next_song() {
         let deck = deck();
         deck.play(&song("tone"));
-        deck.set_next(Some(song("tone")));
-        deck.set_next(None);
+        set_next(&deck, Some(song("tone")));
+        set_next(&deck, None);
         hear(&deck, 3.5, 44_100);
         assert_eq!(deck.status().end, Some(End::Finished));
+    }
+
+    /// Plays `tone` until the thread decodes the song after it. Returns the numbers of both.
+    fn almost_over(deck: &Arc<Deck>, next: &str) -> (u64, u64) {
+        let first = deck.play(&song("tone"));
+        let next = set_next(deck, Some(song(next)));
+        hear(deck, 2.5, 44_100);
+        let is_ahead = |inner: &Inner| inner.queue.back().is_some_and(|last| last.turn == next);
+        eventually("the next song", || is_ahead(&lock(&deck.inner)));
+        assert_eq!(deck.status().turn, first);
+        (first, next)
+    }
+
+    #[test]
+    fn seeking_stays_in_the_song_that_is_heard() {
+        let deck = deck();
+        let (first, next) = almost_over(&deck, "mono");
+        // Back in the first one, which still has the same song after it.
+        deck.seek(2.);
+        listen(&deck, 0.5);
+        assert_eq!(deck.status().turn, first);
+        listen(&deck, 0.8);
+        assert_eq!(deck.status().turn, next);
+        deck.seek(0.2);
+        listen(&deck, 0.3);
+        let status = deck.status();
+        assert_eq!((status.turn, status.channels), (next, 1), "{status:?}");
+        assert!((status.seconds - 0.5).abs() < 0.05, "{status:?}");
+    }
+
+    #[test]
+    fn the_next_song_can_change_when_it_is_already_decoded() {
+        let deck = deck();
+        let (first, next) = almost_over(&deck, "mono");
+        assert_eq!(set_next(&deck, Some(song("mono"))), next);
+        let other = set_next(&deck, Some(song("tone")));
+        assert!(other > next);
+        let frames = hear(&deck, 1.5, 44_100);
+        for part in frames.as_chunks::<4410>().0 {
+            assert!(loudest(part, 1) > 0.1);
+        }
+        let status = deck.status();
+        assert_eq!((status.turn, status.channels), (other, 2));
+
+        let (last, next) = almost_over(&deck, "tone");
+        assert!(last > first && next > last);
+        set_next(&deck, None);
+        hear(&deck, 1., 44_100);
+        let status = deck.status();
+        assert_eq!((status.turn, status.end), (last, Some(End::Finished)));
+    }
+
+    #[test]
+    fn a_song_can_follow_one_that_is_already_decoded() {
+        let deck = deck();
+        let turn = deck.play(&song("mono"));
+        eventually("the end", || lock(&deck.inner).end.is_some());
+        let next = set_next(&deck, Some(song("tone")));
+        listen(&deck, 1.5);
+        assert_eq!(deck.status().turn, next);
+        assert_eq!(deck.status().state, State::Playing);
+        // Nobody can decide what comes after a song that is over.
+        assert_eq!(deck.set_next(turn, Some(song("mono"))), None);
+        assert_eq!(set_next(&deck, None), next + 1);
+    }
+
+    #[test]
+    fn after_the_end_comes_the_next_song() {
+        let deck = deck();
+        let first = deck.play(&song("tone"));
+        let next = set_next(&deck, Some(song("mono")));
+        deck.seek(100.);
+        listen(&deck, 0.5);
+        assert_eq!(deck.status().turn, next);
+        deck.seek(100.);
+        eventually("the end", || deck.status().state == State::Stopped);
+        let status = deck.status();
+        assert!(next > first);
+        assert_eq!((status.turn, status.end), (next, Some(End::Finished)));
     }
 
     #[test]
     fn a_song_with_another_rate_needs_another_output() {
         let deck = deck();
         deck.play(&song("tone"));
-        let next = deck.set_next(Some(song("mono")));
+        let next = set_next(&deck, Some(song("mono")));
         let action = || {
             deck.wait_for_change(Wanted::default(), Duration::ZERO)
                 .action
@@ -688,7 +809,7 @@ pub mod tests {
     fn a_song_that_fails_says_why() {
         let deck = deck();
         let turn = deck.play(&song("missing"));
-        deck.set_next(Some(song("tone")));
+        set_next(&deck, Some(song("tone")));
         eventually("the end", || deck.status().state == State::Stopped);
         let status = deck.status();
         assert_eq!(status.turn, turn);
@@ -696,7 +817,7 @@ pub mod tests {
 
         // The one before it plays to its end first.
         deck.play(&song("mono"));
-        let next = deck.set_next(Some(song("missing")));
+        let next = set_next(&deck, Some(song("missing")));
         hear(&deck, 0.9, 48_000);
         assert_eq!(deck.status().state, State::Playing);
         hear(&deck, 0.5, 48_000);

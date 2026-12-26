@@ -97,9 +97,10 @@ The player uses the first browser that it finds, and you can choose another one 
 
 Open **YTMusicFS** from your app menu. Press `L` to search, or `Shift+L` for your playlists, liked songs and albums.
 You can also paste links to songs, playlists and albums with `Ctrl+V`.
+The player gets the songs of a playlist or album again when it has them for more than a day. **Look for changes** in the library does it at once.
 
 - **Main window.** Time, spectrum or wave, volume, balance, position, shuffle and repeat.
-- **Equalizer.** Ten bands and a preamplifier, with 17 presets. You can save your own, also for a single song.
+- **Equalizer.** Ten bands and a preamplifier, with 17 presets. You can save your own, also for a single song. After that song, the sliders go back to where they were.
 - **Playlist.** Select, move, sort and remove songs, and open or save the list as an M3U file. It is still there the next time.
 - **Skins.** Open a classic Winamp skin (`.wsz`) with `Alt+S`, or drop it on the player. It also finds the skins of Audacious.
 - **Small or large.** `Ctrl+D` doubles the size, and `Ctrl+W` or two clicks on a title show only the title.
@@ -118,6 +119,7 @@ The keys are those of Winamp:
 | `Ctrl+T` | Time that is left |
 | `Ctrl+V` | Paste links |
 | `Ctrl+Tab` | Go to the next of the three windows |
+| `Ctrl+Shift+1` `Ctrl+Shift+2` `Ctrl+Shift+3` | Sort by title, artist or length |
 | `Alt+F` `Alt+S` `Ctrl+P` | Menu, skins, settings |
 
 In the playlist, `Enter` plays, `Delete` removes, and `Alt+Up` and `Alt+Down` move the selected songs. In the equalizer, `1` to `0` raise a band and `Q` to `P` lower it.
@@ -363,7 +365,7 @@ ytmusicfs service {install,uninstall,start,stop,restart,status}
 - **Background refresh.** It refreshes the playlist and album lists from YouTube Music in the background, so new playlists appear a few seconds after mounting.
 - **First mount waits.** With nothing saved yet, the first mount waits for that fetch.
 - **Liked songs later.** The expensive liked-song refresh runs later in a delayed background worker that waits for the mounted filesystem to be idle, so file managers do not wait on YouTube Music. After `ytmusicfs cache refresh` or `ytmusicfs cache clear`, it starts at once.
-- **Songs inside a playlist or album.** They are saved for 30 days. To see changes sooner, run `ytmusicfs cache refresh`.
+- **Songs inside a playlist or album.** The mounted folder shows what was saved for up to 30 days. To see changes sooner, run `ytmusicfs cache refresh`.
 - **Same names.** When two songs, playlists or albums would have the same name, the later ones get their YouTube ID added, such as `Artist - Song [dQw4w9WgXcQ].m4a`.
 - **Check progress.** The `/.ytmusicfs/status.json` file shows current refresh state.
 - **No Premium, faster starts.** When an account does not receive the highest quality stream (format 141, which needs YouTube Music Premium), YTMusicFS retries extraction for a few tracks and then stops retrying, so songs start faster on accounts without Premium.

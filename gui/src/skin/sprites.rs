@@ -248,3 +248,21 @@ pub const FILES: Drawer = Drawer {
     buttons: &[entry(204, 111), entry(204, 130), entry(204, 149)],
     bar: sprite(Sheet::List, 250, 111, 3, 54),
 };
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn places_are_written_in_the_order_of_the_sheets() {
+        let first = sprite(Sheet::List, 1, 2, 3, 4);
+        assert_eq!(first.sheet, Sheet::List);
+        assert_eq!(first.place, Rect::new(1, 2, 3, 4));
+        let [usual, held] = pair(Sheet::List, (3, 4), (1, 2), (5, 6));
+        assert_eq!(usual, first);
+        assert_eq!(held.place, Rect::new(5, 6, 3, 4));
+        let places = entry(7, 8).map(|entry| entry.place);
+        assert_eq!(places, [Rect::new(7, 8, 22, 18), Rect::new(30, 8, 22, 18)]);
+    }
+}

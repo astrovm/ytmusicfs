@@ -140,8 +140,9 @@ impl Field {
     /// The place in the text that is closest to the pointer.
     fn place(&self, position: Point<Pixels>) -> usize {
         self.line.as_ref().map_or(0, |(line, bounds)| {
-            line.closest_index_for_x(position.x - bounds.left())
-                .min(self.text.len())
+            // The line can be older than the text.
+            let place = line.closest_index_for_x(position.x - bounds.left());
+            self.text.floor_char_boundary(place)
         })
     }
 
@@ -282,8 +283,9 @@ impl EntityInputHandler for Field {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let range = self.range_of(&range);
-        let (line, _) = self.line.as_ref()?;
-        let at = |place| bounds.left() + line.x_for_index(place);
+        // The start of a long text is outside of the field.
+        let (line, place) = self.line.as_ref()?;
+        let at = |index| place.left() + line.x_for_index(index);
         Some(Bounds::from_corners(
             point(at(range.start), bounds.top()),
             point(at(range.end), bounds.bottom()),
@@ -478,6 +480,8 @@ mod tests {
             ("left", "|a d"),
             ("shift-end x", "x|"),
             ("up", "x|"),
+            ("y z shift-left shift-left backspace", "x|"),
+            ("y z shift-left delete", "xy|"),
         ] {
             cx.simulate_keystrokes(keys);
             assert_eq!(shown(&field, cx), expected, "{keys}");
@@ -620,7 +624,8 @@ mod tests {
             let selected = field.selected_text_range(false, window, cx).unwrap();
             assert_eq!((selected.range, selected.reversed), (1..2, true));
             let (line, bounds) = field.line.clone().unwrap();
-            let place = field.bounds_for_range(1..2, bounds, window, cx).unwrap();
+            let visible = Bounds::new(bounds.origin + point(px(50.), px(0.)), bounds.size);
+            let place = field.bounds_for_range(1..2, visible, window, cx).unwrap();
             assert_eq!(place.left(), bounds.left() + line.x_for_index(1));
             assert_eq!(place.right(), bounds.left() + line.x_for_index(2));
             assert_eq!(
@@ -629,6 +634,10 @@ mod tests {
             );
             let index = field.character_index_for_point(place.origin, window, cx);
             assert_eq!(index, Some(1));
+            // A click can come before the new text is drawn.
+            field.text = "語".into();
+            let index = field.character_index_for_point(place.top_right(), window, cx);
+            assert_eq!(index, Some(0));
             field.line = None;
             assert_eq!(field.bounds_for_range(0..1, bounds, window, cx), None);
             assert_eq!(

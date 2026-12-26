@@ -263,10 +263,8 @@ fn finish(child: &mut Child, text: &str) -> Result<(), String> {
 
 /// Waits for a command that should not end, and tells why it did.
 pub fn end(child: &mut Child, text: &str) -> String {
-    match child.wait() {
-        Ok(status) => complaint(text, status),
-        Err(error) => error.to_string(),
-    }
+    let reason = child.wait().map(|status| complaint(text, status));
+    reason.unwrap_or_else(|error| error.to_string())
 }
 
 /// Finds the reason in what a command printed before it failed.
@@ -319,18 +317,22 @@ pub mod tests {
     use super::*;
     use serde_json::{Value, json};
     use std::cell::RefCell;
+    use std::collections::HashMap;
     use tempfile::TempDir;
 
     /// Stands in for `ytmusicfs`. It writes down what it is asked, and answers with the script
     /// that a test wrote for the first word.
     pub struct Fake {
         folder: TempDir,
+        /// How many lines of these files a test has seen.
+        seen: RefCell<HashMap<&'static str, usize>>,
     }
 
     impl Default for Fake {
         fn default() -> Self {
             let fake = Self {
                 folder: tempfile::tempdir().unwrap(),
+                seen: RefCell::default(),
             };
             fake.program(
                 "ytmusicfs",
@@ -393,10 +395,8 @@ pub mod tests {
 
         /// What the player was asked, without the numbers of the requests.
         pub fn requests(&self) -> Vec<Value> {
-            let requests = std::fs::read_to_string(self.path("requests")).unwrap_or_default();
-            let _missing = std::fs::remove_file(self.path("requests"));
-            let requests = requests.lines().map(|line| {
-                let mut request: Value = serde_json::from_str(line).unwrap();
+            let requests = self.new_lines("requests").into_iter().map(|line| {
+                let mut request: Value = serde_json::from_str(&line).unwrap();
                 request.as_object_mut().unwrap().remove("id");
                 request
             });
@@ -409,9 +409,19 @@ pub mod tests {
 
         /// What the command was asked, except for the status.
         pub fn calls(&self) -> Vec<String> {
-            let calls = std::fs::read_to_string(self.path("calls")).unwrap_or_default();
-            let _missing = std::fs::remove_file(self.path("calls"));
-            calls.lines().map(str::to_owned).collect()
+            self.new_lines("calls")
+        }
+
+        /// The whole lines in a file since the last time.
+        fn new_lines(&self, name: &'static str) -> Vec<String> {
+            let text = std::fs::read_to_string(self.path(name)).unwrap_or_default();
+            let mut seen = self.seen.borrow_mut();
+            let seen = seen.entry(name).or_default();
+            let lines = text.split_inclusive('\n').skip(*seen);
+            let lines = lines.filter_map(|line| line.strip_suffix('\n'));
+            let lines: Vec<_> = lines.map(str::to_owned).collect();
+            *seen += lines.len();
+            lines
         }
     }
 

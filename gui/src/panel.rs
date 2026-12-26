@@ -81,6 +81,8 @@ pub struct Panel {
     unknown: Option<SharedString>,
     /// The user wants to delete the cache, and has not confirmed it yet.
     confirms_clear: bool,
+    /// How often the cache was changed.
+    changes: u32,
     /// A repair that waits for an answer.
     repair: Option<Question>,
     logs: SharedString,
@@ -228,6 +230,7 @@ impl Panel {
             notice: None,
             unknown: None,
             confirms_clear: false,
+            changes: 0,
             repair: None,
             logs: SharedString::default(),
             scroll: ScrollHandle::new(),
@@ -259,11 +262,12 @@ impl Panel {
         self.report.is_some()
     }
 
-    /// What the player gets from the settings: the browser, and whether the tools are there.
+    /// What the player gets from the settings: the browser, whether the tools are there, and how
+    /// often the cache was changed.
     #[must_use]
-    pub fn sources(&self) -> Option<(Option<String>, bool)> {
+    pub fn sources(&self) -> Option<(Option<String>, bool, u32)> {
         let report = self.report.as_ref()?;
-        Some((report.browser.clone(), report.has_tools()))
+        Some((report.browser.clone(), report.has_tools(), self.changes))
     }
 
     fn is_mounted(&self) -> bool {
@@ -461,21 +465,35 @@ impl Panel {
         }
     }
 
-    fn refresh_lists(&mut self, cx: &mut Context<Self>) {
-        let done = Some("YTMusicFS gets your lists from YouTube Music again.");
-        let command = words(&["cache", "refresh"]);
-        self.run("Refreshing", vec![command], done, cx);
+    pub(crate) fn refresh_lists(&mut self, cx: &mut Context<Self>) {
+        let done = "YTMusicFS gets your lists from YouTube Music again.";
+        self.change_cache("Refreshing", "refresh", done, cx);
     }
 
-    fn clear_cache(&mut self, cx: &mut Context<Self>) {
+    fn change_cache(
+        &mut self,
+        name: &'static str,
+        action: &'static str,
+        done: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let work = move |backend: &Backend, tell: &dyn Fn(String)| {
+            backend.run(&words(&["cache", action]), tell)
+        };
+        self.start(name, cx, work, move |this, ()| {
+            this.changes += 1;
+            this.say(done);
+        });
+    }
+
+    pub(crate) fn clear_cache(&mut self, cx: &mut Context<Self>) {
         // A mount deletes its cache itself, and looks for this request every 5 seconds.
         let done = if self.is_mounted() {
-            Some("The songs will be gone in a few seconds.")
+            "The songs will be gone in a few seconds."
         } else {
-            Some("The songs are gone.")
+            "The songs are gone."
         };
-        let command = words(&["cache", "clear"]);
-        self.run("Deleting", vec![command], done, cx);
+        self.change_cache("Deleting", "clear", done, cx);
     }
 
     fn find_dead_songs(&mut self, cx: &mut Context<Self>) {

@@ -120,10 +120,9 @@ impl Scene<'_> {
         let control = Control::Button(act.clone());
         let held = usize::from(self.is_held(pane, &control));
         let place = controls(pane, self.settings, self.open);
-        let place = place.iter().find(|placed| placed.0 == control);
-        if let Some((_, place)) = place {
-            self.draw(canvas, pair[held], place.x, place.y);
-        }
+        let place = place.into_iter().find(|placed| placed.0 == control);
+        let (_, place) = place.unwrap_or((control, Rect::default()));
+        self.draw(canvas, pair[held], place.x, place.y);
     }
 
     /// Draws the button only while it is held. Otherwise it is a part of the background.
@@ -319,10 +318,10 @@ impl Scene<'_> {
         let control = Control::Slider(slider);
         let sprite = pair[usize::from(self.is_held(pane, &control))];
         let controls = controls(pane, self.settings, None);
-        if let Some((_, place)) = controls.iter().find(|placed| placed.0 == control) {
-            let x = place.x + slider.offset(*place, value);
-            self.draw(canvas, sprite, x, place.y + down);
-        }
+        let place = controls.into_iter().find(|placed| placed.0 == control);
+        let (_, place) = place.unwrap_or((control, Rect::default()));
+        let x = place.x + slider.offset(place, value);
+        self.draw(canvas, sprite, x, place.y + down);
     }
 
     fn main_shade(&self, canvas: &mut Canvas) {
@@ -692,6 +691,7 @@ mod tests {
     use crate::sound::music::Song;
     use image::ImageFormat;
     use std::path::Path;
+    use std::sync::Arc;
 
     /// Compares a picture with the one that someone looked at and found good. With
     /// `UPDATE_PICTURES=1`, it becomes the good one. Then look at it.
@@ -722,6 +722,7 @@ mod tests {
 
     /// What the windows show, with everything that it needs.
     struct Show {
+        skin: Arc<Skin>,
         settings: Settings,
         status: Status,
         list: List,
@@ -734,6 +735,7 @@ mod tests {
             ..Settings::default()
         };
         Show {
+            skin: Skin::usual(),
             settings,
             status: Status::default(),
             list: List::default(),
@@ -777,7 +779,7 @@ mod tests {
                 .collect();
             let wave: Vec<_> = (0..COLUMNS).map(|x| (x * x / 7) % 16).collect();
             let mut scene = Scene {
-                skin: &Skin::usual(),
+                skin: &self.skin,
                 settings: &self.settings,
                 status: &self.status,
                 list: &self.list,
@@ -866,6 +868,43 @@ mod tests {
         let [paused, equalizer] = pictures;
         let picture = below_each_other(&[waiting, paused, equalizer]);
         assert_picture("waiting", &picture);
+    }
+
+    #[test]
+    fn old_skins_have_a_minus_in_one_of_their_digits() {
+        const RED: Color = [200, 0, 0, 255];
+        let mut digits = Canvas::new(99, 13);
+        digits.fill(Rect::new(0, 0, 99, 13), [0, 0, 200, 255]);
+        // The middle of the 2.
+        digits.fill(Rect::new(20, 6, 5, 1), RED);
+        let folder = tempfile::tempdir().unwrap();
+        for (name, sheet) in [("main", Canvas::new(275, 116)), ("numbers", digits)] {
+            let file = folder.path().join(format!("{name}.bmp"));
+            std::fs::write(file, encoded(&sheet, ImageFormat::Bmp)).unwrap();
+        }
+        let mut show = Show {
+            skin: Skin::load(folder.path()).unwrap(),
+            status: Status {
+                seconds: 0.,
+                ..playing()
+            },
+            scene: |scene| scene.length = Some(0.),
+            ..show()
+        };
+        for counts_down in [true, false] {
+            show.settings.counts_down = counts_down;
+            let main = show.draw_held(Pane::Main, None, None);
+            let is_red = |x: &i32| main.get(*x, 32) == Some(RED);
+            let red: Vec<_> = (0..48).filter(is_red).collect();
+            assert_eq!(
+                red,
+                if counts_down {
+                    vec![38, 39, 40, 41, 42]
+                } else {
+                    vec![]
+                }
+            );
+        }
     }
 
     #[test]

@@ -20,7 +20,7 @@ use sprites::{LETTER_HEIGHT, LETTER_WIDTH, SHEETS, Sheet, Sprite};
 const USUAL: &[u8] = include_bytes!("../../assets/default.wsz");
 
 /// No picture or text of a skin needs more than this.
-const LARGEST_FILE: u64 = 16 * 1024 * 1024;
+const LARGEST_FILE: u64 = 4 * 1024 * 1024;
 /// A skin has about 40 files.
 const MOST_FILES: usize = 2000;
 
@@ -52,7 +52,10 @@ const SHAPES: [(Shape, &str); 4] = [
     (Shape::EqualizerShade, "equalizerws"),
 ];
 
-type Polygon = Vec<(f32, f32)>;
+/// How large the windows with a shape are.
+const WIDTH: i32 = 275;
+const HEIGHT: i32 = 116;
+const SHADE_HEIGHT: i32 = 14;
 
 pub struct Skin {
     sheets: Vec<Canvas>,
@@ -62,7 +65,8 @@ pub struct Skin {
     /// middle to the edge, and the peaks.
     pub colors: [Color; COLORS],
     pub list: ListStyle,
-    shapes: HashMap<&'static str, Vec<Polygon>>,
+    /// What can be seen of the windows that have a shape.
+    shapes: [Option<Canvas>; SHAPES.len()],
 }
 
 static DEFAULT: LazyLock<Arc<Skin>> = LazyLock::new(|| {
@@ -165,15 +169,10 @@ impl Skin {
         }
     }
 
-    /// Cuts a window into its shape. One that would hide everything is ignored.
+    /// Cuts a window into its shape.
     pub fn cut(&self, canvas: &mut Canvas, shape: Shape) {
-        let name = SHAPES[shape as usize].1;
-        if let Some(polygons) = self.shapes.get(name) {
-            let mut cut = canvas.clone();
-            cut.cut(polygons);
-            if !cut.is_clear() {
-                *canvas = cut;
-            }
+        if let Some(shape) = &self.shapes[shape as usize] {
+            canvas.cut(shape);
         }
     }
 }
@@ -337,28 +336,35 @@ fn list_style(text: &str) -> ListStyle {
     }
 }
 
-/// Reads `region.txt`: how many corners each polygon has, and all corners.
-fn shapes(text: &str) -> HashMap<&'static str, Vec<Polygon>> {
-    let shape = |(_, name)| {
+/// Reads `region.txt`: how many corners each polygon has, and all corners. A shape that would
+/// hide everything is ignored.
+fn shapes(text: &str) -> [Option<Canvas>; SHAPES.len()] {
+    SHAPES.map(|(shape, name)| {
         let values = section(text, name);
-        let numbers = |name| -> Vec<f32> {
+        let numbers = |name| -> Vec<i32> {
             let parts = values.get(name).map(String::as_str).unwrap_or_default();
             let parts = parts.split(|letter: char| letter == ',' || letter.is_whitespace());
             parts.filter_map(|part| part.parse().ok()).collect()
         };
         let places = numbers("pointlist");
         let (places, _) = places.as_chunks();
-        let mut corners = places.iter().map(|[x, y]| (*x, *y));
-        let counts = numbers("numpoints").into_iter();
-        let polygons: Vec<Polygon> = counts
-            .map(|count| corners.by_ref().take(count as usize).collect())
+        let mut corners = places.iter().map(|[x, y]| (*x as f32, *y as f32));
+        let polygons: Vec<_> = numbers("numpoints")
+            .into_iter()
+            .map(|count| {
+                corners
+                    .by_ref()
+                    .take(usize::try_from(count).unwrap_or(0))
+                    .collect()
+            })
             .collect();
-        (name, polygons)
-    };
-    let shapes = SHAPES.into_iter().map(shape);
-    shapes
-        .filter(|(_, polygons)| !polygons.is_empty())
-        .collect()
+        let height = match shape {
+            Shape::Main | Shape::Equalizer => HEIGHT,
+            Shape::MainShade | Shape::EqualizerShade => SHADE_HEIGHT,
+        };
+        let shape = Canvas::shape(WIDTH, height, &polygons);
+        (!shape.is_clear()).then_some(shape)
+    })
 }
 
 const SPACE: (i32, i32) = (30, 0);
@@ -417,6 +423,7 @@ mod tests {
     use super::*;
     use image::ImageFormat::{Bmp, Png};
     use std::io::{Cursor, Write as _};
+    use std::time::{Duration, Instant};
     use tempfile::TempDir;
     use zip::write::SimpleFileOptions;
 
@@ -460,6 +467,7 @@ mod tests {
             ("Viscolor.TXT", b"1,2,3"),
             ("Readme.txt", b"hello"),
         ]);
+        std::fs::create_dir(folder.path().join("text.bmp")).unwrap();
         let archive = folder.path().join("skin.wsz");
         let files = [
             ("Some Skin\\main.bmp", main.as_slice()),
@@ -467,8 +475,15 @@ mod tests {
             // Only the first one counts.
             ("other/main.bmp", &title),
             ("viscolor.txt", b"1,2,3"),
+            ("readme.txt", b"hello"),
+            // The last one is damaged.
+            ("text.bmp", &title),
         ];
-        std::fs::write(&archive, zip(&files)).unwrap();
+        let mut bytes = zip(&files);
+        let start = b"PK\x03\x04";
+        let last = bytes.windows(4).rposition(|part| part == start).unwrap();
+        bytes[last] = 0;
+        std::fs::write(&archive, bytes).unwrap();
         for path in [folder.path(), &archive] {
             let skin = Skin::load(path).unwrap();
             assert!(*skin.sheet(Sheet::Main) == plain(RED, 275, 116));
@@ -595,6 +610,17 @@ mod tests {
     }
 
     #[test]
+    fn a_shape_with_very_many_corners_does_not_stop_the_player() {
+        let count = 100_000;
+        let corners = "0,0 9,99 ".repeat(count / 2);
+        let text = format!("[Normal]\nNumPoints={count}\nPointList={corners}");
+        let started = Instant::now();
+        let shape = &shapes(&text)[Shape::Main as usize];
+        assert!(shape.is_none());
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
     fn letters_with_accents_look_like_those_without() {
         for (letter, plain) in [
             ('Á', 'a'),
@@ -695,11 +721,11 @@ mod tests {
                     files.insert(name.into(), broken.clone());
                 }
                 let skin = Skin::new(&files, Some(&DEFAULT));
-                let mut canvas = plain(RED, 40, 30);
                 for (shape, _) in SHAPES {
+                    let mut canvas = plain(RED, WIDTH, HEIGHT);
                     skin.cut(&mut canvas, shape);
+                    assert!(!canvas.is_clear());
                 }
-                assert!(!canvas.is_clear());
             }
         }
     }

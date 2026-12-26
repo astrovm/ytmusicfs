@@ -267,10 +267,8 @@ fn listen(mut output: BufReader<ChildStdout>, waiting: &Mutex<Waiting>) {
         };
         let id = answer["id"].as_u64().unwrap_or(0);
         let sender = lock(waiting).replies.remove(&id);
-        if let (Some(sender), Ok(_)) = (sender, read) {
-            // Fails when nobody waits anymore.
-            let _heard = sender.send(reply);
-        }
+        // Fails when nobody waits anymore, or when the command ended in the middle.
+        let _heard = sender.zip(read.ok()).map(|(sender, _)| sender.send(reply));
     }
 }
 
@@ -495,6 +493,21 @@ mod tests {
                 .iter()
                 .any(|request| request["do"] == "close")
         });
+    }
+
+    #[test]
+    fn a_song_knows_why_its_command_ended() {
+        let (fake, music) = music();
+        std::fs::write(fake.path("song"), vec![1; 2 * PIECE]).unwrap();
+        let mut file = music.open(&song()).unwrap();
+        // The command ends without an answer.
+        let error = music.find("x").unwrap_err();
+        assert!(error.contains("The browser is missing"), "{error}");
+        file.seek(SeekFrom::End(-1)).unwrap();
+        for _ in 0..2 {
+            let after = file.read(&mut [0]).unwrap_err();
+            assert_eq!(after.to_string(), error);
+        }
     }
 
     #[test]

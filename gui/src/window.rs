@@ -74,7 +74,8 @@ pub fn open_panel(
         let watch = cx.observe(&panel, move |panel, cx| {
             let new = panel.read(cx).sources();
             if known.is_some() && known != new {
-                // The command only looks at its start which browser to use.
+                // The command only looks at its start which browser to use, and it still has what
+                // was in the cache.
                 music.close();
             }
             known = new;
@@ -152,7 +153,10 @@ pub fn run(backend: Backend, only_once: bool) -> ExitCode {
         .run(move |cx| {
             cx.spawn(async move |cx| {
                 match open(cx, services).await {
-                    Ok(window) if only_once => wait_until_ready(cx, window).await,
+                    Ok(window) if only_once => match wait_until_ready(cx, window).await {
+                        Ok(()) => println!("ytmusicfs-gui: ready"),
+                        Err(error) => println!("ytmusicfs-gui: {error}"),
+                    },
                     Ok(_) => return,
                     Err(error) => {
                         eprintln!("YTMusicFS cannot open its window: {error:#}");
@@ -173,23 +177,19 @@ pub fn run(backend: Backend, only_once: bool) -> ExitCode {
     }
 }
 
-/// Waits until the player is on the screen and the command answers. The one who started this
+/// Waits until the command answers and the player is on the screen. The one who started this
 /// decides how long that may take.
-async fn wait_until_ready(cx: &mut AsyncApp, window: WindowHandle<Player>) {
+async fn wait_until_ready(cx: &mut AsyncApp, window: WindowHandle<Player>) -> Result<(), String> {
+    let closed = |_| "The player was closed".to_owned();
     let report = window.read_with(cx, |player, cx| player.check(cx));
-    if let Ok(report) = report
-        && let Err(error) = report.await
+    report.map_err(closed)?.await?;
+    while !window
+        .read_with(cx, |player, _| player.is_ready())
+        .map_err(closed)?
     {
-        println!("ytmusicfs-gui: {error}");
-        return;
-    }
-    while matches!(
-        window.read_with(cx, |player, _| player.is_ready()),
-        Ok(false)
-    ) {
         cx.background_executor().timer(FRAME).await;
     }
-    println!("ytmusicfs-gui: ready");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -198,7 +198,8 @@ mod tests {
     use super::*;
     use crate::player::controls::Act;
     use crate::player::tests::{Stage, settings};
-    use gpui::{Point, Size, TestAppContext, point, px, size};
+    use futures::FutureExt;
+    use gpui::{Context, Point, Size, TestAppContext, VisualContext, point, px, size};
     use serde_json::json;
     use std::path::Path;
 
@@ -258,16 +259,55 @@ mod tests {
         assert_eq!(players(&stage), 1);
         ask();
         assert_eq!(players(&stage), 0);
+        // So does a cache that was emptied under it.
+        let panel = stage.others()[0].downcast::<Panel>().unwrap();
+        for (change, name) in [
+            (
+                Panel::refresh_lists as fn(&mut Panel, &mut Context<Panel>),
+                "refresh",
+            ),
+            (Panel::clear_cache, "clear"),
+        ] {
+            let changed = panel.update(stage.cx, |panel, _, cx| change(panel, cx));
+            changed.unwrap();
+            stage.cx.run_until_parked();
+            ask();
+            assert_eq!(players(&stage), 1, "{name}");
+        }
     }
 
     #[gpui::test]
-    async fn the_player_is_ready_when_the_command_answers(cx: &TestAppContext) {
-        let stage = Stage::new(&settings(""), cx);
-        assert_eq!(stage.check().await, Ok(()));
+    fn the_player_is_ready_when_the_command_answers_and_it_was_drawn(cx: &TestAppContext) {
+        let mut stage = Stage::new(&settings(""), cx);
+        let player = stage.cx.window_handle().downcast::<Player>().unwrap();
+        let wait = || cx.spawn(async move |mut cx| wait_until_ready(&mut cx, player).await);
+        let ready = wait();
+        cx.run_until_parked();
+        assert_eq!(ready.now_or_never(), Some(Ok(())));
+
+        stage.forget_pictures();
+        let ready = wait();
+        cx.executor().advance_clock(FRAME * 3);
+        cx.run_until_parked();
+        assert!(!ready.is_ready());
+        stage.draw();
+        cx.executor().advance_clock(FRAME);
+        cx.run_until_parked();
+        assert_eq!(ready.now_or_never(), Some(Ok(())));
+
         stage
             .fake
             .answer("status", "echo 'It is broken.' >&2; exit 1");
-        assert_eq!(stage.check().await, Err("It is broken.".into()));
+        let ready = wait();
+        cx.run_until_parked();
+        assert_eq!(ready.now_or_never(), Some(Err("It is broken.".into())));
+        stage.cx.update(|window, _| window.remove_window());
+        let ready = wait();
+        cx.run_until_parked();
+        assert_eq!(
+            ready.now_or_never(),
+            Some(Err("The player was closed".into()))
+        );
     }
 
     #[test]
