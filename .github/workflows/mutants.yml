@@ -1,8 +1,8 @@
 name: Mutants
 # Mutation testing (scripts/mutants.sh). It never blocks a merge:
 # CI / Required doesn't need it.
-# - A pull request mutates the lines it changed, and one comment lists the
-#   changes no test noticed, for a follow-up. A pull request that changes
+# - A pull request mutates the lines it changed, in more parts the more there
+#   are, and one comment lists the changes no test noticed, for a follow-up. A pull request that changes
 #   this setup also runs one real part, so a broken setup shows before Saturday.
 #   Merging it earlier stops the run (cancel-closed-pr.yml). Then there is no
 #   comment, and the weekly runs test that code later.
@@ -52,14 +52,42 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  changed:
-    name: Mutants / Changed code
+  divide:
+    name: Mutants / Divide the changes
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    outputs:
+      parts: ${{ steps.divide.outputs.parts }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The merge commit and its first parent, the base branch.
+          fetch-depth: 2
+      - name: Set up Rust toolchain
+        run: rustup show
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Count the mutants
+        id: divide
+        run: |
+          parts=$(scripts/mutants.sh parts HEAD^1)
+          echo "parts=$parts" | tee -a "$GITHUB_OUTPUT"
+
+  changed:
+    name: Mutants / Changed code, part ${{ matrix.part }}
+    needs: divide
+    runs-on: ubuntu-26.04
     timeout-minutes: 350
-    permissions:
-      contents: read
-      pull-requests: write
+    strategy:
+      fail-fast: false
+      # Leaves some of the 20 runners of an account for the other checks.
+      max-parallel: 15
+      matrix:
+        part: ${{ fromJSON(needs.divide.outputs.parts) }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -79,20 +107,25 @@ jobs:
         with:
           tool: cargo-mutants@27.1.0
       - name: Install system dependencies
-        # The window needs all but the first, and its tests a virtual screen.
+        # The window needs all but the first, and its tests a virtual screen and a sound server.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fuse3 \
             libfontconfig-dev libfreetype-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            fonts-dejavu-core libegl1 libgl1-mesa-dri mesa-vulkan-drivers xdotool xvfb
+            fonts-dejavu-core libegl1 libgl1-mesa-dri mesa-vulkan-drivers pulseaudio \
+            pulseaudio-utils xdotool xvfb
       - name: Mutate the changed code
         # Missed mutants (2) and timeouts (3) are findings for the comment.
         # Anything else is a broken run.
+        env:
+          PART: ${{ matrix.part }}
+          PARTS: ${{ needs.divide.outputs.parts }}
         run: |
           status=0
-          scripts/mutants.sh diff HEAD^1 || status=$?
+          scripts/mutants.sh diff HEAD^1 "$PART/$(jq length <<<"$PARTS")" || status=$?
           [[ $status == 0 || $status == 2 || $status == 3 ]] || exit "$status"
       - name: Try one part of everything
+        if: matrix.part == 0
         # A change to the setup itself gets a real run of part 0 of 64. Its
         # findings aren't in the comment: they aren't this pull request's.
         run: |
@@ -103,6 +136,38 @@ jobs:
             MUTANTS_OUTPUT=build/mutants-part scripts/mutants.sh shard 0/64 || status=$?
             [[ $status == 0 || $status == 2 || $status == 3 ]] || exit "$status"
           fi
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-changed-${{ matrix.part }}
+          path: build/mutants/mutants.out
+          if-no-files-found: ignore
+      - name: Upload the results of the part of everything
+        if: always() && matrix.part == 0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-of-everything
+          path: build/mutants-part/mutants.out
+          if-no-files-found: ignore
+
+  comment:
+    name: Mutants / Comment
+    # A part that broke says nothing about its mutants.
+    needs: changed
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutants-changed-*
+          path: results
       - name: Comment what lived
         # A fork's token can't comment; its run page has the summary.
         env:
@@ -110,16 +175,13 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: scripts/mutants-comment.sh build/mutants/mutants.out
-      - name: Upload results
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: mutants-changed-code
-          path: |
-            build/mutants/mutants.out
-            build/mutants-part/mutants.out
-          if-no-files-found: ignore
+        run: |
+          mkdir -p all
+          for list in missed timeout caught; do
+            # Nothing to mutate leaves no results.
+            find results -name "$list.txt" -exec cat {} + >"all/$list.txt" 2>/dev/null || true
+          done
+          scripts/mutants-comment.sh all
 
   cache:
     name: Mutants / Cache
@@ -191,12 +253,13 @@ jobs:
         with:
           tool: cargo-mutants@27.1.0
       - name: Install system dependencies
-        # The window needs all but the first, and its tests a virtual screen.
+        # The window needs all but the first, and its tests a virtual screen and a sound server.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fuse3 \
             libfontconfig-dev libfreetype-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            fonts-dejavu-core libegl1 libgl1-mesa-dri mesa-vulkan-drivers xdotool xvfb
+            fonts-dejavu-core libegl1 libgl1-mesa-dri mesa-vulkan-drivers pulseaudio \
+            pulseaudio-utils xdotool xvfb
       - name: Mutate part ${{ matrix.part }}
         # Missed mutants (2) and timeouts (3) are the findings; the report
         # job lists them. Anything else is a broken run.

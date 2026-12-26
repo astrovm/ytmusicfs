@@ -1,21 +1,23 @@
 # YTMusicFS
 
-**Your YouTube Music library as a folder.**
+**YouTube Music in a classic player, and as a folder.**
 
-YTMusicFS is a YouTube Music FUSE filesystem. It mounts your library as a standard filesystem, so you can browse and play your music with any traditional audio player.
+- **The player** looks and works like Winamp 2, with its skins. It plays directly from YouTube Music.
+- **The folder** is a FUSE filesystem with your library, so any other audio player can play it too.
 
 ![Audacious with Winamp skin](https://github.com/user-attachments/assets/f148ef9e-90b1-4eca-86fd-02973209ff88)
 
-It comes with a window for the setup and the mount, and with a command for the terminal.
+A command for the terminal does everything except the player.
 
 ## Requirements
 
-- Linux with FUSE 3, on a 64-bit Intel, AMD or ARM processor
+- Linux on a 64-bit Intel, AMD or ARM processor, with FUSE 3 for the folder
+- PipeWire or PulseAudio for the player. Desktops have one of them.
 - A YouTube Music account, logged in with Firefox, Chrome, Brave, Chromium, Edge, Vivaldi or Opera
 
 ## ⬇️ Install
 
-**1. Install FUSE 3.** Most desktops already have it. The window tells you when it is missing.
+**1. Install FUSE 3.** Most desktops already have it. The player works without it, and the settings tell you when it is missing.
 
 | Distro | Command |
 | --- | --- |
@@ -29,22 +31,22 @@ It comes with a window for the setup and the mount, and with a command for the t
 flatpak install https://flatpak.4st.li/io.github.astrovm.YTMusicFS.flatpakref
 ```
 
-The window is then in your app menu, and it updates with your other Flatpaks.
+The player is then in your app menu, and it updates with your other Flatpaks.
 
 Or download a file from the [latest release](https://github.com/astrovm/ytmusicfs/releases/latest):
 
 | File | What you get | How to start it |
 | --- | --- | --- |
-| `.AppImage` | The window and the command, in one file | `chmod +x YTMusicFS-*.AppImage`, then open it. With a command, such as `./YTMusicFS-*.AppImage status`, it is `ytmusicfs`. |
-| `.flatpak` | The window, in your app menu, without updates | `flatpak install ./YTMusicFS-*.flatpak` |
+| `.AppImage` | The player and the command, in one file | `chmod +x YTMusicFS-*.AppImage`, then open it. With a command, such as `./YTMusicFS-*.AppImage status`, it is `ytmusicfs`. |
+| `.flatpak` | The player, in your app menu, without updates | `flatpak install ./YTMusicFS-*.flatpak` |
 | `.tar.gz` | The command alone, for any distribution | `tar xf ytmusicfs-*.tar.gz`, then copy `ytmusicfs` to a folder in your `PATH`, such as `~/.local/bin` |
 
 `x86_64` is for Intel and AMD processors, and `aarch64` for ARM.
-The window needs Ubuntu 22.04, Debian 12, Fedora 36 or newer as an AppImage, and any distribution with Flatpak as a Flatpak.
+The player needs Ubuntu 22.04, Debian 12, Fedora 36 or newer as an AppImage, and any distribution with Flatpak as a Flatpak.
 
 **3. Get yt-dlp and Deno.**
 [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) finds the audio streams, and it needs a JavaScript runtime for the high quality ones.
-Press **Download** in the window, or run:
+Press `Ctrl+P` in the player and then **Download**, or run:
 
 ```bash
 ytmusicfs setup
@@ -52,7 +54,7 @@ ytmusicfs setup
 
 - **Where.** They go to `~/.local/share/ytmusicfs/bin`, about 140 MB. Nothing else on your computer uses them.
 - **Checked.** Each download must match the SHA-256 that its project publishes.
-- **Always new.** YouTube changes often, and an old `yt-dlp` stops working. While mounted, YTMusicFS updates its own copy once a day.
+- **Always new.** YouTube changes often, and an old `yt-dlp` stops working. While it plays or is mounted, YTMusicFS updates its own copy once a day.
 - **Your own copy also works.** Without `ytmusicfs setup`, it uses the `yt-dlp` in your `PATH`, with `deno`, `node`, `bun`, or `quickjs`. You update those yourself.
 
 ### Build it yourself
@@ -63,10 +65,10 @@ You need Rust from [rustup](https://rustup.rs) and a C compiler (`build-essentia
 git clone https://github.com/astrovm/ytmusicfs
 cd ytmusicfs
 cargo install --locked --path .        # the command
-cargo install --locked --path gui      # the window
+cargo install --locked --path gui      # the player
 ```
 
-This puts `ytmusicfs` and `ytmusicfs-gui` in `~/.cargo/bin`. The window also needs the development files of libxcb, libxkbcommon, Fontconfig and FreeType: `sudo apt install libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev libfreetype-dev` on Debian/Ubuntu.
+This puts `ytmusicfs` and `ytmusicfs-gui` in `~/.cargo/bin`. The player also needs the development files of libxcb, libxkbcommon, Fontconfig and FreeType: `sudo apt install libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev libfreetype-dev` on Debian/Ubuntu.
 
 To upgrade after pulling new changes, unmount and install again.
 
@@ -87,20 +89,60 @@ If you use the systemd service, run `ytmusicfs service install` again, because t
 
 ### Log in
 
-YTMusicFS reads cookies from your browser when you mount.
-Log in to YouTube Music in that browser before mounting.
+YTMusicFS reads the cookies of your browser.
+Log in to YouTube Music in that browser first.
+The player uses the first browser that it finds, and you can choose another one in its settings.
 
-### The window
+### The player
+
+Open **YTMusicFS** from your app menu. Press `L` to search, or `Shift+L` for your playlists, liked songs and albums.
+You can also paste links to songs, playlists and albums with `Ctrl+V`.
+
+- **Main window.** Time, spectrum or wave, volume, balance, position, shuffle and repeat.
+- **Equalizer.** Ten bands and a preamplifier, with 17 presets. You can save your own, also for a single song.
+- **Playlist.** Select, move, sort and remove songs, and open or save the list as an M3U file. It is still there the next time.
+- **Skins.** Open a classic Winamp skin (`.wsz`) with `Alt+S`, or drop it on the player. It also finds the skins of Audacious.
+- **Small or large.** `Ctrl+D` doubles the size, and `Ctrl+W` or two clicks on a title show only the title.
+
+The keys are those of Winamp:
+
+| Key | What it does |
+| --- | --- |
+| `Z` `X` `C` `V` `B` | Previous, play, pause, stop, next |
+| `Left` `Right` | 5 seconds back or forward |
+| `Up` `Down` | Volume |
+| `L` `Shift+L` | Search, library |
+| `J` | Find a song in the playlist |
+| `S` `R` | Shuffle, repeat |
+| `Alt+G` `Alt+E` | Show or hide the equalizer and the playlist |
+| `Ctrl+T` | Time that is left |
+| `Ctrl+V` | Paste links |
+| `Ctrl+Tab` | Go to the next of the three windows |
+| `Alt+F` `Alt+S` `Ctrl+P` | Menu, skins, settings |
+
+In the playlist, `Enter` plays, `Delete` removes, and `Alt+Up` and `Alt+Down` move the selected songs. In the equalizer, `1` to `0` raise a band and `Q` to `P` lower it.
+`Tab` goes through all buttons, and screen readers know their names.
+
+**What is different from Winamp**
+
+- The three windows are always attached to each other, because Wayland does not let a program place its windows.
+- The skin that comes with it is new. The original one belongs to the owners of Winamp, but you can open its file.
+- It plays only YouTube Music. There are no plug-ins, and no songs from your disk.
+- Skins do not change the pointer, and skins for Winamp 3 and later do not work.
+
+### The settings
+
+Press `Ctrl+P` in the player.
 
 - **Home** mounts and unmounts your music folder, and opens it in your file manager. Choose the browser and the folder there, and whether to mount at login.
 - **Cache** shows how much music is on your computer, deletes it, and repairs liked songs that no longer play.
 - **Logs** shows what YTMusicFS did.
 
-The mount goes on when you close the window.
+The mount goes on when you close the player.
 Everything works with the keyboard: `Tab` goes to the next control, and the arrow keys, `Page Up` and `Page Down` scroll.
 `Ctrl` with `+`, `-` and `0` changes the text size.
 
-Everything below is for the terminal. The window does the same with the same settings.
+Everything below is for the terminal. The settings of the player do the same.
 
 ### Mount
 
@@ -241,7 +283,7 @@ ytmusicfs logs --path    # print log file path
 Install and manage an optional user service.
 It uses the saved mount settings, so run one successful `ytmusicfs mount --mount-point ... --browser ...` first.
 It also keeps the `PATH` of the shell you install it from, so install it again if you move your own `yt-dlp` or JavaScript runtime.
-**Mount at login** in the window does the same.
+**Mount at login** in the settings of the player does the same.
 
 ```bash
 ytmusicfs service install
@@ -305,6 +347,7 @@ ytmusicfs service {install,uninstall,start,stop,restart,status}
 
 ## Features
 
+- **Classic player.** Plays from YouTube Music with an equalizer, a playlist, a spectrum and Winamp skins.
 - **Filesystem interface.** Access your YouTube Music library through a standard filesystem.
 - **Traditional player support.** Play songs with any audio player that can read files.
 - **Complete library access.** Browse playlists, liked songs, and albums.
@@ -366,7 +409,7 @@ The compiler is pinned in `rust-toolchain.toml`, and `rustup` installs it by its
 cargo fmt --all
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked                           # the command
-cargo test --locked --package ytmusicfs-gui   # the window; needs Xvfb and xdotool
+cargo test --locked --package ytmusicfs-gui   # the player; needs Xvfb, xdotool and PulseAudio
 ```
 
 Or run the checks in a container, which needs only `podman` and `/dev/fuse`:
@@ -379,8 +422,11 @@ scripts/check-container.sh check    # lint and coverage
 ```
 
 - **`src/`** has one file per part, and each has its tests at its end. Many of them mount a real filesystem.
-- **`gui/`** is the window. It runs the command for everything, and has no other way to the library.
-- **`gui/tests/window.rs`** uses the real window with the keyboard on a virtual screen.
+- **`gui/`** is the player and its settings. It runs the command for everything, and has no other way to the library.
+- **`gui/src/player/`** has the windows, **`gui/src/skin/`** reads skins, and **`gui/src/sound/`** decodes and plays songs.
+- **`gui/tests/window.rs`** uses the real windows on a virtual screen, and records what they play.
+- **`gui/tests/pictures/`** has pictures of the windows. After a change on purpose, `UPDATE_PICTURES=1 cargo test --package ytmusicfs-gui --lib draw` writes them again.
+- **`scripts/default-skin.py`** draws the skin that comes with the player.
 - **`tests/fake-youtube/`** is a local YouTube and a pretend `yt-dlp`. No test uses the network or an account.
 - **`tests/program.rs`** runs the installed program the way a user does.
 - **`tests/fixtures/python-cache.sql`** is a cache written by the Python version. It must keep working.
@@ -388,7 +434,7 @@ scripts/check-container.sh check    # lint and coverage
 Every line and both sides of every branch must be tested; `scripts/coverage.sh` fails otherwise.
 
 Mutation testing checks that the tests would notice a change to the code.
-CI runs it on every pull request that touches the code, on the changed lines only,
+CI runs it on every pull request that touches the code, on the changed lines only, in up to 32 parts,
 and keeps one comment listing the changes no test caught.
 Every Saturday it also runs a quarter of all the code and lists what lived in the open
 "Missed mutants" issue.
