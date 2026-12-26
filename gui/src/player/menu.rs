@@ -13,6 +13,7 @@ use super::Player;
 use super::controls::{Act, Menu, Page, Pane};
 use super::list::Order;
 use super::settings::{BarStyle, Picture, Settings, WaveStyle};
+use crate::skin::ORIGINALS;
 use crate::sound::equalizer;
 use crate::theme::Theme;
 
@@ -101,9 +102,16 @@ pub fn items(menu: Menu, settings: &Settings, skins: &[Found], song: Option<&str
                 item("Find skins on the web", Act::MoreSkins, ""),
                 item("YTMusicFS", Act::Skin(None), ""),
             ];
-            let skins = skins.iter();
-            items
-                .extend(skins.map(|skin| item(&skin.name, Act::Skin(Some(skin.path.clone())), "")));
+            let found = |skin: &Found| item(&skin.name, Act::Skin(Some(skin.path.clone())), "");
+            items.extend(ORIGINALS.iter().map(|original| {
+                let mut skins = skins.iter();
+                let here = skins.find(|skin| skin.name == original.name);
+                here.map_or_else(|| item(original.name, Act::GetSkin(original), ""), found)
+            }));
+            let others = skins
+                .iter()
+                .filter(|skin| ORIGINALS.iter().all(|original| original.name != skin.name));
+            items.extend(others.map(found));
             items
         }
         Menu::Presets => {
@@ -358,11 +366,16 @@ mod tests {
     use crate::sound::equalizer::Sliders;
     use gpui::{Modifiers, TestAppContext};
 
+    fn skins(names: &[&str]) -> Vec<Found> {
+        let skins = names.iter().map(|name| Found {
+            name: (*name).into(),
+            path: format!("/skins/{name}.wsz").into(),
+        });
+        skins.collect()
+    }
+
     fn names(menu: Menu, settings: &Settings, song: Option<&str>) -> Vec<String> {
-        let skins = [Found {
-            name: "Red".into(),
-            path: "/skins/Red".into(),
-        }];
+        let skins = skins(&["Red"]);
         let items = items(menu, settings, &skins, song).into_iter();
         items.map(|item| item.name.to_string()).collect()
     }
@@ -383,9 +396,34 @@ mod tests {
             let names = names(menu, &settings, None);
             assert_eq!((names[0].as_str(), names.len()), (first, count));
         }
-        let skins = names(Menu::Skins, &settings, None);
-        let usual = ["Open a skin file…", "Find skins on the web", "YTMusicFS"];
-        assert_eq!(skins, [&usual[..], &["Red"]].concat());
+    }
+
+    #[test]
+    fn the_original_skins_are_downloaded_once() {
+        let mut settings = Settings::default();
+        let file = |name: &str| Some(format!("/skins/{name}.wsz").into());
+        settings.skin = file("Winamp 5");
+        let found = skins(&["Blue", "Winamp 5", "Winamp 6"]);
+        let items = items(Menu::Skins, &settings, &found, None);
+        let items = items.iter();
+        let items: Vec<_> = items
+            .map(|item| (item.name.as_ref(), item.act.clone(), item.mark()))
+            .collect();
+        let get = |index: usize| Act::GetSkin(&ORIGINALS[index]);
+        assert_eq!(
+            items,
+            [
+                ("Open a skin file…", Act::OpenSkin, ""),
+                ("Find skins on the web", Act::MoreSkins, ""),
+                ("YTMusicFS", Act::Skin(None), ""),
+                ("Winamp 2", get(0), ""),
+                ("Winamp 3", get(1), ""),
+                ("Winamp 5", Act::Skin(file("Winamp 5")), "✓"),
+                ("Winamp 5.5", get(3), ""),
+                ("Blue", Act::Skin(file("Blue")), ""),
+                ("Winamp 6", Act::Skin(file("Winamp 6")), ""),
+            ]
+        );
     }
 
     #[test]

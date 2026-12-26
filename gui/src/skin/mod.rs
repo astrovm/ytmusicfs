@@ -26,6 +26,44 @@ const MOST_FILES: usize = 2000;
 
 pub const COLORS: usize = 24;
 
+/// How a version of Winamp looked at first.
+///
+/// These skins belong to the people who made them, so this program does not come with them. The
+/// [Winamp Skin Museum](https://skins.webamp.org) has them.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Original {
+    /// The version, and also the name of the file.
+    pub name: &'static str,
+    /// What the museum calls it.
+    pub id: &'static str,
+    /// The SHA-256 of the file.
+    pub checksum: &'static str,
+}
+
+/// The later ones are for the engine of Winamp 3, and these are their classic versions.
+pub const ORIGINALS: [Original; 4] = [
+    Original {
+        name: "Winamp 2",
+        id: "5e4f10275dcb1fb211d4a8b4f1bda236",
+        checksum: "0166fb878cd41de07e1cc51067525ccd3f055b94dc3c227d61124fe528788f6f",
+    },
+    Original {
+        name: "Winamp 3",
+        id: "cd251187a5e6ff54ce938d26f1f2de02",
+        checksum: "da7ac7a7acd3bf76842c86644e23c88cff74cd7fc8826563285ca7c082a01067",
+    },
+    Original {
+        name: "Winamp 5",
+        id: "b0fb83cc20af3abe264291bb17fb2a13",
+        checksum: "ad749cb68339f443537ce1167e69f9b4b6a28ba3d9690d02b6426175f8772976",
+    },
+    Original {
+        name: "Winamp 5.5",
+        id: "d6010aa35bed659bc1311820daa4b341",
+        checksum: "5a526d01240d8a4c642bda901a86726c4ede19327582b8b0be6189747542ab67",
+    },
+];
+
 /// The parts of `pledit.txt`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListStyle {

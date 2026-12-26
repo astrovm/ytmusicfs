@@ -21,7 +21,7 @@ const WINDOW: &str = env!("CARGO_BIN_EXE_ytmusicfs-gui");
 
 fn main() -> ExitCode {
     if let Ok(origin) = std::env::var(ORIGIN) {
-        return ytmusicfs::cli::main(&origin);
+        return ytmusicfs::cli::main(&origin, &origin);
     }
     let tests: [(&str, fn()); 4] = [
         ("a_window_needs_a_display", a_window_needs_a_display),

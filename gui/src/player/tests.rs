@@ -8,6 +8,7 @@ use super::*;
 use crate::backend::tests::Fake;
 use crate::skin::canvas::tests::{RED, encoded};
 use crate::skin::canvas::{Canvas, Rect};
+use crate::skin::{ORIGINALS, Skin};
 use crate::sound::deck::tests::{Shelf, hear, listen, song};
 use fake_youtube::eventually;
 use futures::FutureExt as _;
@@ -1446,6 +1447,45 @@ fn skins_are_kept(cx: &TestAppContext) {
     stage.perform(Act::Skin(None));
     assert_eq!(skin(&stage), None);
     assert!(stage.read(|player| Arc::ptr_eq(&player.skin, &Skin::usual())));
+}
+
+#[gpui::test]
+fn the_original_skins_come_from_the_museum(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings(""), cx);
+    let skin = |stage: &Stage| stage.read(|player| player.settings.skin.clone());
+    let [two, three, ..] = &ORIGINALS;
+    write_skin_file(&stage.fake.path("Red.wsz"));
+    let get = "mkdir -p \"${4%/*}\"; cp \"$here/Red.wsz\" \"$4\"";
+    let file = |stage: &Stage, name: &str| stage.fake.path(&format!("skins/{name}.wsz"));
+    stage.fake.answer("skin", get);
+    stage.perform(Act::GetSkin(two));
+    let worn = file(&stage, "Winamp 2");
+    assert_eq!(skin(&stage), Some(worn.clone()));
+    assert_eq!(stage.words(), "Skin: Winamp 2");
+    assert!(!stage.read(|player| Arc::ptr_eq(&player.skin, &Skin::usual())));
+    let call = format!("skin {} {} {}", two.id, two.checksum, worn.display());
+    assert_eq!(stage.fake.calls(), [call]);
+
+    // Another choice is newer than a slow download, and than its failure.
+    for end in ["", "; echo 'too late'; exit 1"] {
+        stage.fake.answer("skin", &format!("{get}{end}"));
+        let player = stage.player.clone();
+        stage.cx.update(|window, cx| {
+            player.update(cx, |player, cx| {
+                player.perform(Act::GetSkin(three), window, cx);
+                assert_eq!(player.words(), "Downloading the skin of Winamp 3…");
+                player.perform(Act::Skin(None), window, cx);
+            });
+        });
+        stage.settle();
+        assert!(file(&stage, "Winamp 3").exists());
+        assert_eq!(skin(&stage), None);
+        assert_eq!(stage.words(), "Downloading the skin of Winamp 3…");
+    }
+
+    stage.fake.answer("skin", "echo 'No network'; exit 1");
+    stage.perform(Act::GetSkin(three));
+    assert_eq!((skin(&stage), stage.words()), (None, "No network".into()));
 }
 
 #[gpui::test]

@@ -102,7 +102,7 @@ The player gets the songs of a playlist or album again when it has them for more
 - **Main window.** Time, spectrum or wave, volume, balance, position, shuffle and repeat.
 - **Equalizer.** Ten bands and a preamplifier, with 17 presets. You can save your own, also for a single song. After that song, the sliders go back to where they were.
 - **Playlist.** Select, move, sort and remove songs, and open or save the list as an M3U file. It is still there the next time.
-- **Skins.** Open a classic Winamp skin (`.wsz`) with `Alt+S`, or drop it on the player. It also finds the skins of Audacious.
+- **Skins.** The **Skins** menu has the original skins of Winamp 2, 3, 5 and 5.5. The first time you choose one, it downloads it from the [Winamp Skin Museum](https://skins.webamp.org/), and then it is on your computer. You can also open any classic skin (`.wsz`) with `Alt+S`, or drop it on the player. It finds the skins of Audacious too.
 - **Small or large.** `Ctrl+D` doubles the size, and `Ctrl+W` or two clicks on a title show only the title.
 
 The keys are those of Winamp:
@@ -128,9 +128,9 @@ In the playlist, `Enter` plays, `Delete` removes, and `Alt+Up` and `Alt+Down` mo
 **What is different from Winamp**
 
 - The three windows are always attached to each other, because Wayland does not let a program place its windows.
-- The skin that comes with it is new. The original one belongs to the owners of Winamp, but you can open its file.
+- The skin that comes with it is new. The original ones belong to their authors, so they do not come with it: you download them from the **Skins** menu.
 - It plays only YouTube Music. There are no plug-ins, and no songs from your disk.
-- Skins do not change the pointer, and skins for Winamp 3 and later do not work.
+- Skins do not change the pointer. The modern skins of Winamp 3 and later (`.wal`) do not work, only the classic ones.
 
 ### The settings
 

@@ -22,7 +22,7 @@ use gpui::{
 use crate::backend::Backend;
 use crate::finder::Finder;
 use crate::panel::Panel;
-use crate::skin::Skin;
+use crate::skin::{Original, Skin};
 use crate::sound::deck::{Deck, End, State, Status};
 use crate::sound::equalizer::{self, Sliders};
 use crate::sound::music::{Music, Song};
@@ -148,6 +148,8 @@ pub struct Player {
     pub list: List,
     skin: Arc<Skin>,
     skins: Vec<Found>,
+    /// The skin that is worn once it arrives.
+    wanted: Option<&'static Original>,
     status: Status,
     /// The last song that ended by itself, and how.
     ended: Option<(u64, End)>,
@@ -237,6 +239,7 @@ impl Player {
             list,
             skin: skin.unwrap_or_else(Skin::usual),
             skins: Vec::new(),
+            wanted: None,
             status: Status::default(),
             ended: None,
             next: None,
@@ -659,6 +662,7 @@ impl Player {
             Act::SaveList => self.save_list(window, cx),
             Act::OpenList => self.open_file("Open a playlist", window, cx),
             Act::OpenSkin => self.open_file("Open a skin", window, cx),
+            Act::GetSkin(original) => self.get_skin(original, cx),
             Act::Minimize => window.minimize_window(),
             Act::Quit => {
                 self.save();
@@ -751,6 +755,7 @@ impl Player {
 
     /// Changes the skin. Without a path it is the one of this app.
     fn wear(&mut self, path: Option<PathBuf>) {
+        self.wanted = None;
         match path
             .as_deref()
             .map_or_else(|| Ok(Skin::usual()), Skin::load)
@@ -762,6 +767,40 @@ impl Player {
             }
             Err(error) => self.say(error),
         }
+    }
+
+    /// Downloads a skin, and wears it if nobody chose another one meanwhile.
+    fn get_skin(&mut self, original: &'static Original, cx: &mut Context<Self>) {
+        let name = original.name;
+        self.say(format!("Downloading the skin of {name}…"));
+        self.wanted = Some(original);
+        let folder = self.services.places.skins.first().cloned();
+        let file = folder.unwrap_or_default().join(format!("{name}.wsz"));
+        let arguments = [
+            "skin".into(),
+            original.id.into(),
+            original.checksum.into(),
+            file.clone().into(),
+        ];
+        let backend = self.services.backend.clone();
+        let done = cx.background_spawn(async move { backend.run(&arguments, &drop) });
+        cx.spawn(async move |this, cx| {
+            let done = done.await;
+            this.update(cx, |this, cx| {
+                if this.wanted != Some(original) {
+                    return;
+                }
+                match done {
+                    Ok(()) => {
+                        this.say(format!("Skin: {name}"));
+                        this.wear(Some(file));
+                    }
+                    Err(error) => this.say(error),
+                }
+                cx.notify();
+            })
+        })
+        .detach();
     }
 
     /// Opens a playlist or a skin from a file.
