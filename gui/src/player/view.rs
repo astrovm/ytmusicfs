@@ -828,7 +828,7 @@ impl Player {
 }
 
 /// The name of a key with everything that is held down, such as "ctrl-shift-r".
-fn key_name(key: &Keystroke) -> String {
+pub fn key_name(key: &Keystroke) -> String {
     let modifiers = key.modifiers;
     let held = [
         (modifiers.control, "ctrl-"),

@@ -9,6 +9,7 @@ use gpui::{
 use crate::field::Field;
 use crate::frame;
 use crate::player::controls::Page;
+use crate::player::view::key_name;
 use crate::player::{Player, count, draw};
 use crate::sound::music::{Folder, Kind, Music, Song};
 use crate::theme::Theme;
@@ -200,8 +201,11 @@ impl Finder {
     }
 
     fn add(&mut self, songs: Vec<Song>, plays: bool, cx: &mut Context<Self>) {
-        let number = count(songs.len(), "song");
-        self.message = Some((format!("Added to the playlist: {number}").into(), false));
+        let message = match songs.len() {
+            0 => "There are no songs here".to_owned(),
+            number => format!("Added to the playlist: {}", count(number, "song")),
+        };
+        self.message = Some((message.into(), false));
         self.player
             .update(cx, |player, cx| player.add(songs, plays, cx));
         cx.notify();
@@ -444,10 +448,11 @@ impl Render for Finder {
             .text_color(theme.text)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let is_writing = this.field.focus_handle(cx).is_focused(window);
-                match event.keystroke.key.as_str() {
+                match key_name(&event.keystroke).as_str() {
                     "enter" if is_writing => this.submit(window, cx),
-                    "escape" => window.remove_window(),
-                    "tab" if event.keystroke.modifiers.shift => window.focus_prev(cx),
+                    "escape" | "ctrl-w" => window.remove_window(),
+                    "ctrl-q" => cx.quit(),
+                    "shift-tab" => window.focus_prev(cx),
                     "tab" => window.focus_next(cx),
                     _ => {}
                 }

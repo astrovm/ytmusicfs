@@ -631,15 +631,16 @@ impl Scene<'_> {
         if let Some(entry) = self.list.playing() {
             let row = self.list.current().unwrap_or(0) + 1;
             let time = entry.song.seconds.map(clock).unwrap_or_default();
-            let space = width - 30 - 5 - (time.len() as i32 + 1) * LETTER_WIDTH;
+            let time_width = time.len() as i32 * LETTER_WIDTH;
+            let space = width - 30 - 5 - time_width - LETTER_WIDTH;
             let mut name = format!("{row}. {}", entry.song.name());
             let count = (space / LETTER_WIDTH) as usize;
             if name.chars().count() > count {
                 name = name.chars().take(count - 1).chain(['…']).collect();
             }
             self.skin.write(canvas, &name, 5, 4, space);
-            let x = width - 30 - time.len() as i32 * LETTER_WIDTH;
-            self.skin.write(canvas, &time, x, 4, 30);
+            let x = width - 30 - time_width;
+            self.skin.write(canvas, &time, x, 4, time_width);
         }
     }
 }
@@ -679,4 +680,492 @@ fn curve(points: &[f32], step: usize) -> Vec<f32> {
         (0..count.saturating_sub(1)).flat_map(|index| (0..step).map(move |place| (index, place)));
     let line = parts.map(|(index, place)| part(index, place));
     line.chain(points.last().copied()).collect()
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::super::controls::{DRAWERS, PANES};
+    use super::*;
+    use crate::skin::canvas::tests::encoded;
+    use crate::sound::deck::tests::song;
+    use crate::sound::music::Song;
+    use image::ImageFormat;
+    use std::path::Path;
+
+    /// Compares a picture with the one that someone looked at and found good. With
+    /// `UPDATE_PICTURES=1`, it becomes the good one. Then look at it.
+    #[track_caller]
+    fn assert_picture(name: &str, picture: &Canvas) {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pictures");
+        let path = folder.join(format!("{name}.png"));
+        if std::env::var_os("UPDATE_PICTURES").is_some() {
+            std::fs::write(&path, encoded(picture, ImageFormat::Png)).unwrap();
+        }
+        let good = Canvas::decode(&std::fs::read(path).unwrap()).unwrap();
+        let is_same = good == *picture;
+        assert!(is_same, "{name}.png looks different now");
+    }
+
+    /// Puts pictures of the same width below each other.
+    fn below_each_other(pictures: &[Canvas]) -> Canvas {
+        let height = pictures.iter().map(Canvas::height).sum();
+        let mut all = Canvas::new(pictures[0].width(), height);
+        let mut top = 0;
+        for picture in pictures {
+            let whole = Rect::new(0, 0, picture.width(), picture.height());
+            all.draw(picture, whole, 0, top);
+            top += picture.height();
+        }
+        all
+    }
+
+    /// What the windows show, with everything that it needs.
+    struct Show {
+        settings: Settings,
+        status: Status,
+        list: List,
+        scene: fn(&mut Scene),
+    }
+
+    fn show() -> Show {
+        let settings = Settings {
+            is_double: Some(false),
+            ..Settings::default()
+        };
+        Show {
+            settings,
+            status: Status::default(),
+            list: List::default(),
+            scene: |_| {},
+        }
+    }
+
+    fn songs(count: usize) -> List {
+        let mut list = List::default();
+        let first = list.add((0..count).map(|index| Song {
+            seconds: (index != 1).then_some(60 + index as u64 * 1000),
+            artist: Some("Ana".into()),
+            ..song(&format!("Song {index}"))
+        }));
+        list.set_current(first);
+        list
+    }
+
+    fn playing() -> Status {
+        Status {
+            state: State::Playing,
+            seconds: 75.4,
+            kilobits: 128,
+            rate: 44_100,
+            channels: 2,
+            ..Status::default()
+        }
+    }
+
+    const BAR: Bar = Bar::at(7.6, 11.2);
+
+    impl Show {
+        fn draw_held(
+            &self,
+            pane: Pane,
+            held: Option<&(Pane, Control)>,
+            open: Option<Drawer>,
+        ) -> Canvas {
+            let bars: Vec<_> = (0..BARS)
+                .map(|index| Bar::at(index as f32 * 0.88, (index as f32).mul_add(0.7, 3.)))
+                .collect();
+            let wave: Vec<_> = (0..COLUMNS).map(|x| (x * x / 7) % 16).collect();
+            let mut scene = Scene {
+                skin: &Skin::usual(),
+                settings: &self.settings,
+                status: &self.status,
+                list: &self.list,
+                has_focus: true,
+                held,
+                open,
+                seconds: Some(self.status.seconds),
+                length: None,
+                position: 0.,
+                words: "1. Ana - Song 0 (1:00)",
+                letter: 0,
+                bars: &bars,
+                wave: &wave,
+                first_row: 0,
+            };
+            (self.scene)(&mut scene);
+            draw(pane, &scene)
+        }
+
+        fn all(&self) -> Canvas {
+            below_each_other(&PANES.map(|pane| self.draw_held(pane, None, None)))
+        }
+    }
+
+    #[test]
+    fn everything_is_still_without_music() {
+        let show = Show {
+            scene: |scene| {
+                scene.has_focus = false;
+                scene.words = "YTMusicFS: press L to find music";
+            },
+            ..show()
+        };
+        assert_picture("stopped", &show.all());
+    }
+
+    #[test]
+    fn a_song_plays() {
+        let mut show = Show {
+            status: playing(),
+            list: songs(3),
+            scene: |scene| {
+                scene.length = Some(200.);
+                scene.position = 0.377;
+                scene.letter = 30;
+                scene.words = "1. Ana - A very long name that does not fit (3:20)";
+            },
+            ..show()
+        };
+        show.settings.sliders.bands = [12., 9., 6., 0., -3., -9., -12., -1.5, 3., 7.5];
+        show.settings.sliders.preamp = 4.;
+        (show.settings.shuffles, show.settings.repeats) = (true, true);
+        (show.settings.volume, show.settings.balance) = (35, -60);
+        show.settings.counts_down = true;
+        show.settings.is_automatic = true;
+        show.settings.is_double = None;
+        show.list.select(|entry| entry.id != 2);
+        assert_picture("playing", &show.all());
+    }
+
+    #[test]
+    fn a_song_waits_or_is_paused() {
+        let mut show = Show {
+            status: Status {
+                waits: true,
+                channels: 1,
+                kilobits: 1411,
+                ..playing()
+            },
+            scene: |scene| scene.words = "1. 夜に駆ける",
+            ..show()
+        };
+        (show.settings.volume, show.settings.balance) = (100, 100);
+        (show.settings.has_equalizer, show.settings.has_list) = (false, false);
+        show.settings.is_equalizer_on = false;
+        let waiting = show.draw_held(Pane::Main, None, None);
+        show.status.state = State::Paused;
+        show.settings.picture = Picture::Nothing;
+        show.settings.volume = 0;
+        show.scene = |scene| {
+            scene.seconds = None;
+            scene.length = Some(10.);
+            scene.position = 1.;
+        };
+        let pictures = [Pane::Main, Pane::Equalizer].map(|pane| show.draw_held(pane, None, None));
+        let [paused, equalizer] = pictures;
+        let picture = below_each_other(&[waiting, paused, equalizer]);
+        assert_picture("waiting", &picture);
+    }
+
+    #[test]
+    fn the_display_has_many_styles() {
+        let mut show = Show {
+            status: playing(),
+            ..show()
+        };
+        let mut pictures = Vec::new();
+        let place = Rect::new(20, 40, 84, 22);
+        let mut look = |show: &Show| {
+            let main = show.draw_held(Pane::Main, None, None);
+            let mut picture = Canvas::new(place.width, place.height);
+            picture.draw(&main, place, 0, 0);
+            pictures.push(picture);
+        };
+        for style in [BarStyle::Normal, BarStyle::Fire, BarStyle::Line] {
+            show.settings.bars = style;
+            look(&show);
+        }
+        show.settings.has_thin_bars = true;
+        look(&show);
+        show.settings.has_peaks = false;
+        look(&show);
+        show.settings.picture = Picture::Wave;
+        for style in [WaveStyle::Lines, WaveStyle::Dots, WaveStyle::Solid] {
+            show.settings.wave = style;
+            look(&show);
+        }
+        assert_picture("display", &below_each_other(&pictures));
+    }
+
+    #[test]
+    fn small_bars_have_no_peak_and_high_ones_end_at_the_top() {
+        let settings = Settings::default();
+        let show = show();
+        let bars = [Bar::at(0., 0.9), Bar::at(0., 1.), Bar::at(16., 16.), BAR];
+        let scene = Scene {
+            skin: &Skin::usual(),
+            settings: &settings,
+            status: &show.status,
+            list: &show.list,
+            has_focus: true,
+            held: None,
+            open: None,
+            seconds: None,
+            length: None,
+            position: 0.,
+            words: "",
+            letter: 0,
+            bars: &bars,
+            wave: &[],
+            first_row: 0,
+        };
+        let mut display = Canvas::new(COLUMNS as i32, 16);
+        scene.spectrum(&mut display);
+        let look = |x: i32, y: i32, color: Option<usize>| {
+            let expected = color.map(|color| Skin::usual().colors[color]);
+            let shown = display.get(x, y).filter(|color| color[3] > 0);
+            assert_eq!(shown, expected, "{x},{y}");
+        };
+        (0..16).for_each(|y| look(0, y, None));
+        (0..16).for_each(|y| look(4, y, (y == 14).then_some(23)));
+        look(8, 0, Some(23));
+        (1..16).for_each(|y| look(8, y, Some(2 + y as usize)));
+        (0..9).for_each(|y| look(12, y, (y == 4).then_some(23)));
+        (9..16).for_each(|y| look(12, y, Some(2 + y as usize)));
+    }
+
+    #[test]
+    fn titles_are_enough_for_the_most_important_things() {
+        let mut show = Show {
+            status: playing(),
+            list: songs(3),
+            ..show()
+        };
+        show.settings.shades = [true; 3];
+        let mut pictures = vec![show.all()];
+        show.scene = |scene| {
+            scene.has_focus = false;
+            scene.length = Some(80.);
+            scene.position = 0.5;
+        };
+        show.settings.counts_down = true;
+        (show.settings.volume, show.settings.balance) = (0, 0);
+        pictures.push(show.all());
+        show.scene = |scene| {
+            scene.length = Some(80.);
+            scene.position = 1.;
+        };
+        (show.settings.volume, show.settings.balance) = (100, 100);
+        show.settings.picture = Picture::Wave;
+        show.list.set_current(Some(2));
+        pictures.push(show.all());
+        show.status.state = State::Stopped;
+        show.list = List::default();
+        let mut long = song("A title that is much longer than a small window can show at once");
+        long.seconds = Some(3661);
+        let first = show.list.add([long]);
+        show.list.set_current(first);
+        pictures.push(show.all());
+        assert_picture("titles", &below_each_other(&pictures));
+    }
+
+    /// The window with every button pressed at once.
+    fn pressed(show: &Show, pane: Pane, open: Option<Drawer>) -> Canvas {
+        let mut all = show.draw_held(pane, None, open);
+        for (control, place) in controls(pane, &show.settings, open) {
+            if [Control::Title, Control::Rows].contains(&control) {
+                continue;
+            }
+            let held = (pane, control);
+            let picture = show.draw_held(pane, Some(&held), open);
+            if matches!(held.1, Control::Button(_)) {
+                all.draw(&picture, place, place.x, place.y);
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn buttons_look_pressed_while_they_are_held() {
+        let mut show = Show {
+            status: playing(),
+            list: songs(1),
+            ..show()
+        };
+        let mut pictures: Vec<_> = PANES.map(|pane| pressed(&show, pane, None)).into();
+        show.settings.shades = [true; 3];
+        pictures.extend(PANES.map(|pane| pressed(&show, pane, None)));
+        assert_picture("pressed", &below_each_other(&pictures));
+    }
+
+    #[test]
+    fn sliders_look_different_while_they_are_held() {
+        let show = Show {
+            status: playing(),
+            list: songs(40),
+            scene: |scene| {
+                scene.length = Some(100.);
+                scene.position = 0.5;
+            },
+            ..show()
+        };
+        for (pane, slider) in [
+            (Pane::Main, Slider::Position),
+            (Pane::Main, Slider::Volume),
+            (Pane::Main, Slider::Balance),
+            (Pane::Equalizer, Slider::Band(0)),
+            (Pane::Equalizer, Slider::Band(10)),
+            (Pane::List, Slider::Scroll),
+        ] {
+            let control = Control::Slider(slider);
+            let controls = controls(pane, &show.settings, None);
+            let (_, place) = controls.iter().find(|placed| placed.0 == control).unwrap();
+            let free = show.draw_held(pane, None, None);
+            let held = show.draw_held(pane, Some(&(pane, control)), None);
+            let mut changed = 0;
+            for y in 0..free.height() {
+                for x in 0..free.width() {
+                    if free.get(x, y) != held.get(x, y) {
+                        changed += 1;
+                        assert!(place.contains((x, y)), "{slider:?} changes {x},{y}");
+                    }
+                }
+            }
+            assert!(changed > 10, "{slider:?}");
+        }
+    }
+
+    #[test]
+    fn the_buttons_of_the_playlist_open_more() {
+        let show = show();
+        let mut pictures = Vec::new();
+        for drawer in DRAWERS {
+            pictures.push(show.draw_held(Pane::List, None, Some(drawer)));
+            pictures.push(pressed(&show, Pane::List, Some(drawer)));
+        }
+        assert_picture("drawers", &below_each_other(&pictures));
+    }
+
+    #[test]
+    fn a_large_playlist_scrolls() {
+        let mut show = Show {
+            list: songs(60),
+            scene: |scene| {
+                scene.first_row = 20;
+                scene.has_focus = false;
+            },
+            ..show()
+        };
+        show.settings.columns = 3;
+        show.settings.rows = 4;
+        show.list.select(|entry| entry.id % 3 == 0);
+        let large = show.draw_held(Pane::List, None, None);
+        show.settings.columns = 2;
+        show.scene = |scene| scene.first_row = 1000;
+        let smaller = show.draw_held(Pane::List, None, None);
+        let mut both = Canvas::new(large.width(), large.height() * 2);
+        for (picture, top) in [(&large, 0), (&smaller, large.height())] {
+            let whole = Rect::new(0, 0, picture.width(), picture.height());
+            both.draw(picture, whole, 0, top);
+        }
+        both.fill(
+            Rect::new(smaller.width(), large.height(), 25, 999),
+            [0, 0, 0, 255],
+        );
+        assert_picture("playlist", &both);
+    }
+
+    #[test]
+    fn times_are_short() {
+        for (seconds, expected) in [
+            (0, "0:00"),
+            (59, "0:59"),
+            (185, "3:05"),
+            (3599, "59:59"),
+            (3600, "1:00:00"),
+            (3723, "1:02:03"),
+        ] {
+            assert_eq!(clock(seconds), expected);
+        }
+    }
+
+    #[test]
+    fn long_words_go_around() {
+        assert_eq!(visible("abc", 5, 3), "abc");
+        assert_eq!(visible("abcd", 0, 3), "abc");
+        assert_eq!(visible("abcd", 2, 3), "cd ");
+        assert_eq!(visible("abcd", 4, 3), "  *");
+        assert_eq!(visible("abcde", 10, 4), "  ab");
+        assert_eq!(visible("abcd", 11, 3), "abc");
+        assert_eq!(visible("ñandú", 1, 3), "and");
+    }
+
+    #[test]
+    fn the_time_that_is_left_never_goes_below_zero() {
+        let mut show = Show {
+            status: playing(),
+            ..show()
+        };
+        show.settings.counts_down = true;
+        let digits = |seconds, length| {
+            let settings = &show.settings;
+            let scene = Scene {
+                skin: &Skin::usual(),
+                settings,
+                status: &show.status,
+                list: &show.list,
+                has_focus: true,
+                held: None,
+                open: None,
+                seconds,
+                length,
+                position: 0.,
+                words: "",
+                letter: 0,
+                bars: &[],
+                wave: &[],
+                first_row: 0,
+            };
+            scene.digits()
+        };
+        assert_eq!(digits(Some(75.), Some(700.)), Some((true, [1, 0, 2, 5])));
+        assert_eq!(digits(Some(90.), Some(80.)), Some((true, [0, 0, 0, 0])));
+        assert_eq!(digits(Some(6001.), None), Some((false, [0, 0, 0, 1])));
+        assert_eq!(digits(None, Some(80.)), None);
+    }
+
+    #[test]
+    fn the_curve_goes_through_all_points() {
+        let points = [0.5, 1., 0., 0.25, 0.25];
+        let line = curve(&points, 12);
+        assert_eq!(line.len(), 49);
+        for (index, point) in points.into_iter().enumerate() {
+            assert!((line[index * 12] - point).abs() < 1e-6, "{index}");
+        }
+        // It bends as little as possible, which has no jumps.
+        let bends: Vec<_> = line
+            .windows(3)
+            .map(|part| part[2] - 2. * part[1] + part[0])
+            .collect();
+        let jumps = bends.windows(2).map(|part| (part[1] - part[0]).abs());
+        assert!(jumps.fold(0., f32::max) < 0.004, "{bends:?}");
+        assert!(bends[0].abs() < 0.002 && bends[46].abs() < 0.002);
+        assert_eq!(curve(&[0.5; 3], 4), [0.5; 9]);
+        assert_eq!(curve(&[1.], 4), [1.]);
+        assert!(curve(&[], 4).is_empty());
+    }
+
+    #[test]
+    fn a_slider_of_the_equalizer_has_a_level() {
+        let mut sliders = Sliders {
+            preamp: 12.,
+            ..Sliders::default()
+        };
+        sliders.bands[9] = -12.;
+        assert_eq!(
+            [0, 1, 10, 11].map(|index| level(&sliders, index)),
+            [1., 0.5, 0., 0.5]
+        );
+    }
 }

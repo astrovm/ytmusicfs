@@ -8,7 +8,7 @@ pub mod draw;
 pub mod list;
 pub mod menu;
 pub mod settings;
-mod view;
+pub mod view;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

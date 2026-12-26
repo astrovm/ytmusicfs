@@ -632,3 +632,272 @@ impl Act {
         }
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    fn single() -> Settings {
+        Settings {
+            is_double: Some(false),
+            ..Settings::default()
+        }
+    }
+
+    fn bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), gpui::size(px(width), px(height)))
+    }
+
+    #[test]
+    fn windows_are_below_each_other() {
+        let mut settings = single();
+        let shown = |settings: &Settings| places(settings).collect::<Vec<_>>();
+        assert_eq!(
+            shown(&settings),
+            [
+                (Pane::Main, bounds(0., 0., 275., 116.)),
+                (Pane::Equalizer, bounds(0., 116., 275., 116.)),
+                (Pane::List, bounds(0., 232., 275., 174.)),
+            ]
+        );
+        assert_eq!(whole(&settings), gpui::size(px(275.), px(406.)));
+        settings.has_equalizer = false;
+        settings.shades[Pane::Main as usize] = true;
+        (settings.columns, settings.rows) = (2, 0);
+        // Until someone chooses, everything is double.
+        settings.is_double = None;
+        assert_eq!(
+            shown(&settings),
+            [
+                (Pane::Main, bounds(0., 0., 550., 28.)),
+                (Pane::List, bounds(0., 28., 650., 232.)),
+            ]
+        );
+        assert_eq!(whole(&settings), gpui::size(px(650.), px(260.)));
+        settings.has_list = false;
+        settings.is_double = Some(true);
+        assert_eq!(whole(&settings), gpui::size(px(550.), px(28.)));
+    }
+
+    #[test]
+    fn a_larger_playlist_has_more_rows() {
+        let mut settings = single();
+        assert_eq!(rows(&settings), Rect::new(12, 23, 243, 110));
+        assert_eq!(row_count(&settings), 8);
+        assert_eq!(row(&settings, 2), Rect::new(12, 49, 243, 13));
+        (settings.columns, settings.rows) = (1, 0);
+        assert_eq!(rows(&settings), Rect::new(12, 23, 268, 52));
+        assert_eq!(row_count(&settings), 4);
+        settings.shades[Pane::List as usize] = true;
+        assert_eq!(row_count(&settings), 0);
+    }
+
+    /// Whether they have a pixel in common.
+    fn overlap(one: Rect, other: Rect) -> bool {
+        one.x < other.right()
+            && other.x < one.right()
+            && one.y < other.bottom()
+            && other.y < one.bottom()
+    }
+
+    #[test]
+    fn every_control_has_its_place() {
+        let mut settings = single();
+        for is_shaded in [false, true] {
+            settings.shades = [is_shaded; 3];
+            for pane in PANES {
+                let (width, height) = size(pane, &settings);
+                let mut controls = controls(pane, &settings, None);
+                let title = (Control::Title, Rect::new(0, 0, width, height));
+                assert_eq!(controls.pop(), Some(title));
+                assert!(controls.len() > 1);
+                for (index, (control, place)) in controls.iter().enumerate() {
+                    assert!(place.x >= 0 && place.right() <= width, "{control:?}");
+                    assert!(place.y >= 0 && place.bottom() <= height, "{control:?}");
+                    for (other, other_place) in &controls[index + 1..] {
+                        let shares = overlap(*place, *other_place);
+                        // The scroll buttons are over the corner that resizes.
+                        let is_corner = *other == Control::Resize;
+                        assert!(!shares || is_corner, "{control:?} is over {other:?}");
+                    }
+                    let about = describe(control, pane, &settings);
+                    let name = about.map(|about| about.name).unwrap_or_default();
+                    assert_eq!(name.is_empty(), *control == Control::Resize, "{control:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn open_drawers_are_over_everything_else() {
+        let settings = single();
+        let size = size(Pane::List, &settings);
+        for drawer in DRAWERS {
+            let controls = controls(Pane::List, &settings, Some(drawer));
+            let acts = drawer.acts();
+            for (index, act) in acts.iter().enumerate() {
+                let (control, place) = &controls[index];
+                assert_eq!(*control, Control::Button(act.clone()));
+                assert!(!act.name(Pane::List).is_empty(), "{act:?}");
+                let above = (acts.len() - 1 - index) as i32 * 18;
+                let button = drawer.place(size);
+                assert_eq!((place.x, place.y), (button.x, button.y - above));
+            }
+        }
+        assert_eq!(Drawer::Add.place(size), Rect::new(14, 144, 22, 18));
+        assert_eq!(Drawer::Files.place(size), Rect::new(231, 144, 22, 18));
+    }
+
+    #[test]
+    fn knobs_follow_values_and_the_pointer() {
+        let settings = single();
+        let place = |pane, slider| {
+            let controls = controls(pane, &settings, None);
+            let control = Control::Slider(slider);
+            controls
+                .iter()
+                .find(|placed| placed.0 == control)
+                .unwrap()
+                .1
+        };
+        for (pane, slider, way) in [
+            (Pane::Main, Slider::Position, 219),
+            (Pane::Main, Slider::Volume, 51),
+            (Pane::Main, Slider::Balance, 24),
+            (Pane::Equalizer, Slider::Band(3), 52),
+            (Pane::List, Slider::Scroll, 98),
+        ] {
+            let place = place(pane, slider);
+            assert_eq!(slider.offset(place, -1.), 0);
+            assert_eq!(slider.offset(place, 1.), way, "{slider:?}");
+            assert_eq!(slider.offset(place, 2.), way);
+            let (knob, is_upright) = slider.knob(place);
+            for offset in [0, 7, way / 2, way] {
+                let at = offset + knob / 2;
+                let spot = if is_upright {
+                    (place.x, place.y + at)
+                } else {
+                    (place.x + at, place.y)
+                };
+                let value = slider.value(place, spot);
+                assert_eq!(slider.offset(place, value), offset, "{slider:?}");
+            }
+            assert_eq!(slider.value(place, (place.x, place.y)), 0.);
+            assert_eq!(slider.value(place, (999, 999)), 1.);
+        }
+        // The small ones in the titles.
+        let shades = Settings {
+            shades: [true; 3],
+            ..single()
+        };
+        for (pane, slider, way) in [
+            (Pane::Main, Slider::Position, 14),
+            (Pane::Equalizer, Slider::Volume, 94),
+            (Pane::Equalizer, Slider::Balance, 40),
+        ] {
+            let controls = controls(pane, &shades, None);
+            let control = Control::Slider(slider);
+            let place = controls
+                .iter()
+                .find(|placed| placed.0 == control)
+                .unwrap()
+                .1;
+            assert_eq!(slider.offset(place, 1.), way, "{slider:?}");
+        }
+    }
+
+    #[test]
+    fn screen_readers_can_name_everything() {
+        let settings = single();
+        let name = |control, pane| describe(&control, pane, &settings).map(|about| about.name);
+        let button = |act, pane| name(Control::Button(act), pane).unwrap();
+        assert_eq!(button(Act::Scroll(-3), Pane::List), "Page up");
+        assert_eq!(button(Act::Scroll(3), Pane::List), "Page down");
+        assert_eq!(button(Act::Scroll(0), Pane::List), "Page down");
+        assert_eq!(button(Act::Level(12), Pane::Equalizer), "Move all bands up");
+        assert_eq!(
+            button(Act::Level(-12), Pane::Equalizer),
+            "Move all bands down"
+        );
+        assert_eq!(
+            button(Act::Level(0), Pane::Equalizer),
+            "Move all bands to the middle"
+        );
+        let equalizer = Act::Show(Pane::Equalizer);
+        assert_eq!(button(equalizer.clone(), Pane::Main), "Equalizer");
+        assert_eq!(button(equalizer, Pane::Equalizer), "Close the equalizer");
+        assert_eq!(button(Act::Show(Pane::List), Pane::Main), "Playlist");
+        assert_eq!(
+            button(Act::Show(Pane::List), Pane::List),
+            "Close the playlist"
+        );
+        assert_eq!(button(Act::Find(Page::Search), Pane::Main), "Open music");
+        assert_eq!(button(Act::Find(Page::Search), Pane::List), "Add songs");
+        assert_eq!(
+            button(Act::Find(Page::Library), Pane::List),
+            "Add from the library"
+        );
+        let slider = |slider| name(Control::Slider(slider), Pane::Main).unwrap();
+        assert_eq!(slider(Slider::Band(0)), "Preamplifier");
+        assert_eq!(slider(Slider::Band(1)), "60 Hz");
+        assert_eq!(slider(Slider::Band(5)), "1 kHz");
+        assert_eq!(slider(Slider::Band(10)), "16 kHz");
+        assert_eq!(slider(Slider::Scroll), "Scroll the playlist");
+        assert_eq!(band_name(0), "Preamp");
+        assert_eq!(PANES.map(Pane::name), ["main", "equalizer", "playlist"]);
+    }
+
+    #[test]
+    fn switches_know_whether_they_are_on() {
+        let off = Settings {
+            has_equalizer: false,
+            has_list: false,
+            is_equalizer_on: false,
+            has_peaks: false,
+            picture: Picture::Nothing,
+            bars: BarStyle::Line,
+            wave: WaveStyle::Dots,
+            skin: Some("/some.wsz".into()),
+            ..single()
+        };
+        let on = Settings {
+            shuffles: true,
+            repeats: true,
+            counts_down: true,
+            is_automatic: true,
+            has_thin_bars: true,
+            shades: [false, true, false],
+            is_double: None,
+            ..Settings::default()
+        };
+        for act in [
+            Act::Shuffle,
+            Act::Repeat,
+            Act::CountDown,
+            Act::Show(Pane::Equalizer),
+            Act::Show(Pane::List),
+            Act::Shade(Pane::Equalizer),
+            Act::DoubleSize,
+            Act::EqualizerOn,
+            Act::Automatic,
+            Act::Skin(None),
+            Act::Picture(Picture::Spectrum),
+            Act::Bars(BarStyle::Normal),
+            Act::Wave(WaveStyle::Lines),
+            Act::ThinBars,
+            Act::Peaks,
+        ] {
+            assert_eq!(act.is_on(&off), Some(false), "{act:?}");
+            assert_eq!(act.is_on(&on), Some(true), "{act:?}");
+            let about = describe(&Control::Button(act), Pane::Main, &on).unwrap();
+            assert_eq!((about.role, about.is_on), (Role::Switch, Some(true)));
+        }
+        assert_eq!(Act::Show(Pane::Main).is_on(&off), Some(true));
+        assert_eq!(Act::Shade(Pane::Main).is_on(&on), Some(false));
+        let play = describe(&Control::Button(Act::Play), Pane::Main, &on).unwrap();
+        assert_eq!((play.role, play.is_on), (Role::Button, None));
+        let slider = describe(&Control::Slider(Slider::Volume), Pane::Main, &on);
+        assert_eq!(slider.unwrap().role, Role::Slider);
+    }
+}

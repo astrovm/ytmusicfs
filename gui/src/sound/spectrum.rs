@@ -103,6 +103,19 @@ pub fn wave(frames: &[Frame], columns: usize) -> Vec<usize> {
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
+impl Bar {
+    /// A bar that does not move.
+    pub const fn at(height: f32, peak: f32) -> Self {
+        Self {
+            height,
+            peak,
+            speed: 0.,
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

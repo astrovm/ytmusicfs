@@ -409,3 +409,298 @@ fn place(letter: char) -> Option<(i32, i32)> {
 pub fn can_write(text: &str) -> bool {
     text.chars().all(|letter| place(letter).is_some())
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::canvas::tests::{BLUE, RED, encoded};
+    use super::*;
+    use image::ImageFormat::{Bmp, Png};
+    use std::io::{Cursor, Write as _};
+    use tempfile::TempDir;
+    use zip::write::SimpleFileOptions;
+
+    /// A picture with one color.
+    fn plain(color: Color, width: i32, height: i32) -> Canvas {
+        let mut canvas = Canvas::new(width, height);
+        canvas.fill(Rect::new(0, 0, width, height), color);
+        canvas
+    }
+
+    fn write_folder(files: &[(&str, &[u8])]) -> TempDir {
+        let folder = tempfile::tempdir().unwrap();
+        for (name, bytes) in files {
+            std::fs::write(folder.path().join(name), bytes).unwrap();
+        }
+        folder
+    }
+
+    fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, bytes) in files {
+            archive
+                .start_file(*name, SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(bytes).unwrap();
+        }
+        archive.finish().unwrap().into_inner()
+    }
+
+    fn error(path: &Path) -> String {
+        Skin::load(path).err().unwrap()
+    }
+
+    #[test]
+    fn a_skin_is_a_folder_or_a_zip_file() {
+        let main = encoded(&plain(RED, 275, 116), Bmp);
+        let title = encoded(&plain(BLUE, 344, 87), Png);
+        let folder = write_folder(&[
+            ("MAIN.BMP", &main),
+            ("TitleBar.png", &title),
+            ("Viscolor.TXT", b"1,2,3"),
+            ("Readme.txt", b"hello"),
+        ]);
+        let archive = folder.path().join("skin.wsz");
+        let files = [
+            ("Some Skin\\main.bmp", main.as_slice()),
+            ("Some Skin/TITLEBAR.PNG", &title),
+            // Only the first one counts.
+            ("other/main.bmp", &title),
+            ("viscolor.txt", b"1,2,3"),
+        ];
+        std::fs::write(&archive, zip(&files)).unwrap();
+        for path in [folder.path(), &archive] {
+            let skin = Skin::load(path).unwrap();
+            assert!(*skin.sheet(Sheet::Main) == plain(RED, 275, 116));
+            assert!(*skin.sheet(Sheet::Title) == plain(BLUE, 344, 87));
+            assert_eq!(skin.colors[0], rgb(1, 2, 3));
+            // Whatever is missing comes from the skin of this app.
+            let usual = Skin::usual();
+            assert!(skin.sheet(Sheet::Text) == usual.sheet(Sheet::Text));
+            assert!(!skin.has_minus);
+        }
+    }
+
+    #[test]
+    fn other_files_are_not_skins() {
+        let not_a_skin = "This is not a Winamp skin";
+        let folder = write_folder(&[("main.bmp", b"BM nonsense"), ("notes.zip", b"nonsense")]);
+        assert_eq!(error(folder.path()), not_a_skin);
+        assert_eq!(error(&folder.path().join("notes.zip")), not_a_skin);
+        let missing = error(&folder.path().join("missing.wsz"));
+        assert!(missing.starts_with("Cannot open this skin: "), "{missing}");
+        let modern = write_folder(&[("skin.xml", b"<WinampAbstractionLayer/>")]);
+        assert_eq!(
+            error(modern.path()),
+            "This skin is for Winamp 3 or later. Only classic skins work here"
+        );
+    }
+
+    #[test]
+    fn digits_can_come_with_a_minus() {
+        let main = encoded(&plain(RED, 275, 116), Bmp);
+        let digits = encoded(&plain(BLUE, 108, 13), Bmp);
+        let has_minus = |names: &[&str]| {
+            let mut files = vec![("main.bmp", main.as_slice())];
+            files.extend(names.iter().map(|name| (*name, digits.as_slice())));
+            Skin::load(write_folder(&files).path()).unwrap().has_minus
+        };
+        assert!(has_minus(&["nums_ex.bmp"]));
+        assert!(has_minus(&["nums_ex.bmp", "numbers.bmp"]));
+        assert!(!has_minus(&["numbers.bmp"]));
+        assert!(Skin::usual().has_minus);
+    }
+
+    #[test]
+    fn only_the_files_of_a_skin_are_read() {
+        for name in [
+            "main.bmp",
+            "nums_ex.png",
+            "pledit.txt",
+            "region.txt",
+            "skin.xml",
+        ] {
+            assert!(is_needed(name), "{name}");
+        }
+        for name in [
+            "main.txt",
+            "main",
+            "readme.txt",
+            "winamp.ini",
+            "close.cur",
+            "",
+        ] {
+            assert!(!is_needed(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn colors_can_have_comments_and_gaps() {
+        let text = "0,0,0, // background\n\n 24 , 33,41 // 9,9,9\nnonsense\n300,1,2,3\n1,2\n5 6 7";
+        let colors = colors(text);
+        assert_eq!(colors[0], rgb(0, 0, 0));
+        assert_eq!(colors[1], rgb(24, 33, 41));
+        assert_eq!(colors[2], rgb(1, 2, 3));
+        assert_eq!(colors[3], rgb(5, 6, 7));
+        assert_eq!(colors[4..], USUAL_COLORS[4..]);
+        let many = "7,7,7\n".repeat(30);
+        assert_eq!(super::colors(&many), [rgb(7, 7, 7); COLORS]);
+    }
+
+    #[test]
+    fn the_playlist_has_its_own_colors() {
+        let style = list_style(
+            "Normal=#111111\n[ Text ]\nNormal = #00FF01 ; green\nCURRENT=0A0B0C\nnormal=#222222\n\
+             NormalBG=#12\nSelectedBG=#zzzzzz\nFont=Tahoma\n[Other]\nNormalBG=#333333",
+        );
+        assert_eq!(
+            style,
+            ListStyle {
+                usual: rgb(0, 255, 1),
+                playing: rgb(10, 11, 12),
+                background: rgb(0, 0, 0),
+                selected: rgb(0, 0, 198),
+                font: "Tahoma".into(),
+            }
+        );
+        let usual = list_style("");
+        assert_eq!(usual.usual, rgb(0, 255, 0));
+        assert_eq!(usual.playing, rgb(255, 255, 255));
+        assert_eq!(usual.font, "Arial");
+    }
+
+    #[test]
+    fn windows_can_have_another_shape() {
+        let text = "[Normal]\nNumPoints=4, 3\nPointList=0,0 2,0 2,2 0,2  4,0 6,0 6,2\n\
+                    [Equalizer]\nNumPoints=3\nPointList=500,500, 501,500, 501,501\n\
+                    [WindowShade]\nNumPoints=\n[EqualizerWS]\nPointList=1,1";
+        let folder = write_folder(&[
+            ("main.bmp", &encoded(&plain(RED, 275, 116), Bmp)),
+            ("region.txt", text.as_bytes()),
+        ]);
+        let skin = Skin::load(folder.path()).unwrap();
+        let count = |shape| {
+            let mut canvas = plain(RED, 8, 3);
+            skin.cut(&mut canvas, shape);
+            let pixels = (0..3).flat_map(|y| (0..8).map(move |x| (x, y)));
+            pixels
+                .filter(|(x, y)| canvas.get(*x, *y) == Some(RED))
+                .count()
+        };
+        assert_eq!(count(Shape::Main), 5);
+        // This one would hide everything, and the others have no shape.
+        for shape in [Shape::Equalizer, Shape::MainShade, Shape::EqualizerShade] {
+            assert_eq!(count(shape), 24, "{shape:?}");
+        }
+    }
+
+    #[test]
+    fn letters_with_accents_look_like_those_without() {
+        for (letter, plain) in [
+            ('Á', 'a'),
+            ('ç', 'c'),
+            ('đ', 'd'),
+            ('É', 'e'),
+            ('ğ', 'g'),
+            ('í', 'i'),
+            ('Ł', 'l'),
+            ('Ñ', 'n'),
+            ('ø', 'o'),
+            ('ř', 'r'),
+            ('š', 's'),
+            ('ț', 't'),
+            ('Ú', 'u'),
+            ('ý', 'y'),
+            ('ž', 'z'),
+            ('{', '['),
+            ('>', ']'),
+            ('’', '\''),
+            ('“', '"'),
+            ('–', '-'),
+            ('¡', '!'),
+            ('¿', '?'),
+            (';', ':'),
+        ] {
+            assert_eq!(place(letter), place(plain), "{letter}");
+            assert!(place(letter).is_some(), "{letter}");
+        }
+        assert_eq!(place('a'), Some((0, 0)));
+        assert_eq!(place(' '), Some(SPACE));
+        assert_eq!(place('1'), Some((1, 1)));
+        assert_eq!(place('Å'), Some((0, 2)));
+        assert_eq!(place('夜'), None);
+        assert!(can_write("Beyoncé: ¿Halo? (2008)"));
+        assert!(!can_write("夜に駆ける"));
+    }
+
+    #[test]
+    fn text_ends_where_its_place_ends() {
+        let skin = Skin::usual();
+        let write = |text, width| {
+            let mut canvas = plain(RED, 40, LETTER_HEIGHT);
+            skin.write(&mut canvas, text, 5, 0, width);
+            let is_free = |x| (0..LETTER_HEIGHT).all(|y| canvas.get(x, y) == Some(RED));
+            (0..40).filter(|x| !is_free(*x)).collect::<Vec<_>>()
+        };
+        assert_eq!(write("ab", 30), (5..15).collect::<Vec<_>>());
+        assert_eq!(write("abcdef", 12), (5..17).collect::<Vec<_>>());
+        assert!(write("", 30).is_empty());
+        // What it cannot write is a gap.
+        assert_eq!(write("a夜", 30), (5..15).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn text_has_the_color_that_can_be_read_best() {
+        let mut text = plain(rgb(10, 10, 10), 155, 18);
+        text.set(3, 2, rgb(40, 40, 40));
+        text.set(12, 4, rgb(0, 200, 0));
+        text.set(20, 7, rgb(255, 255, 255));
+        let files = [
+            ("main.bmp", encoded(&plain(RED, 275, 116), Bmp)),
+            ("text.bmp", encoded(&text, Bmp)),
+        ];
+        let files = files
+            .each_ref()
+            .map(|(name, bytes)| (*name, bytes.as_slice()));
+        let skin = Skin::load(write_folder(&files).path()).unwrap();
+        assert_eq!(skin.text_color(), rgb(0, 200, 0));
+        let nothing = Skin::new(&Files::new(), None);
+        assert_eq!(nothing.text_color(), nothing.list.usual);
+        assert_eq!(nothing.color(sprites::GRAPH_COLORS, 0, 0), None);
+    }
+
+    /// Skins come from the internet, and nothing in them may stop the player.
+    #[test]
+    fn broken_skins_do_no_harm() {
+        let mut random = 7_u64;
+        let mut next = |end: usize| {
+            random = random.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(11);
+            (random >> 33) as usize % end
+        };
+        let text = "[normal]\nNumPoints=4,3\nPointList=0,0 2,0 2,2 0,2 -9e9,NaN inf,1\n\
+                    [text]\nNormal=#00FF00\nFont=é;=[]\n24,33,41 // x\n";
+        let main = encoded(&plain(BLUE, 30, 20), Bmp);
+        let small = zip(&[("main.bmp", &main), ("region.txt", text.as_bytes())]);
+        for source in [&small, &main, &text.as_bytes().to_vec(), &USUAL.to_vec()] {
+            for _ in 0..300 {
+                let mut broken = source.clone();
+                for _ in 0..=next(8) {
+                    let place = next(broken.len());
+                    broken[place] = next(256) as u8;
+                }
+                broken.truncate(next(broken.len()) + 1);
+                let mut files = zipped(Cursor::new(&broken)).unwrap_or_default();
+                files.insert("main.bmp".into(), broken.clone());
+                for name in ["region.txt", "pledit.txt", "viscolor.txt"] {
+                    files.insert(name.into(), broken.clone());
+                }
+                let skin = Skin::new(&files, Some(&DEFAULT));
+                let mut canvas = plain(RED, 40, 30);
+                for (shape, _) in SHAPES {
+                    skin.cut(&mut canvas, shape);
+                }
+                assert!(!canvas.is_clear());
+            }
+        }
+    }
+}
