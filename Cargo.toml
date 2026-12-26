@@ -1,5 +1,5 @@
 [workspace]
-members = ["tests/fake-youtube"]
+members = ["gui", "tests/fake-youtube"]
 # The command builds without the libraries of the window.
 default-members = ["."]
 

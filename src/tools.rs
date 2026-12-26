@@ -1,6 +1,6 @@
 //! Our own copies of `yt-dlp` and Deno, for people who do not want to install and update them.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -79,12 +79,9 @@ impl Tools {
 
     /// The folders of `PATH` after ours, so that our copies are used once they exist.
     pub fn path(&self) -> OsString {
-        let mut path = self.folder.clone().into_os_string();
-        if let Some(inherited) = std::env::var_os("PATH") {
-            path.push(":");
-            path.push(inherited);
-        }
-        path
+        let folders = [Some(self.folder.clone().into()), std::env::var_os("PATH")];
+        let folders: Vec<OsString> = folders.into_iter().flatten().collect();
+        folders.join(OsStr::new(":"))
     }
 
     /// Whether nobody looked for new versions for this long.

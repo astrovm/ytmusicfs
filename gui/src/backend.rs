@@ -1,0 +1,576 @@
+//! Runs the `ytmusicfs` command, which does all the work.
+
+use std::ffi::{OsStr, OsString};
+use std::io::{BufRead, BufReader, PipeReader, Read, Write, pipe};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+
+use serde::Deserialize;
+
+/// What `ytmusicfs repair` ends its question with.
+const QUESTION: &str = "[y/N] ";
+/// Leaves the sandbox of a Flatpak. A mount from inside it would not be visible outside.
+const LEAVE_SANDBOX: [&str; 2] = ["flatpak-spawn", "--host"];
+
+/// Everything `ytmusicfs status --json` says.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct Report {
+    pub version: String,
+    pub mount_point: Option<PathBuf>,
+    pub default_mount_point: PathBuf,
+    pub browser: Option<String>,
+    pub browsers: Vec<Browser>,
+    pub active_mount: Option<PathBuf>,
+    pub checks: Checks,
+    pub fuse_install_command: Option<String>,
+    pub service: Service,
+    pub cache: Cache,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct Browser {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct Checks {
+    pub fusermount: bool,
+    pub yt_dlp: bool,
+    pub js_runtime: bool,
+    pub cache_writable: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct Service {
+    pub available: bool,
+    pub enabled: bool,
+    pub broken: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct Cache {
+    pub files: usize,
+    pub bytes: u64,
+}
+
+/// How to start `ytmusicfs`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Backend {
+    program: PathBuf,
+    /// Comes before every program that runs outside a sandbox.
+    prefix: &'static [&'static str],
+}
+
+impl Backend {
+    /// Finds the command that belongs to this window. `window` is the window's own program, and
+    /// `flatpak_info` a file that only exists inside a Flatpak.
+    #[must_use]
+    pub fn find(window: &Path, flatpak_info: &Path) -> Self {
+        let info = std::fs::read_to_string(flatpak_info).unwrap_or_default();
+        // Where the app's files are on the computer itself.
+        let files = info.lines().find_map(|line| line.strip_prefix("app-path="));
+        files.map_or_else(
+            || Self {
+                program: window.with_file_name("ytmusicfs"),
+                prefix: &[],
+            },
+            |files| Self {
+                program: Path::new(files).join("bin/ytmusicfs"),
+                prefix: &LEAVE_SANDBOX,
+            },
+        )
+    }
+
+    fn command(&self, program: &OsStr, arguments: &[OsString]) -> Command {
+        let mut words = self.prefix.iter().map(OsStr::new).chain([program]);
+        let mut command = Command::new(words.next().unwrap_or(program));
+        command.args(words).args(arguments).stdin(Stdio::null());
+        command
+    }
+
+    fn ytmusicfs(&self, arguments: &[OsString]) -> Command {
+        self.command(self.program.as_os_str(), arguments)
+    }
+
+    /// Runs a command to its end and returns what it prints.
+    pub fn output(&self, arguments: &[&str]) -> Result<String, String> {
+        let arguments: Vec<_> = arguments.iter().map(OsString::from).collect();
+        let output = self
+            .ytmusicfs(&arguments)
+            .output()
+            .map_err(|error| self.missing(&error))?;
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        if output.status.success() {
+            return Ok(text);
+        }
+        Err(complaint(
+            &format!("{text}\n{}", String::from_utf8_lossy(&output.stderr)),
+            output.status,
+        ))
+    }
+
+    pub fn report(&self) -> Result<Report, String> {
+        let text = self.output(&["status", "--json"])?;
+        serde_json::from_str(&text)
+            .map_err(|error| format!("Could not read the status of YTMusicFS: {error}"))
+    }
+
+    /// Runs a command to its end, and tells what it prints meanwhile.
+    pub fn run(&self, arguments: &[OsString], tell: &dyn Fn(String)) -> Result<(), String> {
+        let (mut child, output) = self.start(arguments, Stdio::null())?;
+        let mut text = String::new();
+        for line in BufReader::new(output).lines().map_while(Result::ok) {
+            text.push_str(&line);
+            text.push('\n');
+            tell(message(&line).to_owned());
+        }
+        finish(&mut child, &text)
+    }
+
+    /// Looks for liked songs that no longer play. Nothing changes before the answer.
+    pub fn repair(&self) -> Result<Repair, String> {
+        let (mut child, mut output) = self.start(&["repair".into()], Stdio::piped())?;
+        let (mut text, mut part) = (Vec::new(), [0; 4096]);
+        loop {
+            // A command that fails says why when it ends.
+            let size = output.read(&mut part).unwrap_or(0);
+            text.extend_from_slice(&part[..size]);
+            if size == 0 {
+                let text = String::from_utf8_lossy(&text);
+                return finish(&mut child, &text).map(|()| Repair::Done(result(&text)));
+            }
+            if text.ends_with(QUESTION.as_bytes()) {
+                break;
+            }
+        }
+        let changes = changes(&String::from_utf8_lossy(&text));
+        Ok(Repair::Asks(Question {
+            input: child.stdin.take(),
+            child,
+            output,
+            changes,
+        }))
+    }
+
+    /// Shows a folder in the file manager.
+    pub fn open(&self, folder: &Path) -> Result<(), String> {
+        let mut command = self.command(OsStr::new("xdg-open"), &[folder.into()]);
+        let output = command.output();
+        match output {
+            Ok(output) if output.status.success() => Ok(()),
+            _ => Err(format!("Could not open {}", folder.display())),
+        }
+    }
+
+    /// Starts a command. What it prints and its complaints come out of the same pipe.
+    fn start(&self, arguments: &[OsString], input: Stdio) -> Result<(Child, PipeReader), String> {
+        let started = pipe().and_then(|(output, end)| {
+            let mut command = self.ytmusicfs(arguments);
+            command.stdin(input).stdout(end.try_clone()?).stderr(end);
+            Ok((command.spawn()?, output))
+        });
+        started.map_err(|error| self.missing(&error))
+    }
+
+    fn missing(&self, error: &std::io::Error) -> String {
+        format!("Could not start {}: {error}", self.program.display())
+    }
+}
+
+/// What came out of looking for dead liked songs.
+#[derive(Debug)]
+pub enum Repair {
+    Done(String),
+    Asks(Question),
+}
+
+/// A liked song that no longer plays, and what would replace it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub song: String,
+    pub replacement: Option<String>,
+}
+
+/// A repair that waits for an answer. Without one, nothing changes.
+#[derive(Debug)]
+pub struct Question {
+    child: Child,
+    input: Option<ChildStdin>,
+    output: PipeReader,
+    pub changes: Vec<Change>,
+}
+
+impl Question {
+    pub fn answer(mut self, yes: bool) -> Result<String, String> {
+        let answer = if yes { b"y\n" } else { b"n\n" };
+        // A command that has ended says why below.
+        let _sent = self.input.map(|mut input| input.write_all(answer));
+        let mut text = Vec::new();
+        let _size = self.output.read_to_end(&mut text);
+        let text = String::from_utf8_lossy(&text);
+        finish(&mut self.child, &text).map(|()| result(&text))
+    }
+}
+
+/// Splits a line of the log into its level and message.
+fn log_line(line: &str) -> Option<(&str, &str)> {
+    line.split_once(" - YTMusicFS - ")?.1.split_once(" - ")
+}
+
+fn message(line: &str) -> &str {
+    log_line(line).map_or(line, |(_, message)| message)
+}
+
+fn finish(child: &mut Child, text: &str) -> Result<(), String> {
+    let status = child.wait().map_err(|error| error.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(complaint(text, status))
+    }
+}
+
+/// Finds the reason in what a command printed before it failed.
+fn complaint(text: &str, status: ExitStatus) -> String {
+    let mut lines = text.lines().filter(|line| !line.is_empty()).rev();
+    let logged = lines
+        .clone()
+        .filter_map(log_line)
+        .find(|(level, _)| *level == "ERROR");
+    logged
+        .map(|(_, message)| message)
+        .or_else(|| lines.find(|line| log_line(line).is_none()))
+        .map_or_else(|| format!("YTMusicFS failed: {status}"), str::to_owned)
+}
+
+/// The summary `ytmusicfs repair` ends with.
+fn result(text: &str) -> String {
+    let mut lines = text.lines().rev();
+    let summary = lines.find_map(|line| line.split_once("Liked songs repair: "));
+    summary.map(|(_, counts)| counts.into()).unwrap_or_default()
+}
+
+/// Reads the plan that `ytmusicfs repair` asks about.
+fn changes(text: &str) -> Vec<Change> {
+    let mut changes: Vec<Change> = Vec::new();
+    for line in text.lines().filter(|line| log_line(line).is_none()) {
+        if let Some(song) = line.strip_prefix("- ") {
+            changes.push(Change {
+                song: song.rsplit('/').next().unwrap_or(song).to_owned(),
+                replacement: None,
+            });
+        } else if let Some(song) = line.strip_prefix("  like:   ")
+            && let Some(change) = changes.last_mut()
+        {
+            let title = song.split_once(" (").map_or(song, |(_, title)| title);
+            change.replacement = Some(title.strip_suffix(')').unwrap_or(title).to_owned());
+        }
+    }
+    changes
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::cell::RefCell;
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::TempDir;
+
+    /// Stands in for `ytmusicfs`. It writes down what it is asked, and answers with the script
+    /// that a test wrote for the first word.
+    pub struct Fake {
+        folder: TempDir,
+    }
+
+    impl Default for Fake {
+        fn default() -> Self {
+            let fake = Self {
+                folder: tempfile::tempdir().unwrap(),
+            };
+            fake.program(
+                "ytmusicfs",
+                "here=$(dirname \"$0\")\n\
+                 [ \"$1\" = status ] || echo \"$*\" >>\"$here/calls\"\n\
+                 [ ! -e \"$here/$1.sh\" ] || . \"$here/$1.sh\"\n",
+            );
+            fake.set_report(|_| {});
+            fake
+        }
+    }
+
+    impl Fake {
+        pub fn path(&self, name: &str) -> PathBuf {
+            self.folder.path().join(name)
+        }
+
+        pub fn program(&self, name: &str, script: &str) {
+            let path = self.path(name);
+            // Another test can start a process while this file is open for writing, and then it
+            // cannot run. A renamed file was never open under its name.
+            let new = self.path("new-program");
+            std::fs::write(&new, format!("#!/bin/sh\n{script}")).unwrap();
+            std::fs::set_permissions(&new, PermissionsExt::from_mode(0o755)).unwrap();
+            std::fs::rename(new, path).unwrap();
+        }
+
+        /// Sets what a command does.
+        pub fn answer(&self, command: &str, script: &str) {
+            std::fs::write(self.path(&format!("{command}.sh")), script).unwrap();
+        }
+
+        /// Changes the status of a computer that is ready for the first mount.
+        pub fn set_report(&self, change: impl FnOnce(&mut Value)) {
+            let mut report = json!({
+                "version": "1.2.3",
+                "mount_point": null,
+                "default_mount_point": "/home/me/Music/ytmusic",
+                "browser": null,
+                "browsers": [
+                    {"label": "Brave", "value": "brave"},
+                    {"label": "Firefox", "value": "firefox"},
+                ],
+                "active_mount": null,
+                "checks": {
+                    "fusermount": true,
+                    "yt_dlp": true,
+                    "js_runtime": true,
+                    "cache_writable": true,
+                },
+                "fuse_install_command": "sudo apt install fuse3",
+                "service": {"available": true, "enabled": false, "broken": false},
+                "cache": {"files": 0, "bytes": 0},
+            });
+            change(&mut report);
+            std::fs::write(self.path("report"), report.to_string()).unwrap();
+            self.answer("status", "cat \"$here/report\"");
+        }
+
+        pub fn backend(&self) -> Backend {
+            Backend::find(&self.path("ytmusicfs-gui"), Path::new("/missing"))
+        }
+
+        /// What the command was asked, except for the status.
+        pub fn calls(&self) -> Vec<String> {
+            let calls = std::fs::read_to_string(self.path("calls")).unwrap_or_default();
+            let _missing = std::fs::remove_file(self.path("calls"));
+            calls.lines().map(str::to_owned).collect()
+        }
+    }
+
+    impl Backend {
+        /// Puts these words before each command.
+        pub const fn with(mut self, prefix: &'static [&'static str]) -> Self {
+            self.prefix = prefix;
+            self
+        }
+    }
+
+    fn said(fake: &Fake, arguments: &[&str]) -> (Result<(), String>, Vec<String>) {
+        let lines = RefCell::new(Vec::new());
+        let arguments: Vec<_> = arguments.iter().map(OsString::from).collect();
+        let result = fake
+            .backend()
+            .run(&arguments, &|line| lines.borrow_mut().push(line));
+        (result, lines.into_inner())
+    }
+
+    #[test]
+    fn the_command_is_beside_the_window_or_outside_the_sandbox() {
+        let folder = tempfile::tempdir().unwrap();
+        let info = folder.path().join("info");
+        let window = Path::new("/opt/app/ytmusicfs-gui");
+        let backend = Backend::find(window, &info);
+        let command = backend.ytmusicfs(&["status".into()]);
+        assert_eq!(command.get_program(), "/opt/app/ytmusicfs");
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["status"]);
+
+        std::fs::write(&info, "[Instance]\narch=x86_64\napp-path=/flatpak/files\n").unwrap();
+        let backend = Backend::find(window, &info);
+        let command = backend.ytmusicfs(&["status".into()]);
+        assert_eq!(command.get_program(), "flatpak-spawn");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["--host", "/flatpak/files/bin/ytmusicfs", "status"]
+        );
+        let command = backend.command(OsStr::new("xdg-open"), &["/music".into()]);
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["--host", "xdg-open", "/music"]
+        );
+    }
+
+    #[test]
+    fn a_missing_command_is_named() {
+        let folder = tempfile::tempdir().unwrap();
+        let backend = Backend::find(&folder.path().join("gui"), Path::new("/missing"));
+        let program = folder.path().join("ytmusicfs");
+        let start = format!("Could not start {}: ", program.display());
+        for error in [
+            backend.output(&["logs"]).unwrap_err(),
+            backend.report().unwrap_err(),
+            backend.run(&["mount".into()], &drop).unwrap_err(),
+            backend.repair().unwrap_err(),
+        ] {
+            assert!(error.starts_with(&start), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_report_is_read() {
+        let fake = Fake::default();
+        fake.set_report(|report| report["cache"] = json!({"files": 3, "bytes": 9}));
+        let report = fake.backend().report().unwrap();
+        assert_eq!(report.version, "1.2.3");
+        assert_eq!(report.browsers[1].label, "Firefox");
+        assert_eq!(report.cache, Cache { files: 3, bytes: 9 });
+        fake.answer("status", "echo nonsense");
+        let error = fake.backend().report().unwrap_err();
+        assert!(
+            error.starts_with("Could not read the status of YTMusicFS: expected"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn progress_comes_without_the_date() {
+        let fake = Fake::default();
+        fake.answer(
+            "setup",
+            "echo '2026-12-25 10:00:00,000 - YTMusicFS - INFO - Reading cookies - all of them'\n\
+             echo 'Downloading deno (43 MB)' >&2\nprintf 'no end'",
+        );
+        assert_eq!(
+            said(&fake, &["setup", "now"]),
+            (
+                Ok(()),
+                vec![
+                    "Reading cookies - all of them".to_owned(),
+                    "Downloading deno (43 MB)".to_owned(),
+                    "no end".to_owned(),
+                ]
+            )
+        );
+        assert_eq!(fake.calls(), ["setup now"]);
+    }
+
+    #[test]
+    fn the_reason_of_a_failure_is_found() {
+        let log = "2026-12-25 10:00:00,000 - YTMusicFS -";
+        for (printed, reason) in [
+            // The last logged error counts, even when something follows.
+            (
+                format!("{log} ERROR - first\n{log} ERROR - Mount failed: no\n{log} INFO - bye\n"),
+                "Mount failed: no",
+            ),
+            // Without one, the last line that is not from the log.
+            (
+                format!("systemctl daemon-reload: ok\nIt is broken.\n\n{log} INFO - bye\n"),
+                "It is broken.",
+            ),
+            (
+                format!("{log} INFO - bye\n"),
+                "YTMusicFS failed: exit status: 3",
+            ),
+            (String::new(), "YTMusicFS failed: exit status: 3"),
+        ] {
+            let fake = Fake::default();
+            std::fs::write(fake.path("text"), &printed).unwrap();
+            fake.answer("mount", "cat \"$here/text\"; exit 3");
+            assert_eq!(said(&fake, &["mount"]).0, Err(reason.to_owned()));
+            assert_eq!(fake.backend().output(&["mount"]), Err(reason.to_owned()));
+            fake.answer("mount", "cat \"$here/text\" >&2; exit 3");
+            assert_eq!(fake.backend().output(&["mount"]), Err(reason.to_owned()));
+        }
+    }
+
+    #[test]
+    fn a_folder_opens_in_the_file_manager() {
+        // Runs the given script in place of xdg-open.
+        struct Case(&'static [&'static str], Result<(), String>);
+        for Case(prefix, result) in [
+            Case(&["true"], Ok(())),
+            Case(&["false"], Err("Could not open /music".to_owned())),
+            Case(&["/missing"], Err("Could not open /music".to_owned())),
+        ] {
+            let backend = Backend {
+                program: "ytmusicfs".into(),
+                prefix,
+            };
+            assert_eq!(backend.open(Path::new("/music")), result);
+        }
+    }
+
+    /// A repair with one song to replace and one to remove.
+    pub const PLAN: &str = "\
+        echo '2026-12-25 10:00:00,000 - YTMusicFS - INFO - - not a song'\n\
+        echo 'Planned liked-song account changes:'\n\
+        echo '- Old (Live)'\n\
+        echo '  unlike: dead1'\n\
+        echo '  like:   new1 (New (Live))'\n\
+        echo 'Planned removals (no replacement found):'\n\
+        echo '- /liked_songs/Artist - Gone.m4a'\n\
+        echo '  unlike: dead2'\n\
+        printf 'Apply these account changes? [y/N] '\n\
+        read -r answer\n\
+        echo \"answer: $answer\" >>\"$here/calls\"\n\
+        [ \"$answer\" = y ] || echo 'Repair cancelled. No account changes applied.'\n\
+        echo 'Liked songs repair: checked 2, repaired 1'\n";
+
+    #[test]
+    fn a_repair_asks_before_it_changes_anything() {
+        for (yes, answer) in [(true, "answer: y"), (false, "answer: n")] {
+            let fake = Fake::default();
+            fake.answer("repair", PLAN);
+            let Repair::Asks(question) = fake.backend().repair().unwrap() else {
+                panic!("no question");
+            };
+            assert_eq!(
+                question.changes,
+                [
+                    Change {
+                        song: "Old (Live)".into(),
+                        replacement: Some("New (Live)".into()),
+                    },
+                    Change {
+                        song: "Artist - Gone.m4a".into(),
+                        replacement: None,
+                    },
+                ]
+            );
+            assert_eq!(fake.calls(), ["repair"]);
+            assert_eq!(question.answer(yes).unwrap(), "checked 2, repaired 1");
+            assert_eq!(fake.calls(), [answer]);
+        }
+    }
+
+    #[test]
+    fn a_repair_can_end_without_a_question() {
+        let fake = Fake::default();
+        fake.answer("repair", "echo 'Liked songs repair: checked 0'");
+        let result = fake.backend().repair().unwrap();
+        assert!(matches!(result, Repair::Done(text) if text == "checked 0"));
+        fake.answer("repair", "echo 'not logged in'; exit 1");
+        assert_eq!(fake.backend().repair().unwrap_err(), "not logged in");
+        // It can also fail after the answer.
+        fake.answer(
+            "repair",
+            "printf 'Apply? [y/N] '; read -r answer; echo 'no connection'; exit 1",
+        );
+        let Repair::Asks(question) = fake.backend().repair().unwrap() else {
+            panic!("no question");
+        };
+        assert_eq!(question.changes, []);
+        assert_eq!(question.answer(true).unwrap_err(), "no connection");
+    }
+
+    #[test]
+    fn unknown_text_is_not_a_change() {
+        assert_eq!(changes("  like:   x (y)\nhello"), []);
+        assert_eq!(result("nothing"), "");
+        let plan = changes("- A\n  like:   id\n");
+        assert_eq!(plan[0].replacement.as_deref(), Some("id"));
+    }
+}

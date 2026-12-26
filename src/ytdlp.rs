@@ -757,8 +757,10 @@ mod tests {
         assert_eq!(stream.url, format!("{}/audio/aaaaaaaaaa1", youtube.origin));
         assert_eq!(stream.format, "141");
         let headers = [("Range", "bytes=7-"), ("User-Agent", "Player")];
+        let mut found = stream.headers;
+        found.sort();
         assert_eq!(
-            stream.headers,
+            found,
             headers.map(|(name, value)| (name.to_owned(), value.to_owned()))
         );
         assert_eq!(youtube.calls_about("aaaaaaaaaa1"), 1);

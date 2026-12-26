@@ -3,7 +3,7 @@
 # flipping a comparison or emptying a function, and runs the tests for each
 # change. A change no test notices is a missed mutant: code whose behavior
 # nothing checks.
-# Usage: scripts/mutants.sh diff BASE   mutants in the lines of src/ changed since BASE
+# Usage: scripts/mutants.sh diff BASE   mutants in the lines of both programs changed since BASE
 #        scripts/mutants.sh shard K/N   the Kth of N equal parts of every mutant
 # Exits 2 when a mutant was missed and 3 when one timed out (cargo-mutants).
 # The unchanged code is tested first: when that fails, every mutant would look caught.
@@ -23,7 +23,7 @@ output=${MUTANTS_OUTPUT:-build/mutants}
 mkdir -p "$output"
 jobs=()
 part=()
-args=(-p ytmusicfs --no-shuffle --output "$output"
+args=(-p ytmusicfs -p ytmusicfs-gui --no-shuffle --output "$output"
     --timeout "${MUTANTS_TIMEOUT:-120}")
 # A CI checkout is disposable: mutate it in place, so the restored build
 # cache serves every mutant. Each mutant then rebuilds only this package, and
@@ -41,7 +41,7 @@ case "${1:-}" in
     diff)
         base=${2:?$usage}
         diff="$output/changes.diff"
-        git diff "$(git merge-base "$base" HEAD)" HEAD -- 'src/*.rs' > "$diff"
+        git diff "$(git merge-base "$base" HEAD)" HEAD -- 'src/*.rs' 'gui/src/*.rs' > "$diff"
         if [[ ! -s $diff ]]; then
             echo 'No changes to mutate.'
             exit 0
