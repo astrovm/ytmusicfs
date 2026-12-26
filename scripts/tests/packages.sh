@@ -41,7 +41,7 @@ service_starts() {
     local expected=$1
     shift
     mkdir -p "$scratch/bin" "$scratch/home/.config/ytmusicfs"
-    ln -sf "$(command -v true)" "$scratch/bin/systemctl"
+    ln -sf "$(type -P true)" "$scratch/bin/systemctl"
     echo '{"last_mount_point": "/music", "last_browser": "firefox"}' \
         >"$scratch/home/.config/ytmusicfs/config.json"
     PATH=$scratch/bin:$PATH clean "$@" service install >/dev/null

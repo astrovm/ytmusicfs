@@ -89,6 +89,7 @@ Log in to YouTube Music in that browser before mounting.
 - **Logs** shows what YTMusicFS did.
 
 The mount goes on when you close the window.
+Everything works with the keyboard: `Tab` goes to the next control, and the arrow keys, `Page Up` and `Page Down` scroll.
 `Ctrl` with `+`, `-` and `0` changes the text size.
 
 Everything below is for the terminal. The window does the same with the same settings.
@@ -255,6 +256,7 @@ Usage: ytmusicfs mount [OPTIONS]
 Options:
   -m, --mount-point <MOUNT_POINT>  Mount point directory
   -f, --foreground                 Run in foreground
+      --log                        Write the log file also when running in foreground
   -b, --browser <BROWSER>          Browser to use for cookies (e.g., 'chrome', 'firefox', 'brave')
   -c, --cache-dir <CACHE_DIR>      Cache directory
   -d, --debug                      Enable debug logging
