@@ -118,6 +118,23 @@ impl Store {
     }
 
     pub fn set(&self, key: &str, value: impl Serialize) {
+        self.write(
+            "INSERT OR REPLACE INTO cache_entries (key, entry) VALUES (?1, ?2)",
+            key,
+            value,
+        );
+    }
+
+    /// Changes a value, unless someone has deleted it.
+    pub fn update(&self, key: &str, value: impl Serialize) {
+        self.write(
+            "UPDATE cache_entries SET entry = ?2 WHERE key = ?1",
+            key,
+            value,
+        );
+    }
+
+    fn write(&self, statement: &str, key: &str, value: impl Serialize) {
         let row = Row {
             data: value,
             time: unix_now(),
@@ -125,12 +142,7 @@ impl Store {
         };
         let written = serde_json::to_string(&row)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))
-            .and_then(|entry| {
-                lock(&self.connection).execute(
-                    "INSERT OR REPLACE INTO cache_entries (key, entry) VALUES (?1, ?2)",
-                    [short_key(key), entry],
-                )
-            });
+            .and_then(|entry| lock(&self.connection).execute(statement, [short_key(key), entry]));
         or_warn(written, "write");
     }
 
@@ -140,17 +152,24 @@ impl Store {
         or_warn(deleted, "write");
     }
 
-    pub fn clear(&self) {
-        or_warn(
-            lock(&self.connection).execute("DELETE FROM cache_entries", []),
-            "clear",
-        );
+    /// Deletes everything, and returns whether that worked. Whoever has the database open
+    /// notices it.
+    pub fn clear(&self) -> bool {
+        let deleted = lock(&self.connection).execute("DELETE FROM cache_entries", []);
+        let is_empty = deleted.is_ok();
+        or_warn(deleted, "clear");
         self.set(CLEARED, true);
+        is_empty
     }
 
-    /// When this process or another one last deleted everything, in seconds since 1970.
+    /// Changes when this process or another one deletes everything.
     pub fn cleared(&self) -> f64 {
-        self.get_old(CLEARED).map_or(0., |saved| saved.time)
+        let cleared = || self.get_old(CLEARED).map(|saved| saved.time);
+        cleared().unwrap_or_else(|| {
+            // Earlier versions delete this too, and do not say when.
+            self.set(CLEARED, true);
+            cleared().unwrap_or_default()
+        })
     }
 }
 
@@ -255,11 +274,29 @@ pub mod tests {
         assert_eq!(saved.value, json!([1, "ü"]));
         assert!((unix_now() - saved.time).abs() < 60.0);
         assert_eq!(store.get("gone"), None);
-        assert!(store.cleared() < 1.);
-        store.clear();
+        // An earlier version says nothing when it deletes everything.
+        let first = store.cleared();
+        assert!((unix_now() - first).abs() < 60.);
+        assert_eq!(store.cleared(), first);
+        std::thread::sleep(Duration::from_millis(2));
+        store.delete(CLEARED);
+        let second = store.cleared();
+        assert!(second > first);
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(store.clear());
         assert_eq!(store.get("/a_processed"), None);
         let store = Store::open(&folder.path().join("cache.db")).unwrap();
-        assert!((unix_now() - store.cleared()).abs() < 60.);
+        assert!(store.cleared() > second);
+    }
+
+    #[test]
+    fn only_a_saved_value_can_change() {
+        let (_folder, store) = open();
+        store.update("/a b", 1);
+        assert_eq!(store.get("/a b"), None);
+        store.set("/a b", 1);
+        store.update("/a b", 2);
+        assert_eq!(store.get("/a b").unwrap().value, 2);
     }
 
     #[test]
@@ -373,7 +410,8 @@ pub mod tests {
             .unwrap();
         store.set("a", 1);
         store.delete("a");
-        store.clear();
+        assert!(!store.clear());
+        assert_eq!(store.cleared(), 0.);
         assert_eq!(store.get("a"), None);
         assert!(store.scan("a").is_empty());
         std::fs::write(folder.path().join("text"), "not a database file, just text").unwrap();

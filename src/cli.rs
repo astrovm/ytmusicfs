@@ -643,31 +643,30 @@ fn cache(host: &Host, config: &Config, action: CacheAction, terminal: &mut Termi
         terminal.print(format!("Cache {name}: trigger sent to mount at {active}"))?;
         return Ok(0);
     }
-    let files = [
-        Trigger::Clear.file_name(),
-        Trigger::Refresh.file_name(),
-        "cache.db",
-        "cache.db-wal",
-        "cache.db-shm",
-    ];
-    let mut removed = 0;
-    for file in files {
-        removed += removed_one(std::fs::remove_file(folder.join(file)))?;
-    }
     for name in audio {
-        removed += removed_one(std::fs::remove_dir_all(folder.join(name)))?;
+        gone(std::fs::remove_dir_all(folder.join(name)))?;
     }
-    let from = folder.display();
-    terminal.print(format!("Cache {name}: removed {removed} files from {from}"))?;
+    for trigger in [Trigger::Clear, Trigger::Refresh] {
+        gone(std::fs::remove_file(folder.join(trigger.file_name())))?;
+    }
+    // Emptied, because the window can have it open and would go on with a deleted file.
+    let database = folder.join("cache.db");
+    let is_empty =
+        database.exists() && store::Store::open(&database).is_ok_and(|store| store.clear());
+    if !is_empty {
+        for name in ["cache.db", "cache.db-wal", "cache.db-shm"] {
+            gone(std::fs::remove_file(folder.join(name)))?;
+        }
+    }
+    terminal.print(format!("Cache {name}: done in {}", folder.display()))?;
     Ok(0)
 }
 
-/// Counts what was deleted. What did not exist does not count.
-fn removed_one(result: io::Result<()>) -> io::Result<u32> {
+/// Whoever deletes something that does not exist has nothing to do.
+fn gone(result: io::Result<()>) -> io::Result<()> {
     match result {
-        Ok(()) => Ok(1),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
-        Err(error) => Err(error),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
     }
 }
 
@@ -1493,7 +1492,8 @@ mod tests {
                 "ranges/141/a/0-1.part",
                 "mount.json",
             ] {
-                computer.write(&format!(".cache/ytmusicfs/{name}"), "x");
+                let text = "not a database file, just text";
+                computer.write(&format!(".cache/ytmusicfs/{name}"), text);
             }
         };
         let left = || {
@@ -1507,21 +1507,40 @@ mod tests {
         fill();
         assert_eq!(
             computer.print("cache refresh"),
-            format!("Cache refresh: removed 5 files from {folder}\n")
+            format!("Cache refresh: done in {folder}\n")
         );
         assert_eq!(left(), ["audio", "mount.json", "ranges"]);
         fill();
-        assert_eq!(
-            computer.print("cache clear"),
-            format!("Cache clear: removed 7 files from {folder}\n")
-        );
-        assert_eq!(left(), ["mount.json"]);
-        assert_eq!(
-            computer.print("cache clear"),
-            format!("Cache clear: removed 0 files from {folder}\n")
-        );
+        for _ in 0..2 {
+            assert_eq!(
+                computer.print("cache clear"),
+                format!("Cache clear: done in {folder}\n")
+            );
+            assert_eq!(left(), ["mount.json"]);
+        }
         std::fs::create_dir(computer.path(".cache/ytmusicfs/cache.db")).unwrap();
         assert!(computer.run("cache clear").0.is_err());
+    }
+
+    #[test]
+    fn a_window_notices_that_its_cache_was_deleted() {
+        for command in ["cache refresh", "cache clear"] {
+            let computer = Computer::new();
+            computer.write(".cache/ytmusicfs/audio/a.m4a", "x");
+            let database = computer.path(".cache/ytmusicfs/cache.db");
+            let window = store::Store::open(&database).unwrap();
+            window.set("old", 1);
+            let before = window.cleared();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            computer.print(command);
+            assert!(window.cleared() > before);
+            assert_eq!(window.get("old"), None);
+            window.set("new", 2);
+            let later = store::Store::open(&database).unwrap();
+            assert_eq!(later.get("new").unwrap().value, 2);
+            let has_audio = computer.path(".cache/ytmusicfs/audio").exists();
+            assert_eq!(has_audio, command == "cache refresh");
+        }
     }
 
     #[test]

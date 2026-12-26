@@ -197,7 +197,7 @@ pub struct Core {
     precache: Mutex<Waiting>,
     /// Dead tracks that may play again.
     dead: Mutex<Waiting>,
-    /// When what is saved was last deleted, as far as this process knows.
+    /// What the store said about when everything was deleted.
     cleared: Mutex<f64>,
 }
 
@@ -641,7 +641,7 @@ impl Core {
         let cleared = self.store.cleared();
         // Whoever asks at the same time waits.
         let mut known = lock(&self.cleared);
-        if cleared > *known {
+        if cleared != *known {
             self.audio.reload();
             self.library.reload();
             *known = cleared;
@@ -662,10 +662,11 @@ impl Core {
             }
             return false;
         }
-        self.store.clear();
         if clear {
+            // First, because others look at it again once the store is empty.
             self.audio.clear();
         }
+        self.store.clear();
         self.audio.reload();
         self.library.reload();
         info!(
@@ -998,6 +999,14 @@ pub mod tests {
             let mount = open(&self.youtube, &self.folder, quick());
             assert!(mount.apply_triggers());
             mount.stop();
+        }
+
+        /// Does what a mount of v0.2.0 does.
+        pub fn act_as_old_mount(&self) {
+            let database = rusqlite::Connection::open(self.folder.path().join("cache.db"));
+            let deleted = database.unwrap().execute("DELETE FROM cache_entries", []);
+            assert!(deleted.unwrap() > 0);
+            std::fs::remove_dir_all(self.folder.path().join("audio")).unwrap();
         }
 
         /// Starts again some time later, with what is on disk.
@@ -1627,6 +1636,44 @@ pub mod tests {
         // Someone who asks later gets another answer.
         core.check_dead("/playlists/Mix");
         eventually("the second check", || checked("a1") == 2);
+    }
+
+    #[test]
+    fn a_clear_is_noticed_when_everything_is_deleted() {
+        let setup = setup(quick());
+        let audio = setup.folder.path().join("audio");
+        std::fs::create_dir_all(&audio).unwrap();
+        for number in 0..1000 {
+            std::fs::write(audio.join(format!("n{number}.m4a")), "x").unwrap();
+            std::fs::write(audio.join(format!("n{number}.status")), "complete:141").unwrap();
+        }
+        let window = open(&setup.youtube, &setup.folder, quick());
+        let count = || (0..1000).filter(|number| window.audio.is_complete(&format!("n{number}")));
+        assert_eq!(count().count(), 1000);
+        std::thread::scope(|scope| {
+            let cleared = scope.spawn(|| setup.clear());
+            while !cleared.is_finished() {
+                window.notice_clear();
+            }
+        });
+        window.notice_clear();
+        assert_eq!(count().count(), 0);
+        window.stop();
+    }
+
+    #[test]
+    fn whoever_asks_during_a_clear_waits() {
+        let setup = setup(quick());
+        let core = &setup.core;
+        setup.trigger(Trigger::Clear);
+        setup.act_as_mount();
+        std::thread::scope(|scope| {
+            let paused = core.audio.pause();
+            let asked = [(); 2].map(|()| scope.spawn(|| core.notice_clear()));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(asked.iter().all(|asked| !asked.is_finished()));
+            drop(paused);
+        });
     }
 
     #[test]

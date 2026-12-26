@@ -648,6 +648,41 @@ mod tests {
     }
 
     #[test]
+    fn every_request_notices_what_a_mount_deleted() {
+        let mut window = window();
+        window.mix();
+        let results = fake_youtube::search(&[("s1", "Found", "One & Two", 75)]);
+        let youtube = &window.setup.youtube;
+        youtube.set_answers("search", vec![Answer::Json(results)]);
+        for request in [
+            json!({"do": "folders", "new": false}),
+            json!({"do": "songs", "folder": "/playlists/Mix"}),
+            json!({"do": "search", "text": "words"}),
+            json!({"do": "link", "link": "https://youtu.be/aaaaaaaaaaa"}),
+            json!({"do": "open", "song": "a1"}),
+            json!({"do": "prepare", "song": "a1"}),
+        ] {
+            for is_old in [false, true] {
+                let core = &window.setup.core;
+                core.library.mark_unavailable("a3", "/x", "gone");
+                assert!(core.library.unavailable("a3").is_some());
+                assert!(core.download("a2", ""));
+                if is_old {
+                    window.setup.act_as_old_mount();
+                } else {
+                    window.setup.trigger(Trigger::Clear);
+                    window.setup.act_as_mount();
+                }
+                window.ask(request.clone());
+                let core = &window.setup.core;
+                assert!(core.library.unavailable("a3").is_none(), "{request}");
+                assert!(!window.setup.is_downloaded("a2"), "{request}");
+            }
+        }
+        window.close();
+    }
+
+    #[test]
     fn a_song_that_was_dead_gets_another_chance() {
         let mut window = window();
         let library = &window.setup.core.library;

@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -89,7 +89,7 @@ struct Download {
 
 /// A whole track on disk. Other processes wait while its file is open.
 struct Finished {
-    _file: File,
+    file: File,
     format: String,
     size: u64,
 }
@@ -170,7 +170,8 @@ impl AudioCache {
             };
             // The size can also be about another format, in which someone streamed it.
             let is_shorter = sizes.get(&id).is_some_and(|size| audio.len() < *size);
-            if is_shorter && !File::open(&path).is_ok_and(|file| is_whole(&file)) {
+            if is_shorter && !File::open(&path).is_ok_and(|audio| check_end(&audio, &file, &format))
+            {
                 // Its end never reached the disk, for example because the power went out.
                 warn!("The cached audio of {id} is cut off");
                 continue;
@@ -508,11 +509,10 @@ impl AudioCache {
         }
         state.downloads.remove(id);
         state.pieces.remove(id);
-        let Finished {
-            _file,
-            format,
-            size,
-        } = result?;
+        let Finished { file, format, size } = result?;
+        if is_deleted(&file) {
+            return Err(FetchError::Stopped);
+        }
         std::fs::write(self.status_file(id), format!("complete:{format}"))?;
         self.finish(state, id, format, size);
         info!("Downloaded {id} ({size} bytes)");
@@ -555,12 +555,11 @@ impl AudioCache {
             .read(true)
             .open(&path)?;
         self.wait_for_others(&file, id, number)?;
+        if is_deleted(&file) {
+            return Err(FetchError::Stopped);
+        }
         if let Some((format, size)) = self.finished(&file, id) {
-            return Ok(Finished {
-                _file: file,
-                format,
-                size,
-            });
+            return Ok(Finished { file, format, size });
         }
         let status = format!("downloading:{}", stream.format);
         let ours =
@@ -585,7 +584,7 @@ impl AudioCache {
         }
         self.retry(id, || {
             let total = self.download_rest(id, stream, &file, &mut written, number)?;
-            if total.is_some_and(|total| total != written) || !is_audio(&file) {
+            if total.is_some_and(|total| total != written) || !is_whole(&file) {
                 // Continuing would only add to the bad bytes.
                 file.set_len(0)?;
                 written = 0;
@@ -596,7 +595,7 @@ impl AudioCache {
             Ok(())
         })?;
         Ok(Finished {
-            _file: file,
+            file,
             format: stream.format.clone(),
             size: written,
         })
@@ -680,6 +679,12 @@ fn is_locked(file: &File) -> bool {
     matches!(file.try_lock(), Err(TryLockError::WouldBlock))
 }
 
+/// Whether another process has deleted a file that is open here. Its name can belong to a new
+/// one.
+fn is_deleted(file: &File) -> bool {
+    file.metadata().is_ok_and(|file| file.nlink() == 0)
+}
+
 /// Reads a status file. `None` means that nothing is known about the audio beside it.
 fn read_status(path: &Path) -> Option<(Status, String)> {
     let text = std::fs::read_to_string(path).ok()?;
@@ -690,6 +695,18 @@ fn read_status(path: &Path) -> Option<(Status, String)> {
         _ => return None,
     };
     Some((status, format.to_owned()))
+}
+
+/// Whether a track that should be finished has its end. If not, its status says so from now on,
+/// because the size that shows it can be deleted.
+fn check_end(audio: &File, status: &Path, format: &str) -> bool {
+    // Before the file is read, so that nobody changes it afterwards.
+    let is_free = !is_locked(audio);
+    let is_whole = is_whole(audio);
+    if is_free && !is_whole {
+        let _noted = std::fs::write(status, format!("downloading:{format}"));
+    }
+    is_whole
 }
 
 fn size_key(id: &str) -> String {
@@ -788,6 +805,13 @@ mod tests {
         youtube: YouTube,
         folder: TempDir,
         cache: Arc<AudioCache>,
+    }
+
+    impl AudioCache {
+        /// Lets everybody wait who asks for something.
+        pub fn pause(&self) -> impl Sized + '_ {
+            lock(&self.state)
+        }
     }
 
     fn open(folder: &TempDir) -> Arc<AudioCache> {
@@ -1412,6 +1436,69 @@ mod tests {
     }
 
     #[test]
+    fn a_download_into_a_deleted_file_is_not_a_finished_track() {
+        let setup = setup();
+        let second = open(&setup.folder);
+        let (_, first) = start(&setup);
+        let (cache, stream) = (Arc::clone(&second), setup.stream("141"));
+        let waiting = std::thread::spawn(move || cache.download("a", &stream));
+        eventually("the second download", || second.is_downloading("a"));
+        // Another process clears the cache, and starts with this track again.
+        open(&setup.folder).clear();
+        setup.write("audio/a.m4a", &audio(5000, 2)[..3000]);
+        setup.write("audio/a.status", b"downloading:140");
+        setup.youtube.hold_audio(None);
+        for download in [first, waiting] {
+            assert_eq!(download.join().unwrap(), Err(FetchError::Stopped));
+        }
+        assert_eq!(setup.ranges().len(), 2);
+        let status = std::fs::read_to_string(setup.path("audio/a.status")).unwrap();
+        assert_eq!(status, "downloading:140");
+        for cache in [&setup.cache, &second, &open(&setup.folder)] {
+            assert!(!cache.is_complete("a") && !cache.is_downloading("a"));
+        }
+    }
+
+    #[test]
+    fn a_download_that_another_one_wrote_into_starts_over() {
+        let setup = setup();
+        let (data, download) = start(&setup);
+        // Earlier versions do not notice that someone else is at it.
+        let other = File::create(setup.path("audio/a.m4a")).unwrap();
+        other.write_all_at(&audio(4000, 2), 0).unwrap();
+        setup.youtube.hold_audio(None);
+        download.join().unwrap().unwrap();
+        setup.has(&data, "141");
+    }
+
+    #[test]
+    fn a_track_without_its_end_stays_unfinished() {
+        let setup = setup();
+        let data = audio(5000, 1);
+        setup.write("audio/a.m4a", &data[..3000]);
+        setup.write("audio/a.status", b"complete:141");
+        setup.cache.store.set("filesize:a", 5000);
+        let status = || std::fs::read_to_string(setup.path("audio/a.status")).unwrap();
+        // Another process can be about to change it.
+        let other = File::open(setup.path("audio/a.m4a")).unwrap();
+        assert!(!is_locked(&other));
+        assert!(!open(&setup.folder).is_complete("a"));
+        assert_eq!(status(), "complete:141");
+        drop(other);
+        assert!(!open(&setup.folder).is_complete("a"));
+        assert_eq!(status(), "downloading:141");
+        // A refresh forgets how large it is.
+        setup.cache.store.clear();
+        let cache = open(&setup.folder);
+        assert!(!cache.is_complete("a"));
+        setup.serve(vec![Answer::Audio(data.clone())]);
+        cache.download("a", &setup.stream("141")).unwrap();
+        assert_eq!(setup.ranges(), ["bytes=3000-10488759"]);
+        setup.cache.reload();
+        setup.has(&data, "141");
+    }
+
+    #[test]
     fn stopping_ends_downloads() {
         let setup = setup();
         setup.serve(vec![Answer::Audio(audio(5000, 1))]);
@@ -1589,6 +1676,7 @@ mod tests {
             (b"\0\0\0\x0amoofa", false),
             (b"\0\0\0\x0amoofabc", false),
             // Not enough for a box.
+            (b"\0\0\0\x04\0\0\0\x08free", false),
             (b"\0\0\0\x07free", false),
             (b"\0\0\0\x07fre", false),
             (b"\0\0\0\x01mdat\0\0\0", false),
