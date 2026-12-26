@@ -3,6 +3,8 @@
 use gpui::{
     App, KeyBinding, Keystroke, Menu, MenuItem, Modifiers, SharedString, WindowHandle, actions,
 };
+use objc2::MainThreadMarker;
+use objc2_app_kit::{NSApplication, NSWindowStyleMask};
 
 use crate::panel::{CONTEXT, Close, LargerText, Quit, SmallerText, UsualText};
 use crate::player::Player;
@@ -42,7 +44,29 @@ pub fn keys(keys: &'static str) -> SharedString {
     keys.replace("Alt+", "⌥").into()
 }
 
-pub fn show_menu(window: WindowHandle<Player>, cx: &mut App) {
+pub fn adapt(player: WindowHandle<Player>, cx: &mut App) {
+    remove_frame();
+    show_menu(player, cx);
+    // It can be started in a terminal.
+    cx.activate(true);
+}
+
+/// The skin is the whole window, and round corners would cut those of the skin.
+fn remove_frame() {
+    let Some(main) = MainThreadMarker::new() else {
+        return;
+    };
+    // The player is the first window.
+    for window in NSApplication::sharedApplication(main).windows() {
+        let keyboard = window.firstResponder();
+        window.setStyleMask(NSWindowStyleMask::Borderless | NSWindowStyleMask::Miniaturizable);
+        // It had to give both away.
+        window.makeKeyWindow();
+        window.makeFirstResponder(keyboard.as_deref());
+    }
+}
+
+fn show_menu(window: WindowHandle<Player>, cx: &mut App) {
     let act = move |act: &Act, cx: &mut App| {
         let act = act.clone();
         // The player can be closed already.

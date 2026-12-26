@@ -1841,6 +1841,35 @@ fn menus_follow_the_pointer_and_the_keyboard(cx: &TestAppContext) {
 }
 
 #[gpui::test]
+fn a_menu_gives_the_keyboard_back(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    let activate = |cx: &mut VisualTestContext| {
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+    };
+    let is_active = |cx: &mut VisualTestContext| cx.update(|window, _| window.is_window_active());
+    activate(stage.cx);
+    stage.keys("alt-f");
+    // On a Mac, a click makes the menu the active window.
+    let menu = stage.other();
+    let item = menu.debug_bounds("Options…").unwrap();
+    activate(menu);
+    assert!(!is_active(menu));
+    menu.simulate_click(item.center(), Modifiers::none());
+    stage.settle();
+    assert!(is_active(stage.cx));
+    let kind = stage.read(|player| player.menu.as_ref().map(|menu| menu.kind));
+    assert_eq!(kind, Some(Menu::Options));
+
+    // The user can go to another program before the player has it back.
+    let menu = stage.other();
+    menu.update(|window, _| window.activate_window());
+    menu.deactivate_window();
+    stage.settle();
+    assert_eq!(stage.others().len(), 0);
+}
+
+#[gpui::test]
 fn a_menu_can_be_too_late(cx: &TestAppContext) {
     let mut stage = Stage::new(&settings("a"), cx);
     let place = Bounds::default();

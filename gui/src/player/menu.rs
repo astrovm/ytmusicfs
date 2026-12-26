@@ -254,7 +254,9 @@ impl Open {
         };
         let open = move |options, cx: &mut AsyncApp| {
             let view = view.clone();
-            cx.update(|cx| cx.open_window(options, |_, cx| cx.new(|_| view)))
+            cx.update(|cx| {
+                cx.open_window(options, |window, cx| cx.new(|cx| view.watch(window, cx)))
+            })
         };
         cx.spawn(async move |cx| {
             let origin = Point::default();
@@ -305,6 +307,23 @@ pub struct View {
     player: WeakEntity<Player>,
     window: AnyWindowHandle,
     scroll: ScrollHandle,
+}
+
+impl View {
+    /// Gives the keyboard back to the player when a click brought it here.
+    fn watch(self, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe_window_activation(window, |view, window, cx| {
+            let player = view.window;
+            // The player can be closed already.
+            if window.is_window_active() {
+                let _gone = player.update(cx, |_, window, _| window.activate_window());
+            } else {
+                let _gone = view.player.update(cx, |_, cx| Player::leave(player, cx));
+            }
+        })
+        .detach();
+        self
+    }
 }
 
 impl Render for View {

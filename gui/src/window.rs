@@ -58,6 +58,11 @@ fn player_options(settings: &Settings, screen: Bounds<Pixels>) -> WindowOptions 
         window_min_size: None,
         window_decorations: Some(WindowDecorations::Client),
         window_background: WindowBackgroundAppearance::Transparent,
+        titlebar: Some(TitlebarOptions {
+            title: Some("YTMusicFS".into()),
+            appears_transparent: true,
+            ..TitlebarOptions::default()
+        }),
         ..options("YTMusicFS", controls::whole(settings), screen)
     }
 }
@@ -111,7 +116,7 @@ async fn open(cx: &mut AsyncApp, services: Services) -> anyhow::Result<WindowHan
     let display = WindowingRequest::Windowed(GraphicalEnvironment::detect());
     cx.update(|cx| cx.request_windowing(display)).await?;
     let window = cx.update(|cx| open_player(services, cx)).await?;
-    cx.update(|cx| desktop::show_menu(window, cx));
+    cx.update(|cx| desktop::adapt(window, cx));
     Ok(window)
 }
 

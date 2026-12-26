@@ -26,4 +26,4 @@ pub const fn keys(keys: &'static str) -> SharedString {
 }
 
 /// Fills the menu bar of the desktop, which only a Mac has.
-pub const fn show_menu(_: WindowHandle<Player>, _: &mut App) {}
+pub const fn adapt(_: WindowHandle<Player>, _: &mut App) {}

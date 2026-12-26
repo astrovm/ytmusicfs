@@ -16,8 +16,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AppContext as _, Bounds, ClipboardItem, Context, FocusHandle, PathPromptOptions, Pixels, Point,
-    Size, Task, Window, WindowHandle,
+    AnyWindowHandle, AppContext as _, Bounds, ClipboardItem, Context, FocusHandle,
+    PathPromptOptions, Pixels, Point, Size, Task, Window, WindowHandle,
 };
 use tempfile::NamedTempFile;
 
@@ -246,9 +246,9 @@ impl Player {
             .and_then(|path| Skin::load(path).ok());
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        cx.observe_window_activation(window, |this, window, cx| {
+        cx.observe_window_activation(window, |_, window, cx| {
             if !window.is_window_active() {
-                this.close_menu(cx);
+                Self::leave(window.window_handle(), cx);
             }
             cx.notify();
         })
@@ -1080,6 +1080,25 @@ impl Player {
         window
             .map_err(|error| self.say(format!("Cannot open the window: {error}")))
             .ok()
+    }
+
+    /// The menu closes when the user goes to another program. On a Mac, a click gives the
+    /// keyboard to the menu for a moment, which can be known only after the player lost it.
+    fn leave(player: AnyWindowHandle, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            this.update(cx, |this, cx| {
+                let menu = this.menu.as_ref().and_then(|menu| menu.window);
+                let windows = [Some(player), menu.map(Into::into)];
+                let is_here = windows.into_iter().flatten().any(|window| {
+                    let is_active = window.update(cx, |_, window, _| window.is_window_active());
+                    is_active.unwrap_or_default()
+                });
+                if !is_here {
+                    this.close_menu(cx);
+                }
+            })
+        })
+        .detach();
     }
 
     fn close_menu(&mut self, cx: &mut Context<Self>) {
