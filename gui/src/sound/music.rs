@@ -84,7 +84,8 @@ struct Waiting {
 struct Inner {
     backend: Backend,
     service: Mutex<Option<Arc<Service>>>,
-    last: AtomicU64,
+    /// The number of the next request.
+    next: AtomicU64,
 }
 
 /// Starts the command when it is needed, and again after it ended.
@@ -97,7 +98,7 @@ impl Music {
         Self(Arc::new(Inner {
             backend,
             service: Mutex::default(),
-            last: AtomicU64::new(0),
+            next: AtomicU64::new(1),
         }))
     }
 
@@ -122,7 +123,7 @@ impl Music {
     }
 
     fn number(&self) -> u64 {
-        self.0.last.fetch_add(1, Ordering::Relaxed) + 1
+        self.0.next.fetch_add(1, Ordering::Relaxed)
     }
 
     fn ask(&self, request: Value) -> Result<(Value, Vec<u8>), String> {

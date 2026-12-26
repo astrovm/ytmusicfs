@@ -58,17 +58,21 @@ impl Shown {
     fn update(&mut self, canvas: Canvas, scale: f32, window: &mut Window) -> Arc<RenderImage> {
         let width = (canvas.width() as f32 * scale).round() as u32;
         let height = (canvas.height() as f32 * scale).round() as u32;
-        let image = self.image.take().filter(|image| {
+        let is_same = |image: &RenderImage| {
             let old = image.size(0);
-            let is_same = (old.width.0 as u32, old.height.0 as u32) == (width, height)
-                && self.canvas.as_ref() == Some(&canvas);
-            if !is_same {
-                // Only fails for images that are not there.
-                let _missing = window.drop_image(Arc::clone(image));
+            (old.width.0 as u32, old.height.0 as u32) == (width, height)
+                && self.canvas.as_ref() == Some(&canvas)
+        };
+        let image = match self.image.take() {
+            Some(image) if is_same(&image) => image,
+            old => {
+                if let Some(old) = old {
+                    // Only fails for images that are not there.
+                    let _missing = window.drop_image(old);
+                }
+                canvas.render(width, height)
             }
-            is_same
-        });
-        let image = image.unwrap_or_else(|| canvas.render(width, height));
+        };
         self.canvas = Some(canvas);
         self.image = Some(Arc::clone(&image));
         image
@@ -116,10 +120,11 @@ impl Player {
 
     /// The pixel of a window at this position, which can be outside of it.
     fn pixel(&self, pane: Pane, position: Point<Pixels>) -> (i32, i32) {
-        let corner = self.area(pane, Rect::default()).origin;
+        // All of them are on the left side.
+        let top = self.area(pane, Rect::default()).top();
         let pixel =
             |length: Pixels| (f32::from(length) / controls::zoom(&self.settings)).floor() as i32;
-        (pixel(position.x - corner.x), pixel(position.y - corner.y))
+        (pixel(position.x), pixel(position.y - top))
     }
 
     /// The button of the pointer goes down.
@@ -732,8 +737,13 @@ impl Player {
             .text_size(letters)
             .line_height(area.size.height)
             .text_color(hsla(text.color))
-            .when(!text.is_time, Styled::text_ellipsis)
-            .when(text.is_time, Styled::text_right)
+            .map(|line| {
+                if text.is_time {
+                    line.text_right()
+                } else {
+                    line.text_ellipsis()
+                }
+            })
             .child(text.words)
     }
 
