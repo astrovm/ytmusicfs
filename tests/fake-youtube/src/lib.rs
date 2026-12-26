@@ -8,6 +8,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -73,8 +74,29 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// How long a test waits for something before it fails.
 const PATIENCE: Duration = Duration::from_secs(20);
 
-/// Links a script, because a copy could not run while another test starts a program: the
-/// kernel calls it "Text file busy".
+/// Writes a program that is this shell script.
+///
+/// Another process does it. A program that another test starts gets a copy of every file that is
+/// open for writing here, and as long as it has one the kernel does not run that file: "Text
+/// file busy".
+pub fn write_program(path: &Path, script: &str) {
+    let mut shell = Command::new("sh")
+        .args([
+            "-c",
+            "rm -f \"$1\" && cat >\"$1\" && chmod 755 \"$1\"",
+            "sh",
+        ])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = shell.stdin.take().unwrap();
+    write!(input, "#!/bin/sh\n{script}\n").unwrap();
+    drop(input);
+    assert!(shell.wait().unwrap().success());
+}
+
+/// Links a script, which is never open for writing. See [`write_program`].
 fn link(folder: &Path, name: &str, script: &str) {
     let script = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src")

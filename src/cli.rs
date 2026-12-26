@@ -933,7 +933,6 @@ mod tests {
     use super::*;
     use crate::fs::tests::quick;
     use fake_youtube::{Answer, YouTube, playlist, search};
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
     use tempfile::TempDir;
 
@@ -1255,10 +1254,8 @@ mod tests {
         let copy = computer.path(".local/share/ytmusicfs/bin/yt-dlp");
         let fails = |computer: &Computer| computer.error("mount -f -m music -b brave");
         let install_old = || {
-            let _missing = std::fs::remove_file(&copy);
             std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
-            std::fs::write(&copy, "#!/bin/sh\necho ERROR: too old >&2\nexit 1\n").unwrap();
-            std::fs::set_permissions(&copy, PermissionsExt::from_mode(0o755)).unwrap();
+            fake_youtube::write_program(&copy, "echo ERROR: too old >&2; exit 1");
         };
         install_old();
         let old = "Mount failed: Failed to read cookies from brave: too old";
@@ -1930,7 +1927,7 @@ mod tests {
             computer.youtube.add_program(name);
         }
         std::fs::remove_file(computer.youtube.ytdlp()).unwrap();
-        std::fs::create_dir_all(computer.path(".config/vivaldi")).unwrap();
+        computer.write(".config/vivaldi/Local State", "{}");
         computer.print("config set browser vivaldi");
         computer.print("config set mount-point music");
         computer.set_mounted("music");

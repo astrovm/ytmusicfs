@@ -123,7 +123,9 @@ impl User {
         let command = user.program("ytmusicfs");
         fs::write(&command, script).unwrap();
         fs::set_permissions(&command, PermissionsExt::from_mode(0o755)).unwrap();
-        fs::create_dir_all(user.path(".config/BraveSoftware/Brave-Browser")).unwrap();
+        let browser = user.path(".config/BraveSoftware/Brave-Browser");
+        fs::create_dir_all(&browser).unwrap();
+        fs::write(browser.join("Local State"), "{}").unwrap();
         user
     }
 

@@ -815,7 +815,6 @@ pub mod tests {
     use crate::store::tests::{DAY, age};
     use crate::tools;
     use fake_youtube::{Answer, YouTube, audio, eventually, search};
-    use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
     const LONG: Duration = Duration::from_secs(20);
@@ -1083,11 +1082,7 @@ pub mod tests {
     fn yt_dlp_finds_our_copy_of_deno() {
         let youtube = YouTube::new();
         let folder = tempfile::tempdir().unwrap();
-        let script = "#!/bin/sh\necho \"ERROR: $PATH\" >&2\nexit 1\n";
-        // It is a link to the script that every test uses.
-        std::fs::remove_file(youtube.ytdlp()).unwrap();
-        std::fs::write(youtube.ytdlp(), script).unwrap();
-        std::fs::set_permissions(youtube.ytdlp(), PermissionsExt::from_mode(0o755)).unwrap();
+        fake_youtube::write_program(&youtube.ytdlp(), "echo \"ERROR: $PATH\" >&2; exit 1");
         let core = open(&youtube, &folder, quick());
         let error = format!("{:#}", core.load().unwrap_err());
         let ours = core.settings.tools.folder.display();

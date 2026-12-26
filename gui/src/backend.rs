@@ -300,7 +300,6 @@ pub mod tests {
     use super::*;
     use serde_json::{Value, json};
     use std::cell::RefCell;
-    use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
     /// Stands in for `ytmusicfs`. It writes down what it is asked, and answers with the script
@@ -331,13 +330,7 @@ pub mod tests {
         }
 
         pub fn program(&self, name: &str, script: &str) {
-            let path = self.path(name);
-            // Another test can start a process while this file is open for writing, and then it
-            // cannot run. A renamed file was never open under its name.
-            let new = self.path("new-program");
-            std::fs::write(&new, format!("#!/bin/sh\n{script}")).unwrap();
-            std::fs::set_permissions(&new, PermissionsExt::from_mode(0o755)).unwrap();
-            std::fs::rename(new, path).unwrap();
+            fake_youtube::write_program(&self.path(name), script);
         }
 
         /// Sets what a command does.
