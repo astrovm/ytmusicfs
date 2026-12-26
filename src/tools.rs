@@ -118,7 +118,7 @@ impl Tools {
             .with_context(|| format!("There is no yt-dlp for this computer ({})", self.arch))?;
         std::fs::create_dir_all(&self.folder)
             .with_context(|| format!("Failed to create {}", self.folder.display()))?;
-        self.delete_leftovers(&tools)?;
+        self.delete_leftovers(&tools);
         for tool in &tools {
             self.update_one(tool, wanted, report)
                 .with_context(|| format!("Failed to download {}", tool.name))?;
@@ -192,12 +192,13 @@ impl Tools {
         (self.folder.join(tool.name), file.into())
     }
 
-    /// Deletes replaced versions, and downloads that were interrupted.
-    fn delete_leftovers(&self, tools: &[Tool]) -> io::Result<()> {
+    /// Deletes replaced versions, and downloads that were interrupted. Another update can do the
+    /// same right now, so what is already gone is no problem.
+    fn delete_leftovers(&self, tools: &[Tool]) {
         let links = tools.iter().map(|tool| self.folder.join(tool.name));
         let current: Vec<_> = links.flat_map(std::fs::read_link).collect();
-        for file in std::fs::read_dir(&self.folder)? {
-            let file = file?;
+        let files = std::fs::read_dir(&self.folder).into_iter().flatten();
+        for file in files.flatten() {
             let name = file.file_name().to_string_lossy().into_owned();
             // People can put other things here, such as `yt-dlp-plugins`.
             let is_ours = name.starts_with(".tmp")
@@ -206,14 +207,14 @@ impl Tools {
                     let checksum = rest.and_then(|rest| rest.strip_prefix('-'));
                     checksum.is_some_and(|checksum| checksum.len() == CHECKSUM_LENGTH)
                 });
-            let metadata = file.metadata()?;
-            let age = metadata.modified()?.elapsed().unwrap_or_default();
-            let is_needed = current.contains(&name.into()) || is_within(age, LEFTOVER);
-            if is_ours && !metadata.is_dir() && !is_needed {
-                std::fs::remove_file(file.path())?;
+            let changed = file.metadata().and_then(|file| file.modified());
+            let age = changed.map(|time| time.elapsed().unwrap_or_default());
+            let is_old = age.is_ok_and(|age| !is_within(age, LEFTOVER));
+            if is_ours && is_old && !current.contains(&name.into()) {
+                // It leaves folders alone.
+                let _gone = std::fs::remove_file(file.path());
             }
         }
-        Ok(())
     }
 
     fn get(&self, tool: &Tool, file: &str) -> Result<ureq::http::Response<ureq::Body>> {
@@ -320,7 +321,8 @@ pub mod tests {
 
     /// Makes a release with this file and a list of checksums.
     fn publish_file(server: &YouTube, tool: &Tool, file: &[u8], sum: &str) {
-        let list = format!("0123  other\n{sum}  {}\n", tool.file);
+        // A release has many files.
+        let list = format!("{}{sum}  {}\n", "0123  other\n".repeat(1000), tool.file);
         for (name, bytes) in [
             (tool.checksums, list.into_bytes()),
             (tool.file, file.to_vec()),
@@ -470,15 +472,17 @@ pub mod tests {
         let setup = setup();
         setup.update().0.unwrap();
         let file = |name: &str| setup.tools.folder.join(name);
-        let make_old = |name: &str| {
-            let old = SystemTime::now() - LEFTOVER;
-            File::open(file(name)).unwrap().set_modified(old).unwrap();
+        let set_hours = |name: &str, hours: u64| {
+            let time = SystemTime::now() - Duration::from_secs(hours * 3600);
+            File::open(file(name)).unwrap().set_modified(time).unwrap();
         };
+        let make_old = |name: &str| set_hours(name, 24);
         let old = std::fs::read_link(file("yt-dlp")).unwrap();
         let old = old.to_str().unwrap();
         make_old(old);
         make_old("checked");
         std::fs::write(file(".tmpNew"), "").unwrap();
+        set_hours(".tmpNew", 23);
         std::fs::write(file(".tmpOld"), "").unwrap();
         make_old(".tmpOld");
         publish(

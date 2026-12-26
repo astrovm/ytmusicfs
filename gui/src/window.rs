@@ -92,3 +92,28 @@ async fn wait_until_ready(cx: &mut AsyncApp, window: gpui::WindowHandle<Panel>) 
     }
     println!("ytmusicfs-gui: ready");
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use std::path::Path;
+
+    #[gpui::test]
+    fn desktops_know_the_window(cx: &mut TestAppContext) {
+        let options = cx.update(|cx| options(cx));
+        let id = options.app_id.unwrap();
+        let file = format!("../packaging/{id}.desktop");
+        assert!(Path::new(env!("CARGO_MANIFEST_DIR")).join(file).exists());
+        let title = options.titlebar.and_then(|bar| bar.title);
+        assert_eq!(title.as_deref(), Some("YTMusicFS"));
+        assert_eq!(options.window_decorations, Some(WindowDecorations::Server));
+        assert_eq!(options.icon.unwrap().dimensions(), (64, 64));
+        assert_eq!(options.window_min_size, Some(SMALLEST));
+        let Some(WindowBounds::Windowed(bounds)) = options.window_bounds else {
+            panic!("{:?}", options.window_bounds);
+        };
+        assert_eq!(bounds.size, USUAL);
+    }
+}

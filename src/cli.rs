@@ -934,6 +934,7 @@ mod tests {
     use crate::fs::tests::quick;
     use fake_youtube::{Answer, YouTube, playlist, search};
     use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
     use tempfile::TempDir;
 
     struct Computer {
@@ -944,6 +945,26 @@ mod tests {
 
     /// What a command returned, printed, and printed as errors.
     type Outcome = (std::result::Result<u8, String>, String, String);
+
+    fn answer(host: &Host, line: &str, input: &str) -> Outcome {
+        let arguments: Vec<_> = std::iter::once("ytmusicfs")
+            .chain(line.split_whitespace())
+            .map(OsString::from)
+            .collect();
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        let mut terminal = Terminal {
+            input: &mut input.as_bytes(),
+            output: &mut output,
+            errors: &mut errors,
+        };
+        let command = Cli::try_parse_from(&arguments).unwrap().command;
+        let result = command.run(&arguments, host, &mut terminal);
+        (
+            result.map_err(|error| format!("{error:#}")),
+            String::from_utf8(output).unwrap(),
+            String::from_utf8(errors).unwrap(),
+        )
+    }
 
     impl Computer {
         fn new() -> Self {
@@ -968,23 +989,7 @@ mod tests {
         }
 
         fn answer(&self, line: &str, input: &str) -> Outcome {
-            let arguments: Vec<_> = std::iter::once("ytmusicfs")
-                .chain(line.split_whitespace())
-                .map(OsString::from)
-                .collect();
-            let (mut output, mut errors) = (Vec::new(), Vec::new());
-            let mut terminal = Terminal {
-                input: &mut input.as_bytes(),
-                output: &mut output,
-                errors: &mut errors,
-            };
-            let command = Cli::try_parse_from(&arguments).unwrap().command;
-            let result = command.run(&arguments, &self.host, &mut terminal);
-            (
-                result.map_err(|error| format!("{error:#}")),
-                String::from_utf8(output).unwrap(),
-                String::from_utf8(errors).unwrap(),
-            )
+            answer(&self.host, line, input)
         }
 
         fn run(&self, line: &str) -> Outcome {
@@ -998,8 +1003,13 @@ mod tests {
             output
         }
 
+        /// Runs a command that fails. A mount that works instead would never end.
         fn error(&self, line: &str) -> String {
-            let (result, output, _) = self.run(line);
+            let (host, words) = (self.host.clone(), line.to_owned());
+            let (sender, outcome) = std::sync::mpsc::channel();
+            std::thread::spawn(move || sender.send(answer(&host, &words, "")));
+            let outcome = outcome.recv_timeout(Duration::from_secs(30));
+            let (result, output, _) = outcome.expect(line);
             assert_eq!(output, "");
             result.unwrap_err()
         }
