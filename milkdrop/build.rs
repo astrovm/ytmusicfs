@@ -10,7 +10,13 @@ fn main() {
         .build();
     println!("cargo::rustc-link-search=native={}/build", built.display());
     println!("cargo::rustc-link-lib=static=projectM-4");
-    println!("cargo::rustc-link-lib=stdc++");
-    println!("cargo::rustc-link-lib=GL");
-    println!("cargo::rustc-link-lib=EGL");
+    let is_mac = std::env::var_os("CARGO_CFG_TARGET_OS").is_some_and(|system| system == "macos");
+    let others: &[&str] = if is_mac {
+        &["c++", "framework=OpenGL", "framework=CoreFoundation"]
+    } else {
+        &["stdc++", "GL", "EGL"]
+    };
+    for library in others {
+        println!("cargo::rustc-link-lib={library}");
+    }
 }

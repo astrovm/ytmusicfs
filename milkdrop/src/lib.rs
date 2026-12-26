@@ -3,6 +3,7 @@
 
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
+#[cfg_attr(target_os = "macos", path = "context_mac.rs")]
 mod context;
 
 use std::ffi::{CString, c_char, c_void};
@@ -332,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn it_works_in_one_thread_at_a_time() {
+    fn it_works_in_any_thread() {
         let mut milkdrop = milkdrop(16, 16);
         let white = color("", "1, 1, 1");
         std::thread::scope(|scope| {
@@ -343,8 +344,13 @@ mod tests {
             assert!(is_filled(&thread.join().unwrap(), [255; 3]));
         });
         assert!(is_filled(&milkdrop.draw().unwrap(), [255; 3]));
+    }
 
-        let milkdrop = std::mem::ManuallyDrop::new(milkdrop);
+    /// On a Mac, two threads can have the same context.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn it_works_in_one_thread_at_a_time() {
+        let milkdrop = std::mem::ManuallyDrop::new(milkdrop(16, 16));
         // SAFETY: only this one is dropped.
         let mut other = unsafe { std::ptr::read(&raw const *milkdrop) };
         let _entered = milkdrop.context.enter().unwrap();
