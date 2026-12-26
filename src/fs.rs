@@ -280,6 +280,7 @@ impl Core {
         self.ytdlp.session()?;
         self.apply_triggers();
         if self.library.load_saved() {
+            info!("Loaded {} saved folders", self.library.folders().len());
             return Ok(true);
         }
         info!("Fetching your library for the first time");

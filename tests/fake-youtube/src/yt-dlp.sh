@@ -42,6 +42,10 @@ fi
 read -r first < "$answers/$number"
 case $first in
 HANG) sleep 100 ;;
+WAIT)
+    while [ ! -e "$folder/go" ]; do sleep 0.02; done
+    sed 1d "$answers/$number"
+    ;;
 ERROR:*)
     cat "$answers/$number" >&2
     echo null

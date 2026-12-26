@@ -187,7 +187,8 @@ impl YouTube {
     }
 
     /// Sets what `yt-dlp` says about a playlist or track, for one call after another.
-    /// `HANG` never answers, and a text that starts with `ERROR:` is a failure.
+    /// `HANG` never answers, and a text that starts with `ERROR:` is a failure. An answer after a
+    /// line with `WAIT` comes after [`Self::go_on`].
     pub fn set_ytdlp(&self, id: &str, answers: &[String]) {
         let folder = self.folder.path().join("answers").join(id);
         let _missing = fs::remove_dir_all(&folder);
@@ -195,6 +196,10 @@ impl YouTube {
         for (number, answer) in (1..).zip(answers) {
             fs::write(folder.join(format!("{number}")), format!("{answer}\n")).unwrap();
         }
+    }
+
+    pub fn go_on(&self) {
+        fs::write(self.folder.path().join("go"), "").unwrap();
     }
 
     pub fn set_playlist(&self, id: &str, tracks: &[Track]) {

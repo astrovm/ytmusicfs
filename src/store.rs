@@ -45,6 +45,8 @@ struct Row<T> {
     /// The key before it was shortened. Rows of the Python version have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<String>,
 }
 
 /// A saved value and when it was saved, in seconds since 1970.
@@ -52,6 +54,9 @@ struct Row<T> {
 pub struct Saved {
     pub value: Value,
     pub time: f64,
+    /// What the value is about, when the key can come to mean something else. Earlier versions
+    /// did not save it.
+    pub owner: Option<String>,
 }
 
 impl Saved {
@@ -117,32 +122,32 @@ impl Store {
             .collect()
     }
 
-    pub fn set(&self, key: &str, value: impl Serialize) {
-        self.write(
-            "INSERT OR REPLACE INTO cache_entries (key, entry) VALUES (?1, ?2)",
-            key,
-            value,
-        );
+    /// Returns whether that worked.
+    pub fn set(&self, key: &str, value: impl Serialize) -> bool {
+        self.set_owned(key, value, None)
     }
 
-    /// Changes a value, unless someone has deleted it.
-    pub fn update(&self, key: &str, value: impl Serialize) {
-        self.write(
-            "UPDATE cache_entries SET entry = ?2 WHERE key = ?1",
-            key,
-            value,
-        );
+    pub fn set_owned(&self, key: &str, value: impl Serialize, owner: Option<&str>) -> bool {
+        let written = entry(key, value, owner).and_then(|entry| {
+            lock(&self.connection).execute(
+                "INSERT OR REPLACE INTO cache_entries (key, entry) VALUES (?1, ?2)",
+                [short_key(key), entry],
+            )
+        });
+        let is_written = written.is_ok();
+        or_warn(written, "write");
+        is_written
     }
 
-    fn write(&self, statement: &str, key: &str, value: impl Serialize) {
-        let row = Row {
-            data: value,
-            time: unix_now(),
-            path: Some(key.to_owned()),
-        };
-        let written = serde_json::to_string(&row)
-            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))
-            .and_then(|entry| lock(&self.connection).execute(statement, [short_key(key), entry]));
+    /// Changes a value, unless someone has deleted it or saved one of another owner.
+    pub fn update(&self, key: &str, value: impl Serialize, owner: Option<&str>) {
+        let written = entry(key, value, owner).and_then(|entry| {
+            lock(&self.connection).execute(
+                "UPDATE cache_entries SET entry = ?2
+                    WHERE key = ?1 AND json_extract(entry, '$.owner') IS ?3",
+                (short_key(key), entry, owner),
+            )
+        });
         or_warn(written, "write");
     }
 
@@ -206,6 +211,18 @@ fn or_warn<T: Default>(result: rusqlite::Result<T>, action: &str) -> T {
     })
 }
 
+/// The text of a row that is written now.
+fn entry(key: &str, value: impl Serialize, owner: Option<&str>) -> rusqlite::Result<String> {
+    let row = Row {
+        data: value,
+        time: unix_now(),
+        path: Some(key.to_owned()),
+        owner: owner.map(str::to_owned),
+    };
+    serde_json::to_string(&row)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))
+}
+
 fn text(row: &rusqlite::Row) -> rusqlite::Result<Option<String>> {
     row.get(0)
 }
@@ -215,6 +232,7 @@ fn read(entry: Option<String>) -> Option<(Option<String>, Saved)> {
     let saved = Saved {
         value: row.data,
         time: row.time,
+        owner: row.owner,
     };
     Some((row.path, saved))
 }
@@ -315,11 +333,25 @@ pub mod tests {
     #[test]
     fn only_a_saved_value_can_change() {
         let (_folder, store) = open();
-        store.update("/a b", 1);
+        let value = || {
+            let saved = store.get("/a b").unwrap();
+            (saved.value, saved.owner)
+        };
+        let (me, you) = (Some("me"), Some("you"));
+        store.update("/a b", 1, None);
         assert_eq!(store.get("/a b"), None);
-        store.set("/a b", 1);
-        store.update("/a b", 2);
-        assert_eq!(store.get("/a b").unwrap().value, 2);
+        assert!(store.set("/a b", 1));
+        store.update("/a b", 2, me);
+        assert_eq!(value(), (json!(1), None));
+        store.update("/a b", 2, None);
+        assert_eq!(value(), (json!(2), None));
+        assert!(store.set_owned("/a b", 3, me));
+        for other in [you, None] {
+            store.update("/a b", 4, other);
+            assert_eq!(value(), (json!(3), me.map(str::to_owned)));
+        }
+        store.update("/a b", 5, me);
+        assert_eq!(value(), (json!(5), me.map(str::to_owned)));
     }
 
     #[test]
@@ -431,7 +463,7 @@ pub mod tests {
         lock(&store.connection)
             .execute_batch("DROP TABLE cache_entries")
             .unwrap();
-        store.set("a", 1);
+        assert!(!store.set("a", 1));
         store.delete("a");
         assert!(!store.clear());
         assert_eq!(store.cleared(), 0.);
