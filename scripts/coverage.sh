@@ -9,6 +9,10 @@ report=target/coverage.json
 packages=(ytmusicfs ytmusicfs-gui)
 ignored=/tests/
 if [[ $(uname -s) == Darwin ]]; then
+    # The usual folder is behind a link, and tests compare paths. They also mount many folders.
+    TMPDIR=$(cd "${TMPDIR:-/tmp}" && pwd -P)
+    export TMPDIR
+    ulimit -n 8192
     others=$(grep -rL 'target_os = "macos"' --include '*.rs' src gui/src | grep -v '_mac\.rs$')
     ignored+="|/($(paste -sd '|' - <<<"$others"))$"
 fi

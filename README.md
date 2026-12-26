@@ -443,6 +443,8 @@ cargo test --locked                           # the command
 cargo test --locked --package ytmusicfs-gui   # the player; needs Xvfb, xdotool and PulseAudio
 ```
 
+On a Mac, run `export TMPDIR=$(realpath "$TMPDIR")` before the tests, because they compare paths and the usual folder is behind a link.
+
 Or run the checks in a container, which needs only `podman` and `/dev/fuse`:
 
 ```bash
