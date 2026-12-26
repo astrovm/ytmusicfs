@@ -5,6 +5,7 @@
 
 #[cfg_attr(target_os = "macos", path = "context_mac.rs")]
 mod context;
+mod end;
 
 use std::ffi::{CString, c_char, c_void};
 use std::os::unix::ffi::OsStrExt;
@@ -15,6 +16,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 
 use context::Context;
+pub use end::end;
 
 type Instance = *mut c_void;
 type Failed = unsafe extern "C" fn(*const c_char, *const c_char, *mut c_void);

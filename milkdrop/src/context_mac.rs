@@ -3,8 +3,11 @@
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::ptr::{NonNull, null_mut};
+use std::sync::RwLockReadGuard;
 
 use anyhow::{Context as _, Result};
+
+use crate::end::before_the_end;
 
 type Handle = *mut c_void;
 
@@ -27,10 +30,14 @@ pub struct Context(Handle);
 unsafe impl Send for Context {}
 
 /// Sends the calls of OpenGL in this thread to a context until it is dropped.
-pub struct Entered<'a>(PhantomData<&'a Context>);
+pub struct Entered<'a> {
+    _context: PhantomData<&'a Context>,
+    _end_waits: RwLockReadGuard<'static, bool>,
+}
 
 impl Context {
     pub fn new() -> Result<Self> {
+        let _end_waits = before_the_end()?;
         Self::with(CGL_OPENGL_4_1).context("There is no OpenGL 4.1")
     }
 
@@ -49,10 +56,14 @@ impl Context {
 
     /// Fails when the graphics cannot draw without a window.
     pub fn enter(&self) -> Result<Entered<'_>> {
+        let end_waits = before_the_end()?;
         // SAFETY: the context is there as long as this is.
         let error = unsafe { CGLSetCurrentContext(self.0) };
         (error == 0)
-            .then_some(Entered(PhantomData))
+            .then(|| Entered {
+                _context: PhantomData,
+                _end_waits: end_waits,
+            })
             .context("The graphics cannot draw without a window")
     }
 }
@@ -66,6 +77,9 @@ impl Drop for Entered<'_> {
 
 impl Drop for Context {
     fn drop(&mut self) {
+        let Ok(_end_waits) = before_the_end() else {
+            return;
+        };
         // SAFETY: nothing uses the context after this, and it is in no thread.
         unsafe { CGLDestroyContext(self.0) };
     }

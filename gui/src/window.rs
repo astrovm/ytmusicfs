@@ -173,6 +173,11 @@ pub fn run(backend: Backend, only_once: bool) -> ExitCode {
         // GPUI panics when there is no display at the start.
         .with_windowing(WindowingRequest::Headless)
         .run(move |cx| {
+            cx.on_app_quit(|_| {
+                show::end();
+                std::future::ready(())
+            })
+            .detach();
             cx.spawn(async move |cx| {
                 match open(cx, services).await {
                     Ok(window) if only_once => match wait_until_ready(cx, window).await {

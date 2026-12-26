@@ -1,12 +1,14 @@
 //! The window with MilkDrop.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    ClickEvent, Context, Corners, Div, Entity, FocusHandle, KeyDownEvent, Pixels, RenderImage,
-    Role, SharedString, Stateful, Window, WindowAppearance, WindowHandle, canvas, div, prelude::*,
-    px, rgb,
+    ClickEvent, Context, Corners, Div, Entity, FocusHandle, KeyDownEvent, MouseDownEvent,
+    MouseMoveEvent, Pixels, RenderImage, Role, SharedString, Size, Stateful, Window,
+    WindowAppearance, WindowHandle, canvas, div, prelude::*, px, rgb,
 };
 use image::{Frame, ImageBuffer};
 
@@ -16,6 +18,7 @@ use crate::player::controls::Pane;
 use crate::player::settings::{STAYS, Settings};
 use crate::player::view::{act, key_name};
 use crate::player::{Player, Services};
+use crate::sound::Frame as Sound;
 use crate::sound::deck::{Deck, State};
 use crate::theme::Theme;
 use crate::widgets::{Press, SPACE, button, row};
@@ -39,10 +42,16 @@ pub struct Visual {
     /// Why there are no pictures.
     trouble: Option<SharedString>,
     step: Option<Step>,
+    /// How much of the window the picture has. The desktop can leave the frame to the window.
+    size: Rc<Cell<Size<Pixels>>>,
+    /// What the last picture heard.
+    sound: Vec<Sound>,
     /// When the last picture was drawn.
     drawn: Instant,
     /// When someone used the pointer or the keyboard here.
     touched: Instant,
+    /// Whether the pointer went down while the buttons were not there.
+    is_waking: bool,
 }
 
 impl Visual {
@@ -79,8 +88,11 @@ impl Visual {
             preset: SharedString::default(),
             trouble: None,
             step: None,
+            size: Rc::new(Cell::new(window.viewport_size())),
+            sound: Vec::new(),
             drawn: now,
             touched: now,
+            is_waking: false,
         }
     }
 
@@ -91,7 +103,7 @@ impl Visual {
             return;
         };
         let now = cx.background_executor().now();
-        let size = window.viewport_size();
+        let size = self.size.get();
         let pixels = |length: Pixels| f32::from(length) * window.scale_factor();
         let settings = &self.player.read(cx).settings;
         let wish = Wish {
@@ -99,11 +111,7 @@ impl Visual {
             step: self.step.take(),
             stay: settings.stay.map(|stay| Duration::from_secs(stay.into())),
             hidden: settings.hidden_presets.clone(),
-            sound: if self.deck.status().state == State::Playing {
-                self.deck.heard(now)
-            } else {
-                Vec::new()
-            },
+            sound: self.listen(now),
             now,
         };
         let pause = PAUSE.saturating_sub(now - self.drawn);
@@ -128,6 +136,20 @@ impl Visual {
             })
         })
         .detach();
+    }
+
+    /// The sound of this moment, or nothing while there is none.
+    fn listen(&mut self, now: Instant) -> Vec<Sound> {
+        if self.deck.status().state != State::Playing {
+            return Vec::new();
+        }
+        let sound = self.deck.heard(now);
+        // The song waits for the rest of it.
+        if sound == self.sound {
+            return Vec::new();
+        }
+        self.sound.clone_from(&sound);
+        sound
     }
 
     fn put(&mut self, picture: Picture, window: &mut Window) {
@@ -166,14 +188,29 @@ impl Visual {
     ) -> Option<Press> {
         Some(Box::new(cx.listener(
             move |this, event: &ClickEvent, window, cx| {
+                this.touched = cx.background_executor().now();
                 if !event.is_keyboard() {
                     // The buttons stay as long as one of them has the keyboard.
                     this.focus.focus(window, cx);
+                    if this.is_waking {
+                        // Nobody presses a button that is not there. This only shows it.
+                        return;
+                    }
                 }
                 press(this, window, cx);
                 cx.notify();
             },
         )))
+    }
+
+    fn move_pointer(&mut self, _: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.touched = cx.background_executor().now();
+    }
+
+    /// This comes before the button gets the keyboard.
+    fn wake(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.is_waking = self.is_quiet(window, cx);
+        self.touched = cx.background_executor().now();
     }
 
     /// Whether nobody needs the buttons or the pointer now.
@@ -225,7 +262,7 @@ impl Visual {
             this.change(cx, |settings| settings.hidden_presets.clear());
         });
         let whole = Self::press(cx, |_, window, _| window.toggle_fullscreen());
-        let is_last = settings.hidden_presets.len() + 1 >= show::count();
+        let can_hide = self.image.is_some() && show::count(&settings.hidden_presets) > 1;
         let stays = STAYS.iter().find(|(stay, _)| *stay == settings.stay);
         let stays = stays.map_or("", |stay| stay.1);
         let whole_name = if window.is_fullscreen() {
@@ -242,7 +279,7 @@ impl Visual {
                 "Do not show again",
                 false,
                 theme,
-                hide.filter(|_| !is_last),
+                hide.filter(|_| can_hide),
             ),
         ];
         let all = button("all", "Show all again", false, theme, all);
@@ -252,6 +289,8 @@ impl Visual {
         div()
             .id("bar")
             .occlude()
+            .on_mouse_move(cx.listener(Self::move_pointer))
+            .capture_any_mouse_down(cx.listener(Self::wake))
             .absolute()
             .bottom_0()
             .left_0()
@@ -280,8 +319,9 @@ impl Render for Visual {
         let theme = Theme::of(WindowAppearance::Dark);
         let is_quiet = self.is_quiet(window, cx);
         let image = self.image.clone();
+        let size = Rc::clone(&self.size);
         let picture = canvas(
-            |_, _, _| {},
+            move |place, _, _| size.set(place.size),
             move |place, (), window, _| {
                 if let Some(image) = image {
                     let corners = Corners::default();
@@ -316,9 +356,7 @@ impl Render for Visual {
             .relative()
             .bg(rgb(0))
             .track_focus(&self.focus)
-            .on_mouse_move(cx.listener(|this, _, _, cx| {
-                this.touched = cx.background_executor().now();
-            }))
+            .on_mouse_move(cx.listener(Self::move_pointer))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.type_key(&key_name(&event.keystroke), window, cx) {
                     cx.stop_propagation();
@@ -345,7 +383,8 @@ mod tests {
     use crate::player::controls::Act;
     use crate::player::tests::{Stage, nodes, settings};
     use gpui::{KeyUpEvent, Keystroke, Modifiers, MouseButton, TestAppContext, VisualTestContext};
-    use gpui::{MouseDownEvent, point, size};
+    use gpui::{point, size};
+    use std::collections::BTreeSet;
 
     /// The window with MilkDrop, and the player it belongs to.
     struct Wall {
@@ -465,13 +504,22 @@ mod tests {
         assert!(wish.hidden.is_empty() && wish.now > now);
         assert!(wish.sound.is_empty());
         wall.stage.perform(Act::Play);
-        wall.stage.listen(0.5);
-        let is_loud = |wish: &Wish| wish.sound.iter().flatten().any(|ear| ear.abs() > 0.1);
-        assert!(is_loud(&wall.wish()));
-        // The last sound does not stay.
+        let hears = |wall: &mut Wall| {
+            wall.steps();
+            wall.stage.listen(0.5);
+            wall.wait(PAUSE);
+            let is_loud = |wish: &Wish| wish.sound.iter().flatten().any(|ear| ear.abs() > 0.1);
+            let wishes = wall.stage.easel.wishes.lock().unwrap();
+            wishes.iter().any(is_loud)
+        };
+        for _ in 0..2 {
+            assert!(hears(&mut wall));
+            // The last sound does not stay when nothing new arrives.
+            wall.wait(Duration::from_secs(5));
+            assert!(wall.wish().sound.is_empty());
+        }
         wall.stage.perform(Act::Pause);
-        wall.stage.settle();
-        assert!(wall.wish().sound.is_empty());
+        assert!(!hears(&mut wall));
     }
 
     #[gpui::test]
@@ -538,29 +586,73 @@ mod tests {
 
     #[gpui::test]
     fn the_last_preset_stays(cx: &TestAppContext) {
-        let hidden = (0..148).map(|number| number.to_string());
-        let hidden = Settings {
-            hidden_presets: hidden.collect(),
-            ..settings("")
-        };
-        let mut wall = Wall::new(&hidden, cx);
-        let mut hide = || {
-            wall.click("Do not show again");
+        let mut wall = Wall::new(&settings(""), cx);
+        let mut hide = |left: usize| {
+            let names = show::names().skip(left).map(String::from);
+            // Another version had this one.
+            let hidden: BTreeSet<_> = names.chain(["gone".into()]).collect();
             wall.stage.player.update(wall.cx, |player, _| {
-                let hidden = &mut player.settings.hidden_presets;
-                let count = hidden.len();
-                // The next one has the same name here.
-                if hidden.remove("Ana - Blue") {
-                    hidden.insert("148".into());
-                }
-                count
-            })
+                player.settings.hidden_presets = hidden;
+            });
+            wall.wait(PAUSE);
+            wall.click("Do not show again");
+            let hidden = |player: &Player| player.settings.hidden_presets.contains("Ana - Blue");
+            wall.stage.read(hidden)
         };
-        assert_eq!((hide(), hide()), (149, 149));
+        assert_eq!((hide(1), hide(2)), (false, true));
+    }
+
+    #[gpui::test]
+    fn only_what_someone_has_seen_is_hidden(cx: &TestAppContext) {
+        let stage = Stage::new(&settings(""), cx);
+        *stage.easel.trouble.lock().unwrap() = Some("No graphics");
+        let mut wall = Wall::with(stage);
+        wall.click("Do not show again");
         let hidden = wall
             .stage
-            .read(|player| player.settings.hidden_presets.clone());
-        assert!(!hidden.contains("Ana - Blue"));
+            .read(|player| player.settings.hidden_presets.len());
+        assert_eq!(hidden, 0);
+    }
+
+    #[gpui::test]
+    fn a_button_that_is_not_there_only_appears(cx: &TestAppContext) {
+        let mut wall = Wall::new(&settings(""), cx);
+        wall.wait(REST);
+        wall.steps();
+        assert!(wall.is_quiet());
+        let next = wall.cx.debug_bounds("Next").unwrap().center();
+        // Without a movement before it.
+        let click = |wall: &mut Wall| {
+            for is_down in [true, false] {
+                let (button, modifiers) = (MouseButton::Left, Modifiers::none());
+                if is_down {
+                    wall.cx.simulate_mouse_down(next, button, modifiers);
+                } else {
+                    wall.cx.simulate_mouse_up(next, button, modifiers);
+                }
+            }
+            wall.stage.settle();
+        };
+        click(&mut wall);
+        assert_eq!((wall.is_quiet(), wall.steps()), (false, vec![]));
+        click(&mut wall);
+        assert_eq!(wall.steps(), [Step::Next]);
+    }
+
+    #[gpui::test]
+    fn pictures_are_as_large_as_their_place(cx: &TestAppContext) {
+        let mut wall = Wall::new(&settings(""), cx);
+        wall.visual.read_with(wall.cx, |visual, _| {
+            visual.size.set(size(px(10.), px(20.)));
+        });
+        let scale = wall.cx.update(|window, _| window.scale_factor());
+        wall.stage.easel.wishes.lock().unwrap().clear();
+        // The first one was on its way.
+        wall.wait(PAUSE);
+        wall.wait(PAUSE);
+        let next = wall.stage.easel.wishes.lock().unwrap()[1].size;
+        assert_eq!(next, (10. * scale, 20. * scale));
+        assert_eq!(wall.wish().size, (800. * scale, 600. * scale));
     }
 
     #[gpui::test]
@@ -617,6 +709,10 @@ mod tests {
         wall.wait(REST);
         assert!(wall.is_quiet());
         let place = point(px(100.), px(100.));
+        wall.cx.simulate_mouse_move(place, None, Modifiers::none());
+        assert_eq!(rest(&mut wall), (false, true));
+        // Not while someone moves over them.
+        let place = wall.cx.debug_bounds("Next").unwrap().center();
         wall.cx.simulate_mouse_move(place, None, Modifiers::none());
         assert_eq!(rest(&mut wall), (false, true));
         // Not while one of them has the keyboard.

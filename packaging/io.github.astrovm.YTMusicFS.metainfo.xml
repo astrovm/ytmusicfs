@@ -4,7 +4,7 @@
   <name>YTMusicFS</name>
   <summary>A classic player for YouTube Music, and your library as a folder</summary>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>MIT</project_license>
+  <project_license>MIT AND LGPL-2.1-or-later</project_license>
   <developer id="io.github.astrovm">
     <name>astrovm</name>
   </developer>

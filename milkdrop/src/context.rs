@@ -2,8 +2,11 @@
 
 use std::ffi::c_void;
 use std::ptr::{NonNull, null_mut};
+use std::sync::RwLockReadGuard;
 
 use anyhow::{Context as _, Result};
+
+use crate::end::before_the_end;
 
 type Handle = *mut c_void;
 
@@ -48,11 +51,15 @@ pub struct Context {
 unsafe impl Send for Context {}
 
 /// Sends the calls of OpenGL in this thread to a context until it is dropped.
-pub struct Entered<'a>(&'a Context);
+pub struct Entered<'a> {
+    context: &'a Context,
+    _end_waits: RwLockReadGuard<'static, bool>,
+}
 
 impl Context {
     /// Uses the graphics of the desktop, and otherwise the first ones that work.
     pub fn new() -> Result<Self> {
+        let _end_waits = before_the_end()?;
         // SAFETY: both calls allow these arguments, and return null when they fail.
         let displays = unsafe {
             [
@@ -95,11 +102,15 @@ impl Context {
 
     /// Fails when the graphics cannot draw without a window.
     pub fn enter(&self) -> Result<Entered<'_>> {
+        let end_waits = before_the_end()?;
         // SAFETY: both are open as long as this exists. No surface is allowed since EGL 1.5.
         let works =
             unsafe { eglMakeCurrent(self.display, null_mut(), null_mut(), self.context) != 0 };
         works
-            .then(|| Entered(self))
+            .then(|| Entered {
+                context: self,
+                _end_waits: end_waits,
+            })
             .context("The graphics cannot draw without a window")
     }
 }
@@ -107,12 +118,15 @@ impl Context {
 impl Drop for Entered<'_> {
     fn drop(&mut self) {
         // SAFETY: the display is open. This leaves the context for other threads.
-        unsafe { eglMakeCurrent(self.0.display, null_mut(), null_mut(), null_mut()) };
+        unsafe { eglMakeCurrent(self.context.display, null_mut(), null_mut(), null_mut()) };
     }
 }
 
 impl Drop for Context {
     fn drop(&mut self) {
+        let Ok(_end_waits) = before_the_end() else {
+            return;
+        };
         // SAFETY: nothing uses the context after this, and it is in no thread.
         unsafe { eglDestroyContext(self.display, self.context) };
     }

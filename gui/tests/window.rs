@@ -347,8 +347,14 @@ fn a_person_plays_music() {
     screen.focus("YTMusicFS");
     screen.press("ctrl+shift+k");
     screen.focus("MilkDrop");
+    // A preset that loads keeps the graphics busy.
+    screen.press("h");
     screen.press("ctrl+q");
     assert_eq!(window.wait().unwrap().code(), Some(0));
+    let left = fs::read_dir(user.home.path()).unwrap();
+    let left = left.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    let left: Vec<_> = left.filter(|name| name.starts_with(".tmp")).collect();
+    assert_eq!(left, [""; 0]);
 
     // The other window can end the program too.
     let mut window = user.open_and_wait(&screen);

@@ -3,16 +3,20 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::hash::{BuildHasher, RandomState};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use include_dir::{Dir, File, include_dir};
 use milkdrop::Milkdrop;
 use tempfile::TempDir;
 
-use crate::sound::Frame;
+use crate::sound::{Frame, lock};
 
 static PRESETS: Dir = include_dir!("$CARGO_MANIFEST_DIR/assets/milkdrop");
 static TEXTURES: Dir = include_dir!("$CARGO_MANIFEST_DIR/assets/milkdrop-textures");
+
+/// The textures of the newest show, as files.
+static FILES: Mutex<Weak<TempDir>> = Mutex::new(Weak::new());
 
 /// The largest picture. Larger windows show it larger.
 const LARGEST: f32 = 1920. * 1080.;
@@ -68,10 +72,19 @@ pub fn start() -> anyhow::Result<Artist> {
     Ok(Box::new(move |wish| show.draw(wish)))
 }
 
+/// Ends every show together with the program, which does not wait for other threads by itself.
+pub fn end() {
+    milkdrop::end();
+    if let Some(files) = lock(&FILES).upgrade() {
+        // Nobody can do anything about it now.
+        let _deleted = std::fs::remove_dir_all(files.path());
+    }
+}
+
 struct Show {
     milkdrop: Milkdrop,
     /// Presets take their images from here.
-    _textures: TempDir,
+    _textures: Arc<TempDir>,
     /// All presets, in another order each time.
     presets: Vec<&'static File<'static>>,
     current: Option<usize>,
@@ -83,10 +96,15 @@ struct Show {
     quiet: u16,
 }
 
-/// How many presets there are.
+/// The names of all presets.
+pub fn names() -> impl Iterator<Item = &'static str> {
+    PRESETS.files().map(name)
+}
+
+/// How many presets are left without the hidden ones.
 #[must_use]
-pub fn count() -> usize {
-    PRESETS.files().count()
+pub fn count(hidden: &BTreeSet<String>) -> usize {
+    names().filter(|name| !hidden.contains(*name)).count()
 }
 
 /// The name of a preset is that of its file, which also tells who made it.
@@ -97,7 +115,8 @@ fn name(preset: &'static File) -> &'static str {
 
 impl Show {
     fn new() -> anyhow::Result<Self> {
-        let textures = tempfile::tempdir()?;
+        let textures = Arc::new(tempfile::tempdir()?);
+        *lock(&FILES) = Arc::downgrade(&textures);
         TEXTURES.extract(textures.path())?;
         let mut presets: Vec<_> = PRESETS.files().collect();
         let order = RandomState::new();
@@ -226,8 +245,6 @@ fn gentle(time: f32) -> Vec<Frame> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
-
     /// Draws one color, and remembers what the window wanted.
     #[derive(Default)]
     pub struct Easel {
@@ -306,7 +323,10 @@ pub mod tests {
 
     #[test]
     fn it_has_the_presets_of_crosstune() {
-        assert_eq!((count(), TEXTURES.files().count()), (150, 11));
+        assert_eq!(TEXTURES.files().count(), 11);
+        let some = names().take(7);
+        let hidden = some.chain(["another one"]).map(String::from).collect();
+        assert_eq!((count(&BTreeSet::new()), count(&hidden)), (150, 143));
         let mut show = start().unwrap();
         let picture = show(&wish(Instant::now())).unwrap();
         assert_eq!((picture.width, picture.height), (40, 30));
@@ -381,6 +401,37 @@ pub mod tests {
         assert_eq!(show.draw(&wish).unwrap().name, "");
     }
 
+    /// Shows the sound as lines.
+    static LINES: File = color(
+        "lines.milk",
+        "[preset00]\nMILKDROP_PRESET_VERSION=201\nPSVERSION_WARP=2\nPSVERSION_COMP=2\n\
+         nWaveMode=7\nfWaveScale=1\nwave_r=1\nwave_g=1\nwave_b=1\nwave_x=0.5\nwave_y=0.5\n\
+         per_frame_1=wave_a = 1;\n\
+         warp_1=`shader_body\nwarp_2=`{\nwarp_3=`ret = 0;\nwarp_4=`}\n\
+         comp_1=`shader_body\ncomp_2=`{\ncomp_3=`ret = tex2D(sampler_main, uv).xyz;\ncomp_4=`}\n",
+    );
+
+    #[test]
+    fn presets_get_the_sound() {
+        let draw = |sound: &[Frame]| {
+            let mut show = colors();
+            show.presets = vec![&LINES];
+            // The first picture with silence is hardly gentle, and the others are.
+            let wish = Wish {
+                sound: sound.to_vec(),
+                ..wish(Instant::now())
+            };
+            let pictures = [(); 9].map(|()| show.draw(&wish).unwrap().pixels);
+            (pictures[1] == pictures[8], pictures[8].clone())
+        };
+        let high = [[0.8, 0.8]; 1024];
+        let low = [[-0.8, -0.8]; 1024];
+        let ((high_stays, high), (low_stays, low)) = (draw(&high), draw(&low));
+        assert!(high_stays && low_stays && high != low);
+        let (silence_stays, silence) = draw(&[]);
+        assert!(!silence_stays && silence != high && silence != low);
+    }
+
     #[test]
     fn silence_gets_a_gentle_wave() {
         let mut show = colors();
@@ -450,13 +501,13 @@ pub mod tests {
         let now = Instant::now();
         let first = show.draw(&wish(now)).unwrap().name;
         let mut names = BTreeSet::from([first]);
-        for _ in 1..count() {
+        for _ in 1..PRESETS.files().count() {
             let wish = Wish {
                 step: Some(Step::Cut),
                 ..wish(now)
             };
             names.insert(show.draw(&wish).unwrap().name);
         }
-        assert_eq!(names.len(), count());
+        assert_eq!(names.len(), PRESETS.files().count());
     }
 }

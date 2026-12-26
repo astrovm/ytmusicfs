@@ -42,7 +42,7 @@ Or download a file from the [latest release](https://github.com/astrovm/ytmusicf
 | `.tar.gz` | The command alone, for any distribution | `tar xf ytmusicfs-*.tar.gz`, then copy `ytmusicfs` to a folder in your `PATH`, such as `~/.local/bin` |
 
 `x86_64` is for Intel and AMD processors, and `aarch64` for ARM.
-The player needs Ubuntu 22.04, Debian 12, Fedora 36 or newer as an AppImage, and any distribution with Flatpak as a Flatpak.
+The player needs Ubuntu 22.04, Debian 12, Fedora 36 or newer as an AppImage, and any distribution with Flatpak as a Flatpak. The AppImage uses the OpenGL libraries of your distribution (`libGL.so.1` and `libEGL.so.1`), which desktops already have.
 
 **3. Get yt-dlp and Deno.**
 [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) finds the audio streams, and it needs a JavaScript runtime for the high quality ones.
@@ -480,5 +480,5 @@ To release, set the version in `Cargo.toml`, `gui/Cargo.toml` and the metainfo f
 ## Credits
 
 - [projectM](https://github.com/projectM-visualizer/projectm) (LGPL 2.1 or later) draws MilkDrop, which [Ryan Geiss](https://www.geisswerks.com/milkdrop/) made for Winamp.
-- The presets and their textures belong to their authors, named in each preset's name. They come from the packs of projectM and state no license.
+- The presets and their textures belong to their authors. The name of a preset usually says who they are. They come from the packs of projectM and state no license.
 - [All licenses of MilkDrop and what it uses](milkdrop/LICENSES.txt).
