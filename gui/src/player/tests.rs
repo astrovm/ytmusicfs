@@ -2525,6 +2525,9 @@ fn every_step_of_a_slider_is_useful(cx: &TestAppContext) {
         "Song 4"
     );
     assert_eq!(stage.read(|player| player.value(Slider::Scroll)), 0.6);
+    // Two steps are twice as far, up to the first song.
+    stage.update(|player, _, _| player.adjust(Slider::Scroll, 2));
+    assert_eq!(stage.read(|player| player.first_row), 0);
     // Nothing arrives, and it does not get to the end.
     stage.shelf.is_slow.store(true, Ordering::Relaxed);
     stage.press(Pane::Main, Act::Play);

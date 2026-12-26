@@ -694,6 +694,7 @@ mod tests {
         text.set(3, 2, rgb(40, 40, 40));
         text.set(35, 0, rgb(0, 150, 0));
         text.set(60, 4, rgb(0, 200, 0));
+        text.set(6, 0, rgb(0, 190, 0));
         text.set(20, 7, rgb(255, 255, 255));
         let files = [
             ("main.bmp", encoded(&plain(RED, 275, 116), Bmp)),

@@ -606,6 +606,9 @@ mod tests {
             assert_eq!(field.marked_text_range(window, cx), Some(4..6));
             let selected = field.selected_text_range(false, window, cx).unwrap();
             assert_eq!((selected.range, selected.reversed), (5..6, false));
+            field.replace_and_mark_text_in_range(None, "にほ", Some(0..1), window, cx);
+            let selected = field.selected_text_range(false, window, cx).unwrap();
+            assert_eq!((selected.range, selected.reversed), (4..5, false));
             // The next letters replace the ones that were not final.
             field.replace_and_mark_text_in_range(None, "日本", None, window, cx);
         });
