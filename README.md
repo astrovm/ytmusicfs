@@ -23,12 +23,20 @@ It comes with a window for the setup and the mount, and with a command for the t
 | Fedora/RHEL | `sudo dnf install fuse3` |
 | Arch Linux | `sudo pacman -S fuse3` |
 
-**2. Download YTMusicFS** from the [latest release](https://github.com/astrovm/ytmusicfs/releases/latest). Choose one:
+**2. Get YTMusicFS.** [Install it with Flatpak](https://flatpak.4st.li/apps/io.github.astrovm.YTMusicFS/install/), or run:
+
+```bash
+flatpak install https://flatpak.4st.li/io.github.astrovm.YTMusicFS.flatpakref
+```
+
+The window is then in your app menu, and it updates with your other Flatpaks.
+
+Or download a file from the [latest release](https://github.com/astrovm/ytmusicfs/releases/latest):
 
 | File | What you get | How to start it |
 | --- | --- | --- |
 | `.AppImage` | The window and the command, in one file | `chmod +x YTMusicFS-*.AppImage`, then open it. With a command, such as `./YTMusicFS-*.AppImage status`, it is `ytmusicfs`. |
-| `.flatpak` | The window, in your app menu | `flatpak install ./YTMusicFS-*.flatpak` |
+| `.flatpak` | The window, in your app menu, without updates | `flatpak install ./YTMusicFS-*.flatpak` |
 | `.tar.gz` | The command alone, for any distribution | `tar xf ytmusicfs-*.tar.gz`, then copy `ytmusicfs` to a folder in your `PATH`, such as `~/.local/bin` |
 
 `x86_64` is for Intel and AMD processors, and `aarch64` for ARM.
