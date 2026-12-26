@@ -74,6 +74,8 @@ impl Places {
             settings: folder("XDG_CONFIG_HOME", ".config").join("ytmusicfs/player.json"),
             skins: vec![
                 data.join("ytmusicfs/skins"),
+                data.join("audacious/Skins"),
+                // A Flatpak has its own data, and the skins stay where they are.
                 home.join(".local/share/audacious/Skins"),
                 Path::new("/").join(audacious),
                 // Where a Flatpak sees the programs of the computer.
@@ -84,10 +86,11 @@ impl Places {
 
     /// The skins in all folders, by name.
     fn find(&self) -> Vec<Found> {
-        let entries = self
-            .skins
-            .iter()
-            .filter_map(|folder| folder.read_dir().ok());
+        let mut folders: Vec<_> = self.skins.iter().collect();
+        // Usually, the data of the desktop is in the home folder.
+        folders.dedup();
+        let folders = folders.into_iter();
+        let entries = folders.filter_map(|folder| folder.read_dir().ok());
         let skins = entries.flatten().flatten().filter_map(|entry| {
             let path = entry.path();
             let is_file = path.extension().is_some_and(|kind| {
@@ -341,9 +344,29 @@ impl Player {
         }
     }
 
+    /// Asks the deck what it does. The sliders of a song end with the music.
+    fn ask_deck(&mut self) {
+        self.status = self.services.deck.status();
+        if self.status.state == State::Stopped {
+            self.give_sliders_back();
+        }
+    }
+
+    fn give_sliders_back(&mut self) {
+        if std::mem::take(&mut self.has_own_sliders) {
+            self.set_sliders(self.earlier);
+        }
+    }
+
+    /// Goes to a time in the song.
+    fn seek(&mut self, seconds: f64) {
+        self.services.deck.seek(seconds);
+        self.ask_deck();
+    }
+
     /// Finds out what happened in the deck.
     fn follow(&mut self) {
-        self.status = self.services.deck.status();
+        self.ask_deck();
         if let Some((_, id)) = self.next.filter(|next| next.0 == self.status.turn) {
             self.begin(id);
         }
@@ -411,7 +434,7 @@ impl Player {
         let song = entry.song.clone();
         self.list.set_failed(id, false);
         self.services.deck.play(&song);
-        self.status = self.services.deck.status();
+        self.ask_deck();
         self.begin(id);
     }
 
@@ -421,9 +444,7 @@ impl Player {
         self.letter = 0;
         self.show_current();
         self.plan();
-        if std::mem::take(&mut self.has_own_sliders) {
-            self.set_sliders(self.earlier);
-        }
+        self.give_sliders_back();
         self.earlier = self.settings.sliders;
         let song = self.list.playing().map(|entry| &entry.song.id);
         let own = song.and_then(|song| self.settings.songs_presets.get(song));
@@ -514,10 +535,10 @@ impl Player {
     }
 
     /// Goes to a part of the song, from 0 to 1.
-    fn seek(&mut self, position: f64) {
+    fn seek_part(&mut self, position: f64) {
+        self.follow();
         if let Some(length) = self.length() {
-            self.services.deck.seek(position * length);
-            self.status = self.services.deck.status();
+            self.seek(position * length);
         }
     }
 
@@ -563,7 +584,8 @@ impl Player {
 
     /// Does what a button, a menu or a key means.
     pub fn perform(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
-        let is_active = self.status.state != State::Stopped;
+        // The next song can have begun since the last tick.
+        self.follow();
         match act {
             Act::Previous => self.go(false),
             Act::Next => self.go(true),
@@ -585,12 +607,8 @@ impl Player {
             Act::Pause if self.status.state == State::Paused => self.services.deck.resume(),
             Act::Pause => self.services.deck.pause(),
             Act::Stop => self.services.deck.stop(),
-            Act::Skip(seconds) if is_active => {
-                self.services
-                    .deck
-                    .seek(self.status.seconds + f64::from(seconds));
-            }
-            Act::Skip(_) | Act::Menu(_) => {}
+            Act::Skip(seconds) => self.seek(self.status.seconds + f64::from(seconds)),
+            Act::Menu(_) => {}
             Act::Louder(step) => {
                 self.settings.volume = (self.settings.volume + step).clamp(0, 100);
                 self.set_volume();
@@ -637,7 +655,7 @@ impl Player {
             }
             act => self.change(act, window),
         }
-        self.status = self.services.deck.status();
+        self.ask_deck();
         self.fit(window);
         cx.notify();
     }
@@ -672,7 +690,7 @@ impl Player {
                     if act == Act::KeepForSong {
                         settings.songs_presets.insert(song, settings.sliders);
                         settings.is_automatic = true;
-                        self.has_own_sliders = true;
+                        self.has_own_sliders = self.status.state != State::Stopped;
                     }
                 }
             }

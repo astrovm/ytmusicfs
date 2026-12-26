@@ -813,6 +813,70 @@ fn each_song_can_have_its_own_sound(cx: &TestAppContext) {
 }
 
 #[gpui::test]
+fn the_sound_of_a_song_ends_with_the_music(cx: &TestAppContext) {
+    let mine = Sliders {
+        preamp: 0.,
+        bands: [6.; equalizer::BANDS],
+    };
+    let before = Settings {
+        sliders: mine,
+        current: Some(0),
+        ..settings("tone mono")
+    };
+    let mut stage = Stage::new(&before, cx);
+    let sliders = |stage: &Stage| stage.read(|player| player.settings.sliders.bands[0]);
+    let saved = |stage: &mut Stage| {
+        stage.update(|player, _, _| player.save());
+        stage.saved().sliders.bands[0]
+    };
+    // Nothing plays yet.
+    stage.perform(Act::KeepForSong);
+    assert_eq!((sliders(&stage), saved(&mut stage)), (6., 6.));
+
+    stage.update(|player, _, _| {
+        let own = player.settings.songs_presets.get_mut("tone").unwrap();
+        own.bands = [3.; equalizer::BANDS];
+    });
+    stage.press(Pane::Main, Act::Play);
+    assert_eq!((sliders(&stage), saved(&mut stage)), (3., 6.));
+    stage.press(Pane::Main, Act::Stop);
+    assert_eq!((sliders(&stage), saved(&mut stage)), (6., 6.));
+    // From now on, this is for all songs.
+    stage.perform(Act::Level(-12));
+    assert_eq!(saved(&mut stage), -12.);
+    stage.press(Pane::Main, Act::Play);
+    assert_eq!(sliders(&stage), 3.);
+    // The end of the list is also an end.
+    stage.update(|player, _, _| player.list.remove(|entry| entry.song.id == "mono"));
+    stage.perform(Act::Repeat);
+    stage.perform(Act::Repeat);
+    stage.listen(3.5);
+    stage.tick(1);
+    assert_eq!((stage.state(), sliders(&stage)), (State::Stopped, -12.));
+}
+
+#[gpui::test]
+fn a_jump_after_the_end_of_a_song_is_in_the_next_one(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("tone tone mono"), cx);
+    stage.press(Pane::Main, Act::Play);
+    stage.listen(2.9);
+    // The window has not seen yet that this is the next song.
+    listen(&stage.deck, 0.3);
+    stage.perform(Act::Skip(1));
+    assert_eq!(stage.list(), "tone >tone mono");
+    assert!((1. ..1.4).contains(&stage.seconds()), "{}", stage.seconds());
+    stage.listen(1.6);
+    listen(&stage.deck, 0.5);
+    // That one is over as well.
+    stage.click(Pane::List, stage.row(2));
+    stage.keys("delete");
+    assert_eq!(
+        (stage.list(), stage.state()),
+        ("tone tone".into(), State::Playing)
+    );
+}
+
+#[gpui::test]
 fn presets_have_names(cx: &TestAppContext) {
     let mut stage = Stage::new(&settings(""), cx);
     let rock = equalizer::presets().find(|preset| preset.0 == "Rock");
@@ -955,6 +1019,58 @@ fn a_picture_is_made_again_only_when_it_changes(cx: &TestAppContext) {
 }
 
 #[gpui::test]
+fn a_picture_shows_what_is_held_and_which_window_has_the_keyboard(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("tone"), cx);
+    let images = |stage: &Stage| {
+        stage.read(|player| {
+            let images = player.shown.each_ref().map(|shown| shown.image.clone());
+            images.map(|image| image.unwrap().as_bytes(0).unwrap().to_vec())
+        })
+    };
+    let still = images(&stage);
+    stage.cx.update(|window, _| window.activate_window());
+    stage.settle();
+    let active = images(&stage);
+    assert!(active[0] != still[0]);
+    assert!(active[1..] == still[1..]);
+
+    let play = stage.place(Pane::Main, &Control::Button(Act::Play));
+    stage.down(Pane::Main, play, |_| {});
+    let held = images(&stage);
+    assert!(held[0] != active[0]);
+    stage.drag(Pane::Main, (150, 30));
+    assert!(images(&stage) == active);
+    stage.up();
+    // A slider follows the pointer everywhere.
+    let (pane, place) = stage.slider(Slider::Volume);
+    stage.down(pane, (place.x + 30, place.y + 5), |_| {});
+    let held = images(&stage);
+    stage.drag(pane, (place.x + 30, place.y + 35));
+    assert!(images(&stage) == held);
+    stage.up();
+    assert!(images(&stage) != held);
+}
+
+#[gpui::test]
+fn a_picture_shows_the_time(cx: &TestAppContext) {
+    // Without a length, there is no other place that says it.
+    let mut stage = Stage::new(&settings(""), cx);
+    stage.perform(Act::Picture(Picture::Nothing));
+    stage.update(|player, _, cx| player.add(vec![song("tone")], true, cx));
+    stage.listen(0.5);
+    let mut image = |seconds| {
+        stage.update(|player, _, cx| {
+            player.status.seconds = seconds;
+            cx.notify();
+        });
+        stage.read(|player| player.shown[0].image.clone()).unwrap()
+    };
+    let first = image(1.1);
+    assert!(Arc::ptr_eq(&first, &image(1.9)));
+    assert!(!Arc::ptr_eq(&first, &image(2.)));
+}
+
+#[gpui::test]
 fn settings_are_saved_by_themselves(cx: &TestAppContext) {
     let mut stage = Stage::new(&settings("tone mono"), cx);
     stage.update(|player, _, _| player.ticks = 0);
@@ -1086,7 +1202,7 @@ fn the_list_can_change_in_the_last_seconds_of_a_song(cx: &TestAppContext) {
     assert_eq!(stage.list(), "tone >mono tone");
     stage.listen(1.5);
     assert_eq!(stage.list(), "tone mono >tone");
-    stage.update(|player, _, _| player.seek(0.));
+    stage.update(|player, _, _| player.seek_part(0.));
     stage.listen(0.2);
     assert_eq!(stage.read(|player| player.status.channels), 2);
     stage.press(Pane::Main, Act::Previous);
@@ -1113,7 +1229,7 @@ fn the_end_of_the_position_is_the_end_of_the_song(cx: &TestAppContext) {
     };
     let mut stage = Stage::new(&longer, cx);
     stage.press(Pane::Main, Act::Play);
-    stage.update(|player, _, _| player.seek(1.));
+    stage.update(|player, _, _| player.seek_part(1.));
     stage.listen(0.5);
     assert_eq!(stage.list(), "tone >mono");
 }
@@ -1137,7 +1253,7 @@ fn the_next_song_is_prepared_while_this_one_plays(cx: &TestAppContext) {
     stage.listen(0.2);
     stage.tick(3);
     eventually("the next song", || prepared(&stage) == [json!("mono")]);
-    // After the last song comes nothing.
+    // Now another one is the next, and after that one comes nothing.
     stage.click(Pane::List, stage.row(1));
     stage.keys("delete");
     stage.press(Pane::Main, Act::Next);
@@ -1147,9 +1263,9 @@ fn the_next_song_is_prepared_while_this_one_plays(cx: &TestAppContext) {
     let mut all = Vec::new();
     eventually("the last request", || {
         all.extend(prepared(&stage));
-        !all.is_empty()
+        all.contains(&json!("last"))
     });
-    assert_eq!(all, [json!("last")]);
+    assert_eq!(all, [json!("tone"), json!("last")]);
 }
 
 #[gpui::test]
@@ -1407,6 +1523,7 @@ fn the_places_are_those_of_the_desktop() {
         [
             path("/home/ana/.local/share/ytmusicfs/skins"),
             path("/home/ana/.local/share/audacious/Skins"),
+            path("/home/ana/.local/share/audacious/Skins"),
             path("/usr/share/audacious/Skins"),
             path("/run/host/usr/share/audacious/Skins"),
         ]
@@ -1416,8 +1533,9 @@ fn the_places_are_those_of_the_desktop() {
     assert_eq!(places.skins[0], path("/data/ytmusicfs/skins"));
     // A Flatpak has its own data, and the skins of Audacious stay where they are.
     let places = variables(&[("HOME", "/home/ana"), ("XDG_DATA_HOME", "/data")]);
+    assert_eq!(places.skins[1], path("/data/audacious/Skins"));
     assert_eq!(
-        places.skins[1],
+        places.skins[2],
         path("/home/ana/.local/share/audacious/Skins")
     );
 }
@@ -1430,9 +1548,11 @@ fn skins_are_found_by_name() {
     for name in ["one/A.wsz", "one/d.ZIP", "one/readme.txt"] {
         std::fs::write(fake.path(name), "").unwrap();
     }
+    // The usual desktop has two names for the same folder.
+    let skins = ["one", "missing", "two", "two"].map(|name| fake.path(name));
     let places = Places {
         settings: PathBuf::new(),
-        skins: vec![fake.path("one"), fake.path("missing"), fake.path("two")],
+        skins: skins.into(),
     };
     let found = places.find();
     let names: Vec<_> = found.iter().map(|skin| skin.name.as_str()).collect();
@@ -1497,7 +1617,9 @@ fn menus_follow_the_pointer_and_the_keyboard(cx: &TestAppContext) {
     assert_eq!(row(&stage), Some(10));
     stage.keys("down down");
     assert_eq!(row(&stage), Some(1));
-    stage.keys("up up");
+    stage.keys("up");
+    assert_eq!(row(&stage), Some(0));
+    stage.keys("up");
     assert_eq!(row(&stage), Some(10));
     let menu = stage.other();
     let item = menu.debug_bounds("Playback…").unwrap();
@@ -1800,6 +1922,8 @@ fn the_wheel_changes_what_is_below_it(cx: &TestAppContext) {
     assert_eq!(first(&stage), 5);
     stage.wheel(Pane::List, stage.row(2), 1.);
     assert_eq!(first(&stage), 2);
+    stage.wheel(Pane::List, stage.row(2), -2.);
+    assert_eq!(first(&stage), 5);
     let bands = |stage: &Stage| stage.read(|player| player.settings.sliders.bands);
     let band = |index| {
         let place = controls::band(index);
@@ -2241,6 +2365,20 @@ fn a_screen_reader_finds_everything(cx: &TestAppContext) {
     assert_eq!(settings.volume, 85);
     assert!((settings.sliders.preamp + 1.).abs() < 0.001);
     assert_eq!(stage.state(), State::Playing);
+}
+
+#[gpui::test]
+fn the_middle_of_a_band_is_easy_to_find(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings(""), cx);
+    let mut slide = |value| {
+        stage.update(|player, _, _| player.slide(Slider::Band(1), value));
+        stage.read(|player| player.settings.sliders.bands[0])
+    };
+    assert_eq!(
+        [slide(0.484375), slide(0.4875), slide(0.5125)],
+        [0.375, 0., 0.]
+    );
+    assert_eq!(slide(0.515625), -0.375);
 }
 
 #[gpui::test]

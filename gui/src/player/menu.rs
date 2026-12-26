@@ -25,6 +25,12 @@ pub struct Item {
     pub keys: &'static str,
 }
 
+impl Item {
+    fn mark(&self) -> &'static str {
+        if self.is_on == Some(true) { "✓" } else { "" }
+    }
+}
+
 /// A skin that was found on this computer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
@@ -175,15 +181,16 @@ pub fn close(window: WindowHandle<View>, cx: &mut App) {
     let _gone = window.update(cx, |_, window, _| window.remove_window());
 }
 
-/// The size of a menu with this many items, and its corner below a place on the screen. The corner
-/// is for X11, which leaves it to the program.
+/// The size of a menu with this many items, and its corner on the screen, below a place in a
+/// window with this origin. The corner is for X11, which leaves it to the program.
 fn area(
     count: usize,
     place: Bounds<Pixels>,
+    window: Point<Pixels>,
     screen: Option<Bounds<Pixels>>,
 ) -> (Size<Pixels>, Point<Pixels>) {
     let wanted = size(px(WIDTH), px(count as f32 * ROW + 2. * EDGE));
-    let corner = place.bottom_left();
+    let corner = window + place.bottom_left();
     screen.map_or((wanted, corner), |screen| {
         let wanted = wanted.min(&size(wanted.width, screen.size.height * 0.9));
         let last = screen.bottom_right() - point(wanted.width, wanted.height);
@@ -201,19 +208,19 @@ impl Open {
     ) -> Task<anyhow::Result<WindowHandle<View>>> {
         let owner = parent.window_handle();
         let screen = parent.display(cx).map(|display| display.bounds());
-        let (wanted, corner) = area(
-            self.items.len(),
-            self.place + parent.bounds().origin,
-            screen,
-        );
+        let (wanted, corner) = area(self.items.len(), self.place, parent.bounds().origin, screen);
         let anchored = WindowKind::AnchoredPopup(popup::PopupOptions {
             parent: owner,
             anchor_rect: self.place,
             anchor: popup::PopupAnchor::BottomLeft,
             gravity: popup::PopupGravity::BottomRight,
-            constraint_adjustment: popup::PopupConstraintAdjustment::SLIDE_X
-                | popup::PopupConstraintAdjustment::SLIDE_Y
-                | popup::PopupConstraintAdjustment::RESIZE_Y,
+            constraint_adjustment: [
+                popup::PopupConstraintAdjustment::SLIDE_X,
+                popup::PopupConstraintAdjustment::SLIDE_Y,
+                popup::PopupConstraintAdjustment::RESIZE_Y,
+            ]
+            .into_iter()
+            .collect(),
             offset: Point::default(),
             // The keyboard stays with the player, which passes on what it says.
             grab: false,
@@ -290,6 +297,7 @@ impl Render for View {
             let (player, hovered) = (self.player.clone(), self.player.clone());
             let picked = self.window;
             let act = item.act.clone();
+            let is_chosen = chosen == Some(index);
             div()
                 .id(index)
                 .debug_selector(|| item.name.to_string())
@@ -306,15 +314,11 @@ impl Render for View {
                 .px_3()
                 .rounded_lg()
                 .cursor_pointer()
-                .when(chosen == Some(index), |row| {
+                .aria_selected(is_chosen)
+                .when(is_chosen, |row| {
                     row.bg(theme.accent).text_color(theme.on_accent)
                 })
-                .child(
-                    div()
-                        .w(px(16.))
-                        .flex_none()
-                        .when(item.is_on == Some(true), |mark| mark.child("✓")),
-                )
+                .child(div().w(px(16.)).flex_none().child(item.mark()))
                 .child(div().flex_1().truncate().child(item.name.clone()))
                 .child(div().flex_none().text_sm().child(item.keys))
                 .on_hover(move |is_over, _, cx| {
@@ -404,6 +408,23 @@ mod tests {
     }
 
     #[test]
+    fn what_is_on_has_a_mark() {
+        let mark = |is_on| {
+            let item = Item {
+                name: "Shuffle".into(),
+                act: Act::Shuffle,
+                is_on,
+                keys: "S",
+            };
+            item.mark()
+        };
+        assert_eq!(
+            [mark(Some(true)), mark(Some(false)), mark(None)],
+            ["✓", "", ""]
+        );
+    }
+
+    #[test]
     fn a_menu_is_only_a_menu() {
         let bounds = Bounds::new(point(px(1.), px(2.)), size(px(3.), px(4.)));
         let options = options(WindowKind::PopUp, bounds);
@@ -426,19 +447,20 @@ mod tests {
         let screen = Bounds::new(point(px(100.), px(0.)), size(px(1000.), px(600.)));
         let place = |x: f32, y: f32| Bounds::new(point(px(x), px(y)), size(px(9.), px(9.)));
         let two = size(px(340.), px(112.));
+        let window = point(px(150.), px(30.));
         for (x, y, corner) in [
-            (200., 50., (200., 59.)),
-            (1000., 550., (760., 488.)),
-            (0., -90., (100., 0.)),
+            (50., 20., (200., 59.)),
+            (850., 520., (760., 488.)),
+            (-150., -120., (100., 0.)),
         ] {
             let corner = point(px(corner.0), px(corner.1));
-            assert_eq!(area(2, place(x, y), Some(screen)), (two, corner));
+            assert_eq!(area(2, place(x, y), window, Some(screen)), (two, corner));
         }
         // A long one scrolls.
-        let (long, corner) = area(20, place(200., 50.), Some(screen));
+        let (long, corner) = area(20, place(50., 20.), window, Some(screen));
         assert_eq!((long.height, corner.y), (px(540.), px(59.)));
         let usual = (size(px(340.), px(976.)), point(px(200.), px(59.)));
-        assert_eq!(area(20, place(200., 50.), None), usual);
+        assert_eq!(area(20, place(50., 20.), window, None), usual);
     }
 
     #[gpui::test]
@@ -458,6 +480,11 @@ mod tests {
         menu.simulate_accessibility_activation();
         assert_eq!(nodes(menu, "Playlist")[0]["toggled"], "False");
         assert_eq!(nodes(menu, "Playlist")[0]["role"], "MenuItem");
+        stage.keys("down");
+        let mut is_chosen = |name: &str| nodes(menu, name)[0]["selected"].clone();
+        assert_eq!(is_chosen("Playlist"), false);
+        let first = stage.read(|player| player.menu.as_ref().unwrap().items[0].name.clone());
+        assert_eq!(is_chosen(&first), true);
     }
 
     #[gpui::test]

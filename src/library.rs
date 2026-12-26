@@ -92,8 +92,10 @@ impl Track {
 pub struct Listing {
     pub tracks: Vec<Track>,
     names: HashMap<String, usize>,
-    /// When the tracks were fetched, in seconds since 1970.
+    /// When the tracks were saved, in seconds since 1970.
     time: f64,
+    /// When YouTube sent them.
+    fetched: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -154,13 +156,13 @@ pub struct Library {
 }
 
 impl Listing {
-    /// Gives every track its own name: one that is taken gets the video ID added. `time` is
-    /// when the tracks were fetched.
-    pub fn new(tracks: Vec<Track>, time: f64) -> Self {
+    /// Gives every track its own name: one that is taken gets the video ID added.
+    pub fn new(tracks: Vec<Track>, time: f64, fetched: f64) -> Self {
         let mut listing = Self {
             tracks: Vec::with_capacity(tracks.len()),
             names: HashMap::with_capacity(tracks.len()),
             time,
+            fetched,
         };
         let mut ids = HashSet::new();
         for mut track in tracks {
@@ -188,12 +190,7 @@ impl Listing {
     }
 
     fn is_current(&self) -> bool {
-        self.is_within(MAX_AGE_SECONDS)
-    }
-
-    /// Whether the tracks were fetched in the last seconds, as many as this.
-    pub fn is_within(&self, seconds: f64) -> bool {
-        is_within(unix_now() - self.time, seconds)
+        is_within(unix_now() - self.time, MAX_AGE_SECONDS)
     }
 }
 
@@ -251,6 +248,8 @@ impl Library {
             );
             folders.clone_from(&known);
         }
+        // Whoever asks for the folders again also wants the songs that failed a moment ago.
+        lock(&self.state).paused.clear();
         self.store.set(REGISTRY_KEY, &folders);
         info!("The library has {} folders", folders.len());
         // Tracks are saved by path, and another folder can have had this one until now. The
@@ -304,7 +303,10 @@ impl Library {
         }
         // Another process can have found a replacement while this one saved the list.
         let tracks = self.with_replacements(tracks);
-        let listing = Arc::new(Listing::new(tracks, saved.time));
+        // Earlier versions did not save it.
+        let fetched = self.store.get_old(&fetched_key(path));
+        let fetched = fetched.map_or(saved.time, |fetched| fetched.time);
+        let listing = Arc::new(Listing::new(tracks, saved.time, fetched));
         self.remember(path, &listing);
         Some(listing)
     }
@@ -317,9 +319,11 @@ impl Library {
 
     /// Like [`Self::peek`], and also answers for a folder that was just empty or failed.
     pub fn peek_recent(&self, path: &str) -> Option<Result<Arc<Listing>>> {
-        if let Some(listing) = self.peek(path) {
-            return Some(Ok(listing));
-        }
+        self.peek(path).map(Ok).or_else(|| self.paused(path))
+    }
+
+    /// What a folder said that was just empty or failed.
+    fn paused(&self, path: &str) -> Option<Result<Arc<Listing>>> {
         let state = lock(&self.state);
         let pause = state.paused.get(path)?;
         is_within(pause.since.elapsed(), self.pause)
@@ -331,6 +335,22 @@ impl Library {
         self.one_at_a_time(folder, || {
             self.peek_recent(&folder.path)
                 .unwrap_or_else(|| Ok(self.fetch(folder)?.0))
+        })
+    }
+
+    /// The tracks of a folder, fetched again if that was last done before this time. Also
+    /// returns whether they are new. Old ones are better than none.
+    pub fn listing_since(&self, folder: &Folder, time: f64) -> Result<(Arc<Listing>, bool)> {
+        self.one_at_a_time(folder, || {
+            let is_paused = self.paused(&folder.path).is_some();
+            let is_enough = |known: &Arc<Listing>| is_paused || known.fetched >= time;
+            match self.peek_recent(&folder.path) {
+                Some(known) if known.as_ref().map_or(true, is_enough) => Ok((known?, false)),
+                known => {
+                    let new = self.fetch(folder).map(|new| (new.0, true));
+                    new.or_else(|error| Ok((known.unwrap_or(Err(error))?, false)))
+                }
+            }
         })
     }
 
@@ -401,7 +421,9 @@ impl Library {
             self.update_likes(&ids, is_complete);
         }
         self.keep_names(&folder.path, &mut tracks);
-        let listing = self.save(&folder.path, self.with_replacements(tracks));
+        let tracks = self.with_replacements(tracks);
+        let listing = self.save(&folder.path, tracks, unix_now());
+        self.store.set(&fetched_key(&folder.path), true);
         info!("{} has {} tracks", folder.path, listing.tracks.len());
         Ok((listing, ids))
     }
@@ -479,8 +501,8 @@ impl Library {
         lock(&self.state).paused.insert(folder.path.clone(), pause);
     }
 
-    fn save(&self, path: &str, tracks: Vec<Track>) -> Arc<Listing> {
-        let listing = Arc::new(Listing::new(tracks, unix_now()));
+    fn save(&self, path: &str, tracks: Vec<Track>, fetched: f64) -> Arc<Listing> {
+        let listing = Arc::new(Listing::new(tracks, unix_now(), fetched));
         self.store.set(&tracks_key(path), &listing.tracks);
         self.remember(path, &listing);
         listing
@@ -686,7 +708,7 @@ impl Library {
             let mut tracks = listing.tracks.clone();
             change(&mut tracks);
             if tracks != listing.tracks {
-                let _listing = self.save(path, tracks);
+                let _listing = self.save(path, tracks, listing.fetched);
             }
         }
     }
@@ -698,6 +720,12 @@ pub fn parent_and_name(path: &str) -> (&str, &str) {
 
 fn tracks_key(path: &str) -> String {
     format!("{path}_processed")
+}
+
+/// The time of this row is when the tracks were fetched. The one of the tracks also changes with
+/// each replacement.
+fn fetched_key(path: &str) -> String {
+    format!("fetched:{path}")
 }
 
 fn unavailable_key(id: &str) -> String {
@@ -1035,11 +1063,11 @@ mod tests {
 
     #[test]
     fn an_old_list_is_fetched_again() {
-        let listing = |time| Listing::new(Vec::new(), time);
+        let listing = |time| Listing::new(Vec::new(), time, 0.0);
         assert!(listing(unix_now() - MAX_AGE_SECONDS + 60.0).is_current());
         assert!(!listing(unix_now() - MAX_AGE_SECONDS - 1.0).is_current());
         let setup = setup();
-        let old = Arc::new(Listing::new(vec![track(&entry("a", "A", "B"))], 0.0));
+        let old = Arc::new(Listing::new(vec![track(&entry("a", "A", "B"))], 0.0, 0.0));
         setup.library.remember("/playlists/Mix", &old);
         assert!(setup.library.peek("/playlists/Mix").is_none());
     }
@@ -1080,7 +1108,7 @@ mod tests {
                 total,
             };
             let known: Vec<_> = known.iter().map(|id| track(&entry(id, id, "A"))).collect();
-            let tracks = Listing::new(merge(&fetched, &known)?, 0.0).tracks;
+            let tracks = Listing::new(merge(&fetched, &known)?, 0.0, 0.0).tracks;
             Some(tracks.into_iter().map(|track| track.id).collect::<Vec<_>>())
         };
         let list = |ids: &[&str]| Some(ids.iter().map(|&id| id.to_owned()).collect::<Vec<_>>());
@@ -1662,7 +1690,7 @@ mod tests {
         ];
         let tracks = tracks.iter().map(track).collect();
         assert_eq!(
-            names(&Listing::new(tracks, 0.0)),
+            names(&Listing::new(tracks, 0.0, 0.0)),
             ["B - Same.m4a", "B - Same [c].m4a", "B - Same [c] [c].m4a"]
         );
         let items = [
@@ -1754,13 +1782,13 @@ mod tests {
             let tracks: Vec<_> = entries
                 .map(|(index, title)| track(&entry(&index.to_string(), title, "A")))
                 .collect();
-            let listing = Listing::new(tracks, 0.0);
+            let listing = Listing::new(tracks, 0.0, 0.0);
             prop_assert_eq!(listing.tracks.len(), titles.len());
             for (index, track) in listing.tracks.iter().enumerate() {
                 prop_assert_eq!(listing.names[&track.filename], index);
             }
             // Saving and loading a list does not change the names.
-            let again = Listing::new(listing.tracks.clone(), 0.0);
+            let again = Listing::new(listing.tracks.clone(), 0.0, 0.0);
             prop_assert_eq!(again.tracks, listing.tracks);
         }
     }

@@ -4,7 +4,7 @@
 //! Each gets one line back, in any order: `{"id": 1, "ok": [...]}` or `{"id": 1, "error": "..."}`.
 //! After the answer to `read` come as many bytes of the song as it says.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 
@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 
 use crate::api::{Song, join_artists};
 use crate::fs::{Core, OpenFile};
-use crate::library::{Folder, Kind, Listing, NAMELESS};
-use crate::util::lock;
+use crate::library::{Folder, Kind, NAMELESS};
+use crate::util::{lock, unix_now};
 use crate::ytdlp::{Entry, video_id};
 
 /// The most that one request can read.
@@ -87,8 +87,8 @@ struct Player<'a> {
     core: &'a Arc<Core>,
     output: Mutex<&'a mut (dyn Write + Send)>,
     files: Mutex<HashMap<u64, Arc<OpenFile>>>,
-    /// The folders whose songs have to be fetched again.
-    outdated: Mutex<HashSet<String>>,
+    /// When the window last asked for what is new. Songs from before that are fetched again.
+    asked: Mutex<f64>,
 }
 
 /// Answers requests until there are no more, then stops the core.
@@ -97,7 +97,7 @@ pub fn serve(core: &Arc<Core>, input: &mut dyn BufRead, output: &mut (dyn Write 
         core,
         output: Mutex::new(output),
         files: Mutex::default(),
-        outdated: Mutex::default(),
+        asked: Mutex::default(),
     };
     std::thread::scope(|scope| {
         for line in input.lines().map_while(Result::ok) {
@@ -167,15 +167,16 @@ impl Player<'_> {
 
     fn folders(&self, new: bool) -> Result<Value> {
         let library = &self.core.library;
+        let now = unix_now();
+        // A mount deletes what is saved some seconds after someone asks for it.
+        let new = new || self.core.will_be_cleared();
         if new || !library.load_saved() {
             library.refresh_folders()?;
         }
-        let folders = library.folders();
         if new {
-            let paths = folders.iter().map(|folder| folder.path.clone());
-            lock(&self.outdated).extend(paths);
+            *lock(&self.asked) = now;
         }
-        Ok(folders.iter().map(listed_folder).collect())
+        Ok(library.folders().iter().map(listed_folder).collect())
     }
 
     fn songs(&self, folder: &str) -> Result<Value> {
@@ -186,7 +187,12 @@ impl Player<'_> {
         }
         let found = library.folder(folder);
         let found = found.context("This folder is not in your library anymore")?;
-        let listing = self.listing(&found)?;
+        // A mount looks for new ones itself, but there may be none.
+        let since = lock(&self.asked).max(unix_now() - DAY);
+        let (listing, is_new) = library.listing_since(&found, since)?;
+        if is_new {
+            self.core.check_dead(folder);
+        }
         let songs = listing
             .tracks
             .iter()
@@ -202,24 +208,6 @@ impl Player<'_> {
             })
         });
         Ok(songs.collect())
-    }
-
-    /// The tracks of a folder. A mount looks for new ones itself, but there may be none.
-    fn listing(&self, folder: &Folder) -> Result<Arc<Listing>> {
-        let library = &self.core.library;
-        let is_outdated = |known: &Arc<Listing>| {
-            !known.is_within(DAY) || lock(&self.outdated).contains(&folder.path)
-        };
-        let Some(known) = library.peek(&folder.path).filter(is_outdated) else {
-            return library.listing(folder);
-        };
-        let Ok(new) = library.refresh(folder) else {
-            // The library has logged the reason, and old tracks are better than none.
-            return Ok(known);
-        };
-        lock(&self.outdated).remove(&folder.path);
-        self.core.check_dead(&folder.path);
-        Ok(new)
     }
 
     /// YouTube can say for a while that a song is gone.
@@ -331,6 +319,7 @@ fn parse_link(link: &str) -> Option<Link> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::fs::Trigger;
     use crate::fs::tests::{Setup, quick, setup};
     use fake_youtube::{Answer, audio, eventually};
     use std::io::{BufReader, PipeWriter, Read, pipe};
@@ -520,11 +509,111 @@ mod tests {
         // Better than nothing.
         assert_eq!(third.mix(), ["One", "Two"]);
         third.setup.youtube.set_playlist("PL1", &songs);
+        // It does not ask for them again right away, unless the user does.
+        assert_eq!(third.mix(), ["One", "Two"]);
+        third.ask(json!({"do": "folders", "new": true}));
         assert_eq!(third.mix(), ["Two"]);
         // Meanwhile, it looks whether the dead one plays again.
         eventually("the dead song", || third.mix() == ["Two", "Three"]);
         assert_eq!(third.setup.youtube.calls_about("a3"), 1);
         third.close();
+    }
+
+    #[test]
+    fn a_replacement_does_not_make_an_old_list_new() {
+        let mut first = window();
+        assert_eq!(first.mix(), ["One", "Two"]);
+        let songs = [("a2", "Two", "Artist", 100), ("a3", "Three", "Artist", 61)];
+        first.setup.youtube.set_playlist("PL1", &songs);
+        let mut second = first.reopen_after(DAY * 20.);
+        let song = Song {
+            id: "b1".into(),
+            title: "One".into(),
+            artists: vec!["Artist".into()],
+            duration: Some(61),
+        };
+        let library = &second.setup.core.library;
+        library.load_saved();
+        // The list is in memory, as in a window that shows it.
+        assert_eq!(library.peek("/playlists/Mix").unwrap().tracks.len(), 2);
+        library.replace_track("a1", &song);
+        assert_eq!(second.mix(), ["Two", "Three"]);
+        second.close();
+    }
+
+    #[test]
+    fn many_requests_for_the_same_songs_fetch_them_once() {
+        let mut first = window();
+        first.mix();
+        let mut second = first.reopen_after(DAY * 2.);
+        second.ask(json!({"do": "folders", "new": false}));
+        let fetched = |window: &Window| window.setup.youtube.calls_about("PL1");
+        let before = fetched(&second);
+        let mix = json!({"do": "songs", "folder": "/playlists/Mix"});
+        let ask_often = |window: &mut Window| {
+            let ids: Vec<_> = (0..4).map(|_| window.send(mix.clone())).collect();
+            for _ in ids {
+                assert_eq!(window.answer()["ok"].as_array().unwrap().len(), 2);
+            }
+        };
+        ask_often(&mut second);
+        assert_eq!(fetched(&second), before + 1);
+        // Nor do they all wait for a failure.
+        let mut third = second.reopen_after(DAY * 2.);
+        third.ask(json!({"do": "folders", "new": false}));
+        let offline = ["ERROR: Offline".into()];
+        third.setup.youtube.set_ytdlp("PL1", &offline);
+        ask_often(&mut third);
+        assert_eq!(fetched(&third), before + 2);
+        third.close();
+    }
+
+    #[test]
+    fn dead_songs_do_not_keep_the_others_waiting() {
+        let mut first = window();
+        let ids: Vec<_> = (0..8).map(|number| format!("dead{number}")).collect();
+        let mut songs = vec![("a1", "One", "Artist", 61)];
+        songs.extend(ids.iter().map(|id| (id.as_str(), "Dead", "Artist", 61)));
+        first.setup.youtube.set_playlist("PL1", &songs);
+        first.mix();
+        for id in &ids {
+            first.setup.youtube.set_ytdlp(id, &["HANG".into()]);
+            let library = &first.setup.core.library;
+            library.mark_unavailable(id, "/playlists/Mix/Dead.m4a", "gone");
+        }
+        let mut second = first.reopen_after(DAY * 2.);
+        assert_eq!(second.mix(), ["One"]);
+        let checked = |window: &Window| {
+            let calls = |id: &String| window.setup.youtube.calls_about(id);
+            ids.iter().map(calls).sum::<usize>()
+        };
+        eventually("the first dead song", || checked(&second) > 0);
+        // Someone looks for changes while it does that.
+        second.ask(json!({"do": "folders", "new": true}));
+        assert_eq!(second.mix(), ["One"]);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(checked(&second), 1);
+        let start = std::time::Instant::now();
+        let file = second.ask(json!({"do": "open", "song": "a1"}))["id"].clone();
+        second.read(file.as_u64().unwrap(), 0, 10);
+        assert!(start.elapsed().as_secs() < 10);
+        second.close();
+    }
+
+    #[test]
+    fn changes_that_the_mount_has_not_seen_count_already() {
+        for trigger in [Trigger::Refresh, Trigger::Clear] {
+            let mut window = window();
+            assert_eq!(window.mix(), ["One", "Two"]);
+            let songs = [("a2", "Two", "Artist", 100), ("a3", "Three", "Artist", 61)];
+            window.setup.youtube.set_playlist("PL1", &songs);
+            window.ask(json!({"do": "folders", "new": false}));
+            assert_eq!(window.mix(), ["One", "Two"]);
+            window.setup.trigger(trigger);
+            window.ask(json!({"do": "folders", "new": false}));
+            assert_eq!(window.mix(), ["Two", "Three"]);
+            window.close();
+        }
     }
 
     #[test]

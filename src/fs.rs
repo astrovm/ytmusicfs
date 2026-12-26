@@ -159,11 +159,21 @@ struct Refresh {
     playlist_prefetch: Prefetch,
 }
 
+/// Tracks that something is done with in the background, one after the other.
 #[derive(Default)]
-struct Precache {
+struct Waiting {
     /// Paths and video IDs.
     queue: VecDeque<(String, String)>,
     running: bool,
+}
+
+impl Waiting {
+    /// The next track. Without one, the work is over.
+    fn next(&mut self) -> Option<(String, String)> {
+        let next = self.queue.pop_front();
+        self.running = next.is_some();
+        next
+    }
 }
 
 pub struct Core {
@@ -179,7 +189,9 @@ pub struct Core {
     tasks: Arc<Tasks>,
     pub stats: Arc<Stats>,
     refresh: Mutex<Refresh>,
-    precache: Mutex<Precache>,
+    precache: Mutex<Waiting>,
+    /// Dead tracks that may play again.
+    dead: Mutex<Waiting>,
 }
 
 impl Core {
@@ -249,6 +261,7 @@ impl Core {
                 playlist_prefetch: Prefetch::default(),
             }),
             precache: Mutex::default(),
+            dead: Mutex::default(),
         }))
     }
 
@@ -502,12 +515,28 @@ impl Core {
     }
 
     /// Looks whether the dead tracks of a folder play again, without waiting for the answers.
-    pub fn check_dead(&self, folder: &str) {
-        for (id, path) in self.library.unavailable_in(folder) {
-            let repairer = Arc::clone(&self.repairer);
-            self.tasks.spawn(Pool::Repair, move || {
-                repairer.check(&id, Some(&path));
-            });
+    /// Only one at a time, because songs that play need `yt-dlp` too.
+    pub fn check_dead(self: &Arc<Self>, folder: &str) {
+        let tracks = self.library.unavailable_in(folder).into_iter();
+        let mut dead = lock(&self.dead);
+        dead.queue.extend(tracks.map(|(id, path)| (path, id)));
+        if !dead.queue.is_empty() && !dead.running {
+            dead.running = true;
+            let core = Arc::clone(self);
+            self.tasks.spawn(Pool::Repair, move || core.run_dead());
+        }
+    }
+
+    fn run_dead(&self) {
+        loop {
+            let next = lock(&self.dead).next();
+            let Some((path, id)) = next.filter(|_| !self.tasks.stopping()) else {
+                return;
+            };
+            // It can be in several folders.
+            if self.library.unavailable(&id).is_some() {
+                self.repairer.check(&id, Some(&path));
+            }
         }
     }
 
@@ -584,6 +613,13 @@ impl Core {
             "recent_handles": self.reader.recent_handles(),
         });
         format!("{status}\n").into_bytes()
+    }
+
+    /// Whether the mount was asked to forget the library and has not done it yet.
+    pub fn will_be_cleared(&self) -> bool {
+        let folder = &self.settings.cache_dir;
+        let is_asked = |trigger: Trigger| folder.join(trigger.file_name()).exists();
+        is_asked(Trigger::Clear) || is_asked(Trigger::Refresh)
     }
 
     /// Does what other commands asked for. Returns whether the library must be fetched again.
@@ -799,17 +835,10 @@ impl Core {
                     return;
                 }
             }
-            let (path, id) = {
-                let mut precache = lock(&self.precache);
-                let Some(next) = precache.queue.pop_front() else {
-                    precache.running = false;
-                    return;
-                };
-                next
-            };
-            if self.tasks.stopping() {
+            let next = lock(&self.precache).next();
+            let Some((path, id)) = next.filter(|_| !self.tasks.stopping()) else {
                 return;
-            }
+            };
             debug!("Caching {path} before it is played");
             self.stats.count("precache_started");
             self.stats.count(if self.reader.precache(&id, &path) {
@@ -1536,6 +1565,20 @@ pub mod tests {
     }
 
     #[test]
+    fn a_dead_track_of_two_folders_is_checked_once() {
+        let setup = setup(quick());
+        let core = &setup.core;
+        let path = "/playlists/Mix/Artist - One.m4a";
+        setup.youtube.set_track("a1", "141", &audio(5000, 1));
+        core.library.mark_unavailable("a1", path, "gone");
+        let track = (path.to_owned(), "a1".to_owned());
+        lock(&core.dead).queue.extend([track.clone(), track]);
+        core.run_dead();
+        assert!(core.library.unavailable("a1").is_none());
+        assert_eq!(setup.youtube.calls_about("a1"), 1);
+    }
+
+    #[test]
     fn triggers_differ_in_what_they_delete() {
         let setup = setup(quick());
         let core = &setup.core;
@@ -1710,7 +1753,7 @@ pub mod tests {
                 artist: None,
                 duration_seconds: None,
             });
-            let listing = Listing::new(tracks.collect(), 0.0);
+            let listing = Listing::new(tracks.collect(), 0.0, 0.0);
             setup.core.schedule_precache(path, &listing);
             status(&setup.core)["precache"]["queue_depth"]
                 .as_u64()

@@ -201,6 +201,25 @@ impl Field {
         (text, runs)
     }
 
+    /// Where the selected letters and the cursor are.
+    fn marks(
+        &self,
+        line: &ShapedLine,
+        place: Bounds<Pixels>,
+    ) -> (Option<Bounds<Pixels>>, Bounds<Pixels>) {
+        let at = |index| place.left() + line.x_for_index(index);
+        let selection = self.selection();
+        let selected = (!selection.is_empty()).then(|| {
+            Bounds::from_corners(
+                point(at(selection.start), place.top()),
+                point(at(selection.end), place.bottom()),
+            )
+        });
+        let cursor = point(at(self.end), place.top());
+        let cursor = Bounds::new(cursor, size(px(2.), place.size.height));
+        (selected, cursor)
+    }
+
     /// Prepares the line for drawing.
     fn shape(&self, theme: Theme, window: &Window) -> ShapedLine {
         let style = window.text_style();
@@ -329,20 +348,7 @@ impl Render for Field {
             move |bounds, (line, place), window, cx| {
                 let field = entity.read(cx);
                 let focus = field.focus.clone();
-                let at = |index| place.left() + line.x_for_index(index);
-                let selection = field.selection();
-                let is_empty = field.text.is_empty();
-                let cursor = if is_empty {
-                    place.left()
-                } else {
-                    at(field.end)
-                };
-                let selected = (!is_empty && !selection.is_empty()).then(|| {
-                    Bounds::from_corners(
-                        point(at(selection.start), place.top()),
-                        point(at(selection.end), place.bottom()),
-                    )
-                });
+                let (selected, cursor) = field.marks(&line, place);
                 window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx);
                 if let Some(selected) = selected {
                     let mut color = theme.accent;
@@ -359,8 +365,6 @@ impl Render for Field {
                     cx,
                 );
                 if focus.is_focused(window) {
-                    let cursor =
-                        Bounds::new(point(cursor, place.top()), size(px(2.), place.size.height));
                     window.paint_quad(fill(cursor, theme.text));
                 }
             },
@@ -609,6 +613,8 @@ mod tests {
         input(cx, &mut |field, window, cx| {
             field.replace_text_in_range(None, "日本語", window, cx);
             assert_eq!(field.marked_text_range(window, cx), None);
+            let selected = field.selected_text_range(false, window, cx).unwrap();
+            assert_eq!((selected.range, selected.reversed), (7..7, false));
             field.replace_text_in_range(Some(0..1), "x", window, cx);
         });
         assert_eq!(shown(&field, cx), "x|😀b日本語");
@@ -624,6 +630,15 @@ mod tests {
             let selected = field.selected_text_range(false, window, cx).unwrap();
             assert_eq!((selected.range, selected.reversed), (1..2, true));
             let (line, bounds) = field.line.clone().unwrap();
+            let (letter, cursor) = field.marks(&line, bounds);
+            let letter = letter.unwrap();
+            assert_eq!(
+                (letter.origin, letter.size.height),
+                (cursor.origin, bounds.size.height)
+            );
+            assert_eq!(letter.right(), bounds.left() + line.x_for_index(2));
+            assert_eq!(cursor.left(), bounds.left() + line.x_for_index(1));
+            assert_eq!(cursor.size, size(px(2.), bounds.size.height));
             let visible = Bounds::new(bounds.origin + point(px(50.), px(0.)), bounds.size);
             let place = field.bounds_for_range(1..2, visible, window, cx).unwrap();
             assert_eq!(place.left(), bounds.left() + line.x_for_index(1));
@@ -638,6 +653,8 @@ mod tests {
             field.text = "語".into();
             let index = field.character_index_for_point(place.top_right(), window, cx);
             assert_eq!(index, Some(0));
+            field.end = field.start;
+            assert_eq!(field.marks(&line, bounds).0, None);
             field.line = None;
             assert_eq!(field.bounds_for_range(0..1, bounds, window, cx), None);
             assert_eq!(

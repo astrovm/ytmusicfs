@@ -148,8 +148,9 @@ impl Equalizer {
             return;
         }
         let preamp = 10_f64.powf(f64::from(self.sliders.preamp) / 20.);
-        // The highest ones are not in sound with few frames per second.
-        let audible = FREQUENCIES.map(|frequency| frequency * 2. < f64::from(rate));
+        // The highest ones are not in sound with few frames per second. A filter needs a little
+        // more than two frames for each wave.
+        let audible = FREQUENCIES.map(|frequency| frequency * 2.1 < f64::from(rate));
         for frame in frames {
             let mut sound = frame.map(|sample| f64::from(sample) * preamp);
             for (filter, audible) in self.filters.iter_mut().zip(audible) {
@@ -234,6 +235,9 @@ mod tests {
         // These are not in the sound, and would make it explode.
         let mut equalizer = with(|sliders| sliders.bands[7..].fill(12.));
         assert!(gain(&mut equalizer, 1000., 22_050).abs() < 0.01);
+        // Just at the limit.
+        assert!(gain(&mut equalizer, 16_000., 33_600).abs() < 6.);
+        assert!(gain(&mut equalizer, 16_000., 33_601) > 11.);
     }
 
     #[test]

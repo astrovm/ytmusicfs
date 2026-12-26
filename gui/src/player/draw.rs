@@ -160,17 +160,15 @@ impl Scene<'_> {
             let kilohertz = digits(self.status.rate / 1000, 2);
             self.skin.write(canvas, &kilohertz, 156, 43, 10);
         }
-        if skin::can_write(self.words) {
-            let count = (WORDS.width / LETTER_WIDTH + 1) as usize;
-            let words = visible(self.words, self.letter, count);
-            let words = format!("{words:count$}");
-            self.skin
-                .write(canvas, &words, WORDS.x, WORDS.y, WORDS.width);
+        let count = (WORDS.width / LETTER_WIDTH + 1) as usize;
+        let words = if skin::can_write(self.words) {
+            visible(self.words, self.letter, count)
         } else {
-            let blank = " ".repeat((WORDS.width / LETTER_WIDTH + 1) as usize);
-            self.skin
-                .write(canvas, &blank, WORDS.x, WORDS.y, WORDS.width);
-        }
+            String::new()
+        };
+        let words = format!("{words:count$}");
+        self.skin
+            .write(canvas, &words, WORDS.x, WORDS.y, WORDS.width);
         let channels = if self.is_active() {
             self.status.channels
         } else {
@@ -552,7 +550,8 @@ impl Scene<'_> {
         self.draw(canvas, sprite::LIST_TITLE[focus], (width - 100) / 2, 0);
         self.draw(canvas, sprite::LIST_TOP_RIGHT[focus], width - 25, 0);
         let inside = Rect::new(12, 20, width - 32, height - 58);
-        for y in (20..height - 38).step_by(STEP.1 as usize) {
+        // What is below covers the end of them.
+        for y in (20..height).step_by(STEP.1 as usize) {
             self.draw(canvas, sprite::LIST_LEFT, 0, y);
             self.draw(canvas, sprite::LIST_RIGHT, width - 20, y);
         }
@@ -870,20 +869,58 @@ mod tests {
         assert_picture("waiting", &picture);
     }
 
+    const RED: Color = [200, 0, 0, 255];
+
+    /// A skin that has only this sheet.
+    fn skin_with(name: &str, sheet: Canvas) -> Arc<Skin> {
+        let folder = tempfile::tempdir().unwrap();
+        for (name, sheet) in [("main", Canvas::new(275, 116)), (name, sheet)] {
+            let file = folder.path().join(format!("{name}.bmp"));
+            std::fs::write(file, encoded(&sheet, ImageFormat::Bmp)).unwrap();
+        }
+        Skin::load(folder.path()).unwrap()
+    }
+
+    #[test]
+    fn the_knob_in_a_title_looks_different_at_each_end() {
+        let mut titles = Canvas::new(344, 87);
+        titles.fill(Rect::new(0, 0, 344, 87), [0, 0, 200, 255]);
+        for (part, knob) in sprite::SHADE_KNOB.into_iter().enumerate() {
+            titles.fill(knob.place, [200, part as u8 * 100, 0, 255]);
+        }
+        let mut show = Show {
+            skin: skin_with("titlebar", titles),
+            status: playing(),
+            ..show()
+        };
+        show.settings.shades = [true; 3];
+        let green = |show: &Show| {
+            let main = show.draw_held(Pane::Main, None, None);
+            let row = (226..243).filter_map(|x| main.get(x, 7));
+            row.filter(|color| color[0] == 200)
+                .map(|color| color[1])
+                .collect::<Vec<_>>()
+        };
+        let looks: [fn(&mut Scene); 4] = [
+            |scene| (scene.length, scene.position) = (Some(80.), 0.),
+            |scene| (scene.length, scene.position) = (Some(80.), 0.3),
+            |scene| (scene.length, scene.position) = (Some(80.), 0.5),
+            |scene| (scene.length, scene.position) = (Some(80.), 1.),
+        ];
+        for (look, expected) in looks.into_iter().zip([0, 0, 100, 200]) {
+            show.scene = look;
+            assert_eq!(green(&show), [expected; 3]);
+        }
+    }
+
     #[test]
     fn old_skins_have_a_minus_in_one_of_their_digits() {
-        const RED: Color = [200, 0, 0, 255];
         let mut digits = Canvas::new(99, 13);
         digits.fill(Rect::new(0, 0, 99, 13), [0, 0, 200, 255]);
         // The middle of the 2.
         digits.fill(Rect::new(20, 6, 5, 1), RED);
-        let folder = tempfile::tempdir().unwrap();
-        for (name, sheet) in [("main", Canvas::new(275, 116)), ("numbers", digits)] {
-            let file = folder.path().join(format!("{name}.bmp"));
-            std::fs::write(file, encoded(&sheet, ImageFormat::Bmp)).unwrap();
-        }
         let mut show = Show {
-            skin: Skin::load(folder.path()).unwrap(),
+            skin: skin_with("numbers", digits),
             status: Status {
                 seconds: 0.,
                 ..playing()
@@ -1024,6 +1061,22 @@ mod tests {
         show.list.set_current(first);
         pictures.push(show.all());
         assert_picture("titles", &below_each_other(&pictures));
+    }
+
+    #[test]
+    fn a_title_that_just_fits_is_not_cut_off() {
+        let picture = |title: String| {
+            let mut show = show();
+            show.settings.shades = [true; 3];
+            let mut long = song(&title);
+            long.seconds = Some(61);
+            let first = show.list.add([long]);
+            show.list.set_current(first);
+            show.draw_held(Pane::List, None, None)
+        };
+        let title = |count: usize| "x".repeat(count);
+        assert!(picture(title(40)) != picture(title(39) + "…"));
+        assert!(picture(title(41)) == picture(title(39) + "…"));
     }
 
     /// The window with every button pressed at once.

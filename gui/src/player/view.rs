@@ -287,7 +287,7 @@ impl Player {
             Control::Slider(slider) => {
                 self.message = None;
                 if slider == Slider::Position {
-                    self.seek(held.value);
+                    self.seek_part(held.value);
                 }
             }
             Control::Rows if held.has_moved => self.plan(),
@@ -373,7 +373,7 @@ impl Player {
     }
 
     /// Moves a slider to a value from 0 to 1.
-    fn slide(&mut self, slider: Slider, value: f64) {
+    pub(super) fn slide(&mut self, slider: Slider, value: f64) {
         let whole = |value: f64| (value * 100.).round() as i32;
         match slider {
             Slider::Position => {
@@ -393,7 +393,8 @@ impl Player {
             }
             Slider::Band(index) => {
                 let decibels = (1. - 2. * value as f32) * LIMIT;
-                let decibels = if decibels.abs() < 0.3 { 0. } else { decibels };
+                let is_middle = decibels.abs() < LIMIT / 32.;
+                let decibels = if is_middle { 0. } else { decibels };
                 let mut sliders = self.settings.sliders;
                 match index
                     .checked_sub(1)
@@ -423,10 +424,8 @@ impl Player {
         let value = self.value(slider);
         match slider {
             Slider::Position => {
-                self.services
-                    .deck
-                    .seek(5_f64.mul_add(step, self.status.seconds));
-                self.status = self.services.deck.status();
+                self.follow();
+                self.seek(5_f64.mul_add(step, self.status.seconds));
             }
             // The balance moves by 10%, more than what the middle attracts.
             Slider::Volume | Slider::Balance => {
@@ -719,7 +718,7 @@ impl Player {
 
     fn write(&self, text: Text) -> gpui::Div {
         let area = self.area(text.pane, text.place);
-        let zoom = controls::zoom(&self.settings);
+        let letters = self.area(text.pane, Rect::new(0, 0, 0, 9)).size.height;
         div()
             .debug_selector(|| text.words.clone())
             .absolute()
@@ -730,7 +729,7 @@ impl Player {
             .overflow_hidden()
             .whitespace_nowrap()
             .font_family(SharedString::from(self.skin.list.font.clone()))
-            .text_size(px(9. * zoom))
+            .text_size(letters)
             .line_height(area.size.height)
             .text_color(hsla(text.color))
             .when(!text.is_time, Styled::text_ellipsis)

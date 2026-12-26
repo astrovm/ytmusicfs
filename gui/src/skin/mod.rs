@@ -679,6 +679,7 @@ mod tests {
     fn text_has_the_color_that_can_be_read_best() {
         let mut text = plain(rgb(10, 10, 10), 155, 18);
         text.set(3, 2, rgb(40, 40, 40));
+        text.set(6, 0, rgb(0, 200, 0));
         text.set(12, 4, rgb(0, 200, 0));
         text.set(20, 7, rgb(255, 255, 255));
         let files = [

@@ -367,6 +367,24 @@ mod tests {
     }
 
     #[test]
+    fn nothing_plays_until_a_new_place_has_sound() {
+        let server = SoundServer::new();
+        let deck = Deck::new(Arc::new(Shelf::default()));
+        let client = connect(&server.socket(), None).unwrap();
+        let mut output = Some(Output::new(&deck, &client, 44_100, 1).unwrap());
+        for (session, is_corked, is_paused) in [
+            (1, false, false),
+            (1, true, true),
+            (1, false, false),
+            (2, false, true),
+            (2, false, false),
+        ] {
+            silence(&mut output, session, is_corked).unwrap();
+            assert_eq!(server.is_paused(), is_paused, "{session}");
+        }
+    }
+
+    #[test]
     fn a_cookie_of_any_size_opens_the_server() {
         let server = SoundServer::new();
         let folder = tempfile::tempdir().unwrap();

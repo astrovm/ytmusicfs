@@ -629,6 +629,22 @@ pub mod tests {
     }
 
     #[test]
+    fn the_output_can_take_all_that_is_left_of_a_block() {
+        let deck = deck();
+        deck.play(&song("tone"));
+        eventually("sound", || lock(&deck.inner).queued() > 9000);
+        let first = |deck: &Deck| lock(&deck.inner).queue[0].block.frames.len();
+        let length = first(&deck);
+        let before = lock(&deck.inner).queue[1].block.frames.clone();
+        assert_eq!(hear(&deck, length as f64 / 44_100., 44_100).len(), length);
+        assert_eq!(lock(&deck.inner).played, 0);
+        // The next one begins with its first frame.
+        let next = hear(&deck, 0.01, 44_100);
+        assert_eq!(first(&deck), before.len());
+        assert_eq!(next[..], before[..441]);
+    }
+
+    #[test]
     fn the_next_song_follows_without_a_gap() {
         let deck = deck();
         let first = deck.play(&song("tone"));

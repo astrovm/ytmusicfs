@@ -112,6 +112,26 @@ impl SoundServer {
             .collect()
     }
 
+    /// Whether the only program that plays something has paused.
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        let mut command = Command::new("pactl");
+        command
+            .env("HOME", self.folder.path())
+            .env("XDG_RUNTIME_DIR", self.folder.path())
+            .env("LC_ALL", "C")
+            .env_remove("PULSE_SERVER")
+            .args(["list", "sink-inputs"]);
+        let output = command.output().expect("pactl is needed for this test");
+        let text = String::from_utf8_lossy(&output.stdout);
+        let paused: Vec<_> = text
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("Corked: "))
+            .collect();
+        assert_eq!(paused.len(), 1, "{text}");
+        paused[0] == "yes"
+    }
+
     /// Ends the server while programs still use it.
     pub fn stop(&mut self) {
         for program in [&mut self.server, &mut self.recorder] {

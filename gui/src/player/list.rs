@@ -86,13 +86,16 @@ impl List {
 
     /// Adds songs at the end. Returns the first one.
     pub fn add(&mut self, songs: impl IntoIterator<Item = Song>) -> Option<u64> {
+        // A shuffled list does not go back to places before the current song.
+        let start = self.playing().map_or(self.chance, |entry| entry.chance);
+        let room = (u64::MAX - start).max(1);
         let first = self.last + 1;
         for song in songs {
             self.last += 1;
             self.entries.push(Entry {
                 id: self.last,
                 song,
-                chance: self.random.hash_one(self.last),
+                chance: start + self.random.hash_one(self.last) % room,
                 ..Entry::default()
             });
         }
@@ -203,6 +206,8 @@ impl List {
             Order::Random => {
                 self.shuffle(None);
                 self.entries.sort_by_key(|entry| entry.chance);
+                // The current song can be anywhere now, and all others still come after it.
+                self.shuffle(self.current);
             }
         }
     }
@@ -409,6 +414,30 @@ mod tests {
     }
 
     #[test]
+    fn a_shuffled_list_plays_all_songs_that_are_added() {
+        let songs = |count: u64| (0..count).map(|number| song(&number.to_string()));
+        for empties in [false, true] {
+            let mut list = List::default();
+            list.add(songs(30));
+            list.shuffle(None);
+            // The last one plays.
+            while let Some(next) = list.neighbor(true, true, false) {
+                list.set_current(Some(next));
+            }
+            list.remove(|_| empties);
+            list.add(songs(40));
+            let mut order = Vec::new();
+            while let Some(next) = list.neighbor(true, true, false) {
+                list.set_current(Some(next));
+                order.push(next);
+            }
+            assert!(!order.is_sorted());
+            order.sort_unstable();
+            assert_eq!(order, (31..=70).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
     fn a_shuffled_list_plays_every_song_once() {
         let mut list = List::default();
         list.add((0..40).map(|number| song(&number.to_string())));
@@ -511,9 +540,17 @@ mod tests {
         }
         list.add((0..40).map(|number| song(&number.to_string())));
         let before = shown(&list);
+        list.set_current(Some(20));
         list.sort(Order::Random);
         assert_ne!(shown(&list), before);
         assert_eq!(list.entries().len(), 43);
+        // Whatever plays now, a shuffled list plays all others after it.
+        let mut count = 1;
+        while let Some(next) = list.neighbor(true, true, false) {
+            list.set_current(Some(next));
+            count += 1;
+        }
+        assert_eq!(count, 43);
     }
 
     #[test]
