@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext as _, AsyncApp, Bounds, GraphicalEnvironment, QuitMode, TitlebarOptions,
+    AppContext as _, AsyncApp, Bounds, GraphicalEnvironment, Pixels, QuitMode, TitlebarOptions,
     WindowBounds, WindowDecorations, WindowOptions, WindowingRequest,
 };
 
@@ -25,9 +25,9 @@ static ICON_IMAGE: LazyLock<Option<Arc<image::RgbaImage>>> = LazyLock::new(|| {
     icon.ok().map(|icon| Arc::new(icon.into_rgba8()))
 });
 
-fn options(cx: &App) -> WindowOptions {
-    let screen = Bounds::maximized(None, cx).size;
-    let bounds = Bounds::centered(None, USUAL.min(&screen), cx);
+/// A window in the middle of this screen, which can be a small one.
+fn options(screen: Bounds<Pixels>) -> WindowOptions {
+    let bounds = Bounds::centered_at(screen.center(), USUAL.min(&screen.size));
     WindowOptions {
         app_id: Some(APP_ID.into()),
         titlebar: Some(TitlebarOptions {
@@ -48,7 +48,7 @@ async fn open(cx: &mut AsyncApp, backend: Backend) -> anyhow::Result<gpui::Windo
     cx.update(|cx| cx.request_windowing(display)).await?;
     let window = cx.update(|cx| {
         panel::setup(cx);
-        let options = options(cx);
+        let options = options(Bounds::maximized(None, cx));
         cx.open_window(options, |window, cx| {
             cx.new(|cx| Panel::new(backend, window, cx))
         })
@@ -97,12 +97,12 @@ async fn wait_until_ready(cx: &mut AsyncApp, window: gpui::WindowHandle<Panel>) 
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use gpui::TestAppContext;
+    use gpui::{Size, point, px, size};
     use std::path::Path;
 
-    #[gpui::test]
-    fn desktops_know_the_window(cx: &mut TestAppContext) {
-        let options = cx.update(|cx| options(cx));
+    #[test]
+    fn desktops_know_the_window() {
+        let options = options(Bounds::default());
         let id = options.app_id.unwrap();
         let file = format!("../packaging/{id}.desktop");
         assert!(Path::new(env!("CARGO_MANIFEST_DIR")).join(file).exists());
@@ -111,9 +111,21 @@ mod tests {
         assert_eq!(options.window_decorations, Some(WindowDecorations::Server));
         assert_eq!(options.icon.unwrap().dimensions(), (64, 64));
         assert_eq!(options.window_min_size, Some(SMALLEST));
-        let Some(WindowBounds::Windowed(bounds)) = options.window_bounds else {
-            panic!("{:?}", options.window_bounds);
+    }
+
+    #[test]
+    fn the_window_fits_in_the_middle_of_the_screen() {
+        let bounds = |width: f32, height: f32| {
+            let screen = Bounds::new(point(px(100.), px(0.)), size(px(width), px(height)));
+            let bounds = options(screen).window_bounds.unwrap().get_bounds();
+            assert_eq!(bounds.center(), screen.center());
+            bounds.size
         };
-        assert_eq!(bounds.size, USUAL);
+        assert_eq!(bounds(1920., 1080.), USUAL);
+        let small = Size {
+            height: px(600.),
+            ..USUAL
+        };
+        assert_eq!(bounds(1024., 600.), small);
     }
 }
