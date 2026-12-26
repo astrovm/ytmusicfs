@@ -74,8 +74,7 @@ pub fn lasting_program(program: &Path, appdir: Option<&Path>, appimage: Option<&
     newest_version(program).unwrap_or_else(|| program.to_owned())
 }
 
-/// The program of `VERSION/files/bin` in the newest version, also when that is another one: an
-/// update can happen while this one runs.
+/// The program of `VERSION/files/bin` in the newest version.
 fn newest_version(program: &Path) -> Option<PathBuf> {
     let files = program.ancestors().nth(2)?;
     let version = files.parent().filter(|_| files.ends_with("files"))?;
@@ -295,7 +294,7 @@ mod tests {
         assert_eq!(lasting("two"), program("two"));
         symlink("two", versions.join("active")).unwrap();
         assert_eq!(lasting("two"), program("active"));
-        // It was updated while it runs.
+        // The link is what will be there later, also for another version.
         assert_eq!(lasting("one"), program("active"));
         std::fs::remove_file(program("two")).unwrap();
         assert_eq!(lasting("one"), program("one"));

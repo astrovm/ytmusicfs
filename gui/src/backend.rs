@@ -70,15 +70,17 @@ impl Backend {
     #[must_use]
     pub fn find(window: &Path, flatpak_info: &Path) -> Self {
         let info = std::fs::read_to_string(flatpak_info).unwrap_or_default();
-        // Where the app's files are on the computer itself.
-        let files = info.lines().find_map(|line| line.strip_prefix("app-path="));
-        files.map_or_else(
+        // Where the files of this version are on the computer itself. An update moves them away,
+        // also while the window is open, and changes the link `active` next to them.
+        let paths = info.lines().find_map(|line| line.strip_prefix("app-path="));
+        let version = paths.and_then(|path| path.strip_suffix("/files"));
+        version.map_or_else(
             || Self {
                 program: window.with_file_name("ytmusicfs"),
                 prefix: &[],
             },
-            |files| Self {
-                program: Path::new(files).join("bin/ytmusicfs"),
+            |version| Self {
+                program: Path::new(version).with_file_name("active/files/bin/ytmusicfs"),
                 prefix: &LEAVE_SANDBOX,
             },
         )
@@ -220,9 +222,12 @@ impl Question {
         let counts = result(&text);
         match finish(&mut self.child, &text) {
             Ok(()) => Ok(counts),
+            Err(error) if counts.is_empty() => Err(error),
+            // It also ends like this when it could not check a song before the question.
+            Err(_) if !yes => Ok(counts),
+            Err(error) if error.ends_with(&counts) => Err(format!("Liked songs: {counts}")),
             // Some changes can have worked.
-            Err(error) if !counts.is_empty() => Err(format!("{error} (liked songs: {counts})")),
-            Err(error) => Err(error),
+            Err(error) => Err(format!("{error} (liked songs: {counts})")),
         }
     }
 }
@@ -406,13 +411,17 @@ pub mod tests {
         assert_eq!(command.get_program(), "/opt/app/ytmusicfs");
         assert_eq!(command.get_args().collect::<Vec<_>>(), ["status"]);
 
-        std::fs::write(&info, "[Instance]\narch=x86_64\napp-path=/flatpak/files\n").unwrap();
+        std::fs::write(
+            &info,
+            "[Instance]\narch=x86_64\napp-path=/flatpak/40a355fb/files\n",
+        )
+        .unwrap();
         let backend = Backend::find(window, &info);
         let command = backend.ytmusicfs(&["status".into()]);
         assert_eq!(command.get_program(), "flatpak-spawn");
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
-            ["--host", "/flatpak/files/bin/ytmusicfs", "status"]
+            ["--host", "/flatpak/active/files/bin/ytmusicfs", "status"]
         );
         let command = backend.command(OsStr::new("xdg-open"), &["/music".into()]);
         assert_eq!(
@@ -587,19 +596,24 @@ pub mod tests {
         };
         assert_eq!(question.changes, []);
         assert_eq!(question.answer(true).unwrap_err(), "no connection");
-        fake.answer(
-            "repair",
-            "printf 'Apply? [y/N] '; read -r answer
-             echo '2026-12-25 10:00:00,000 - YTMusicFS - ERROR - Failed to repair A: busy'
-             echo 'Liked songs repair: checked 9, failed 1'; exit 1",
-        );
-        let Repair::Asks(question) = fake.backend().repair().unwrap() else {
-            panic!("no question");
-        };
-        assert_eq!(
-            question.answer(true).unwrap_err(),
-            "Failed to repair A: busy (liked songs: checked 9, failed 1)"
-        );
+        // One song failed, before or after the question.
+        let counts = "checked 9, failed 1";
+        let log = "echo '2026-12-25 10:00:00,000 - YTMusicFS - ERROR - Failed to repair A: busy'";
+        let whole = format!("Failed to repair A: busy (liked songs: {counts})");
+        let only_counts = format!("Liked songs: {counts}");
+        for (log, yes, result) in [
+            (log, true, Err(whole)),
+            ("", true, Err(only_counts)),
+            ("", false, Ok(counts.to_owned())),
+        ] {
+            let question = "printf 'Apply? [y/N] '; read -r answer";
+            let end = format!("echo 'Liked songs repair: {counts}'; exit 1");
+            fake.answer("repair", &format!("{question}\n{log}\n{end}"));
+            let Repair::Asks(question) = fake.backend().repair().unwrap() else {
+                panic!("no question");
+            };
+            assert_eq!(question.answer(yes), result);
+        }
     }
 
     #[test]

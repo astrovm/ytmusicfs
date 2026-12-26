@@ -1251,10 +1251,10 @@ mod tests {
             std::fs::set_permissions(&copy, PermissionsExt::from_mode(0o755)).unwrap();
         };
         install_old();
-        // Without a connection.
-        assert!(fails(&computer).starts_with("Mount failed: Failed to download yt-dlp: "));
-        tools::tests::publish_both(&computer.youtube);
         let old = "Mount failed: Failed to read cookies from brave: too old";
+        // Without a connection. The first problem is the one to tell.
+        assert_eq!(fails(&computer), old);
+        tools::tests::publish_both(&computer.youtube);
         assert_ne!(fails(&computer), old);
         assert!(copy.is_symlink());
         // It was just updated, so another download would not help.

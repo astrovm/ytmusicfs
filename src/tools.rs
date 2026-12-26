@@ -17,6 +17,8 @@ use crate::util::is_within;
 pub const ORIGIN: &str = "https://github.com";
 
 const CHECKED: &str = "checked";
+/// Of a SHA-256 checksum as text.
+const CHECKSUM_LENGTH: usize = 64;
 /// A list of checksums, which is text of a few lines.
 const LIST_LIMIT: u64 = 1024 * 1024;
 /// How long after its last use a file that nobody needs any more is deleted.
@@ -103,8 +105,8 @@ impl Tools {
         !age.is_some_and(|age| is_within(age, limit))
     }
 
-    /// Written when everything was new, and after each download. So a download that does not work
-    /// here is not repeated all the time.
+    /// Written when everything is new, and when a download does not work here: another try would
+    /// download all of it again.
     fn checked(&self) -> PathBuf {
         self.folder.join(CHECKED)
     }
@@ -135,15 +137,8 @@ impl Tools {
         let list = list.body_mut().with_config().limit(LIST_LIMIT);
         let list = list.read_to_string()?;
         let expected = checksum(&list, tool.file).context("The release has no checksum for it")?;
-        let link = self.folder.join(tool.name);
-        // The checksum is that of the download, which is not always the program itself.
-        let current = format!("{}-{expected}", tool.name);
-        let previous = std::fs::read_link(&link);
-        if link.exists()
-            && previous
-                .as_ref()
-                .is_ok_and(|file| file == Path::new(&current))
-        {
+        let (link, current) = self.places(tool, expected);
+        if link.exists() && std::fs::read_link(&link).is_ok_and(|file| file == current) {
             report(format!("{} is up to date", tool.name));
             return Ok(());
         }
@@ -152,7 +147,22 @@ impl Tools {
         report(format!("Downloading {} ({megabytes} MB)", tool.name));
         let mut file = NamedTempFile::new_in(&self.folder)?;
         let actual = save(&mut response.into_body().into_reader(), &mut file, wanted)?;
-        std::fs::write(self.checked(), "")?;
+        let installed = self.install(tool, file, &actual, expected);
+        if installed.is_err() {
+            std::fs::write(self.checked(), "")?;
+        }
+        report(format!("Installed {} {}", tool.name, installed?));
+        Ok(())
+    }
+
+    /// Checks a download and makes it the current version. Returns what it calls itself.
+    fn install(
+        &self,
+        tool: &Tool,
+        mut file: NamedTempFile,
+        actual: &str,
+        expected: &str,
+    ) -> Result<String> {
         if actual != expected {
             bail!("The file is damaged. Try again");
         }
@@ -163,6 +173,8 @@ impl Tools {
         std::fs::set_permissions(&pending, PermissionsExt::from_mode(0o755))?;
         // One that does not work here must not replace one that does.
         let version = version(&pending, BUSY_PATIENCE)?;
+        let (link, current) = self.places(tool, expected);
+        let previous = std::fs::read_link(&link);
         pending.persist(self.folder.join(&current))?;
         // Something can still run the previous one for a while.
         let _missing = previous
@@ -170,21 +182,34 @@ impl Tools {
             .and_then(|file| file.set_modified(SystemTime::now()));
         let new = tempfile::Builder::new().make_in(&self.folder, |path| symlink(&current, path))?;
         new.into_temp_path().persist(&link)?;
-        report(format!("Installed {} {version}", tool.name));
-        Ok(())
+        Ok(version)
+    }
+
+    /// The link to a program, and the file it leads to when the download had this checksum. That
+    /// is not always the checksum of the program itself.
+    fn places(&self, tool: &Tool, checksum: &str) -> (PathBuf, PathBuf) {
+        let file = format!("{}-{checksum}", tool.name);
+        (self.folder.join(tool.name), file.into())
     }
 
     /// Deletes replaced versions, and downloads that were interrupted.
     fn delete_leftovers(&self, tools: &[Tool]) -> io::Result<()> {
-        let mut needed = vec![PathBuf::from(CHECKED)];
-        for tool in tools {
-            needed.push(tool.name.into());
-            needed.extend(std::fs::read_link(self.folder.join(tool.name)));
-        }
+        let links = tools.iter().map(|tool| self.folder.join(tool.name));
+        let current: Vec<_> = links.flat_map(std::fs::read_link).collect();
         for file in std::fs::read_dir(&self.folder)? {
             let file = file?;
-            let age = file.metadata()?.modified()?.elapsed().unwrap_or_default();
-            if !needed.contains(&file.file_name().into()) && !is_within(age, LEFTOVER) {
+            let name = file.file_name().to_string_lossy().into_owned();
+            // People can put other things here, such as `yt-dlp-plugins`.
+            let is_ours = name.starts_with(".tmp")
+                || tools.iter().any(|tool| {
+                    let rest = name.strip_prefix(tool.name);
+                    let checksum = rest.and_then(|rest| rest.strip_prefix('-'));
+                    checksum.is_some_and(|checksum| checksum.len() == CHECKSUM_LENGTH)
+                });
+            let metadata = file.metadata()?;
+            let age = metadata.modified()?.elapsed().unwrap_or_default();
+            let is_needed = current.contains(&name.into()) || is_within(age, LEFTOVER);
+            if is_ours && !metadata.is_dir() && !is_needed {
                 std::fs::remove_file(file.path())?;
             }
         }
@@ -469,9 +494,20 @@ pub mod tests {
         for name in ["yt-dlp", "deno"] {
             make_old(name);
         }
+        // What someone else put there is not ours to delete.
+        let foreign = [".tmpFolder", "yt-dlp-plugins", "deno.json"];
+        std::fs::create_dir(file(foreign[0])).unwrap();
+        std::fs::write(file(foreign[1]), "").unwrap();
+        std::fs::write(file(foreign[2]), "").unwrap();
+        for name in foreign {
+            make_old(name);
+        }
         setup.update().0.unwrap();
         assert!(!file(old).exists());
-        assert_eq!(setup.files().len(), 6);
+        for name in foreign {
+            assert!(file(name).exists(), "{name}");
+        }
+        assert_eq!(setup.files().len(), 9);
     }
 
     #[test]
@@ -544,6 +580,14 @@ pub mod tests {
         assert!(setup.error().starts_with("Failed to download deno: "));
         publish_file(&setup.server, &deno, b"no archive", &sha256(b"no archive"));
         assert!(setup.error().starts_with("Failed to download deno: "));
+        // Without a connection, another try soon costs nothing.
+        std::fs::remove_file(setup.tools.checked()).unwrap();
+        let link = setup.tools.folder.join("yt-dlp");
+        std::fs::remove_file(&link).unwrap();
+        let list = address(&deno, deno.checksums);
+        setup.server.set_answers(&list, Vec::new());
+        assert!(setup.error().starts_with("Failed to download deno: "));
+        assert!(link.exists() && setup.tools.is_outdated(Duration::MAX));
     }
 
     #[test]

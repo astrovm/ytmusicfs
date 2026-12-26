@@ -24,7 +24,7 @@ clean_up() {
     # Services that the Flatpak's session started, which can outlive it.
     grep -lzsx "XDG_RUNTIME_DIR=$scratch/run" /proc/[0-9]*/environ | cut -d / -f 3 | xargs -r kill || true
     # The Flatpak's session mounts the documents of its programs here.
-    ! mountpoint --quiet "$scratch/run/doc" || fusermount3 -uz "$scratch/run/doc"
+    fusermount3 -uz "$scratch/run/doc" 2>/dev/null || true
     rm -rf --one-file-system "$scratch"
 }
 

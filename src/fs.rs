@@ -292,7 +292,10 @@ impl Core {
                 return Err(error);
             }
             warn!("{error:#}. Trying again with a new yt-dlp");
-            tools.update(&|| !self.tasks.stopping(), &mut |line| info!("{line}"))?;
+            let wanted = || !self.tasks.stopping();
+            if let Err(error) = tools.update(&wanted, &mut |line| info!("{line}")) {
+                warn!("{error:#}");
+            }
             self.load()
         })
     }
@@ -1115,7 +1118,7 @@ pub mod tests {
         };
         let core = start();
         eventually("the update", || ours.join("deno").exists());
-        core.stop();
+        assert!(core.tasks.stop(LONG), "The updates did not end");
         assert!(ours.join("yt-dlp").exists() && ours.join("checked").exists());
         // It is new, so nobody asks again.
         let list = "/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
