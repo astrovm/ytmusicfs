@@ -687,7 +687,8 @@ mod tests {
         for (keys, expected) in [
             ("ctrl-= ctrl-+", 60.),
             ("ctrl--", 54.),
-            ("ctrl-0 ctrl--", 48.),
+            ("ctrl-= ctrl-0", 48.),
+            ("ctrl--", 48.),
         ] {
             desk.keys(keys);
             assert_eq!(height(&mut desk), px(expected), "{keys}");

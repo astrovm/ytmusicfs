@@ -650,23 +650,25 @@ impl Core {
 
     /// Does what other commands asked for. Returns whether the library must be fetched again.
     fn apply_triggers(&self) -> bool {
-        // Deleting the file first keeps a request that arrives while we work on this one.
         let asked = |trigger: Trigger| {
             std::fs::remove_file(self.settings.cache_dir.join(trigger.file_name())).is_ok()
         };
-        let (clear, refresh) = (asked(Trigger::Clear), asked(Trigger::Refresh));
-        if !clear && !refresh {
+        if !self.will_be_cleared() {
             if asked(Trigger::Repair) {
                 info!("Applying repairs");
                 self.library.reload();
             }
             return false;
         }
-        if clear {
-            // First, because others look at it again once the store is empty.
-            self.audio.clear();
-        }
+        // Whoever does not see the files anymore must not find anything.
         self.store.clear();
+        // Before the rest, which keeps a request that arrives while we work on this one.
+        let (clear, _) = (asked(Trigger::Clear), asked(Trigger::Refresh));
+        if clear {
+            self.audio.clear();
+            // Again, because others can have looked at the audio until now.
+            self.store.mark_cleared();
+        }
         self.audio.reload();
         self.library.reload();
         info!(
@@ -926,7 +928,7 @@ pub mod tests {
 
     pub struct Setup {
         pub youtube: YouTube,
-        folder: TempDir,
+        pub folder: TempDir,
         pub core: Arc<Core>,
     }
 
@@ -996,9 +998,11 @@ pub mod tests {
 
         /// Does what the mount does with the same cache folder, in another process.
         pub fn act_as_mount(&self) {
-            let mount = open(&self.youtube, &self.folder, quick());
-            assert!(mount.apply_triggers());
-            mount.stop();
+            self.mount().act();
+        }
+
+        pub fn mount(&self) -> Arc<Core> {
+            open(&self.youtube, &self.folder, quick())
         }
 
         /// Does what a mount of v0.2.0 does.
@@ -1018,6 +1022,12 @@ pub mod tests {
     }
 
     impl Core {
+        /// Does what other commands asked for, and ends.
+        pub fn act(&self) {
+            assert!(self.apply_triggers());
+            self.stop();
+        }
+
         pub fn closed_songs(&self) -> usize {
             self.reader.recent_handles().len()
         }
@@ -1674,6 +1684,16 @@ pub mod tests {
             assert!(asked.iter().all(|asked| !asked.is_finished()));
             drop(paused);
         });
+    }
+
+    #[test]
+    fn a_clear_is_noticed_when_the_clock_was_wrong() {
+        let setup = setup(quick());
+        *lock(&setup.core.cleared) += 1000.;
+        setup.core.library.mark_unavailable("a3", "/x", "gone");
+        setup.core.store.delete("unavailable:a3");
+        setup.core.notice_clear();
+        assert!(setup.core.library.unavailable("a3").is_none());
     }
 
     #[test]

@@ -173,7 +173,9 @@ impl Player<'_> {
         let now = unix_now();
         // A mount deletes what is saved some seconds after someone asks for it.
         let new = new || self.core.will_be_cleared();
-        if new || !library.load_saved() {
+        // First, because only the lists of folders that were known before are kept.
+        let is_known = library.load_saved();
+        if new || !is_known {
             library.refresh_folders()?;
         }
         if new {
@@ -645,6 +647,43 @@ mod tests {
             assert_eq!(window.setup.youtube.calls_about("PL1"), 2);
             window.close();
         }
+    }
+
+    #[test]
+    fn a_window_that_starts_with_a_refresh_keeps_the_saved_songs() {
+        let mut first = window();
+        assert_eq!(first.mix(), ["One", "Two"]);
+        let mut second = first.reopen_after(DAY * 2.);
+        second.ask(json!({"do": "folders", "new": true}));
+        let youtube = &second.setup.youtube;
+        youtube.set_ytdlp("PL1", &["ERROR: Offline".into()]);
+        assert_eq!(second.mix(), ["One", "Two"]);
+        second.close();
+    }
+
+    #[test]
+    fn a_window_never_shows_folders_that_a_mount_deletes() {
+        let mut window = window();
+        window.ask(json!({"do": "folders", "new": false}));
+        let folder = window.setup.folder.path().to_owned();
+        // The mount needs some time to delete them.
+        std::fs::create_dir_all(folder.join("audio")).unwrap();
+        for number in 0..3000 {
+            std::fs::write(folder.join(format!("audio/{number}.m4a")), "x").unwrap();
+        }
+        let youtube = &window.setup.youtube;
+        youtube.set_library(&[("PL9", "New")], &[]);
+        window.setup.trigger(Trigger::Clear);
+        let trigger = folder.join(Trigger::Clear.file_name());
+        let mount = window.setup.mount();
+        std::thread::scope(|scope| {
+            let cleared = scope.spawn(|| mount.act());
+            eventually("the start", || !trigger.exists());
+            let folders = window.ask(json!({"do": "folders", "new": false}));
+            assert!(folders["ok"].to_string().contains("New"), "{folders}");
+            cleared.join().unwrap();
+        });
+        window.close();
     }
 
     #[test]

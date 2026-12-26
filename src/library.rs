@@ -143,6 +143,8 @@ struct State {
     replaced: HashMap<String, Replaced>,
     paused: HashMap<String, Pause>,
     fetching: HashSet<String>,
+    /// Changes when saved lists were deleted, so that nobody remembers one that was read before.
+    version: u64,
 }
 
 pub struct Library {
@@ -269,9 +271,13 @@ impl Library {
         // Whoever saves songs now would save them for the wrong folder.
         let _changing = lock(&self.changing);
         self.set_folders(folders);
-        for path in new {
-            self.store.delete(&tracks_key(&path));
-            lock(&self.state).listings.remove(&path);
+        for path in &new {
+            self.store.delete(&tracks_key(path));
+        }
+        let mut state = lock(&self.state);
+        state.version += 1;
+        for path in &new {
+            state.listings.remove(path);
         }
         Ok(())
     }
@@ -297,7 +303,10 @@ impl Library {
 
     /// The tracks of a folder if they are known, without using the network.
     pub fn peek(&self, path: &str) -> Option<Arc<Listing>> {
-        let known = lock(&self.state).listings.get(path).cloned();
+        let state = lock(&self.state);
+        let known = state.listings.get(path).cloned();
+        let version = state.version;
+        drop(state);
         if let Some(listing) = known.filter(|listing| listing.is_current()) {
             return Some(listing);
         }
@@ -305,7 +314,10 @@ impl Library {
         // Another process can have found a replacement while this one saved the list.
         let tracks = self.with_replacements(tracks);
         let listing = Arc::new(Listing::new(tracks, time, fetched));
-        self.remember(path, &listing);
+        let mut state = lock(&self.state);
+        if state.version == version {
+            state.listings.insert(path.to_owned(), Arc::clone(&listing));
+        }
         Some(listing)
     }
 
@@ -519,9 +531,11 @@ impl Library {
 
     /// Forgets what was read from the database, after another process changed it.
     pub fn reload(&self) {
+        let _changing = lock(&self.changing);
         let unavailable = self.saved_marks::<Unavailable>("unavailable:").into_iter();
         let replaced = self.saved_marks::<Replaced>("replaced:").into_iter();
         let mut state = lock(&self.state);
+        state.version += 1;
         state.listings.clear();
         state.paused.clear();
         state.unavailable = unavailable
@@ -1024,6 +1038,7 @@ mod tests {
             let changes = [
                 scope.spawn(|| drop(library.refresh(&mix()))),
                 scope.spawn(|| library.replace_track(ONE.0, &new_song("b1", "One"))),
+                scope.spawn(|| library.reload()),
             ];
             eventually("both", || {
                 setup.youtube.calls_about("PL1") == 2 && library.replacement(ONE.0).is_some()
@@ -1039,6 +1054,36 @@ mod tests {
         });
         let known = library.peek("/playlists/Mix").unwrap();
         assert_eq!((known.tracks[0].id.as_str(), known.tracks.len()), ("b1", 2));
+    }
+
+    #[test]
+    fn songs_that_were_read_before_they_were_deleted_are_not_remembered() {
+        let setup = setup();
+        let library = &setup.library;
+        let path = "/playlists/Mix";
+        library.set_folders(vec![mix()]);
+        let tracks = (0..3000).map(|number| track(&entry(&number.to_string(), "One", "A")));
+        let tracks: Vec<_> = tracks.collect();
+        for number in 0..20 {
+            library.save(path, tracks.clone(), 0.);
+            lock(&library.state).listings.clear();
+            // Later each time, while the list is read.
+            let pause = Duration::from_millis(number);
+            std::thread::scope(|scope| {
+                let reader = scope.spawn(|| library.peek(path));
+                std::thread::sleep(pause);
+                if number % 2 == 0 {
+                    let id = format!("PL{number}");
+                    setup.youtube.set_library(&[(&id, "Mix")], &[]);
+                    library.refresh_folders().unwrap();
+                } else {
+                    library.store.clear();
+                    library.reload();
+                }
+                reader.join().unwrap();
+            });
+            assert!(library.peek(path).is_none(), "{number}");
+        }
     }
 
     #[test]

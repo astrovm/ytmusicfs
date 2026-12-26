@@ -17,7 +17,7 @@ use crate::fs::{Core, Settings, Timing, Trigger, VERSION};
 use crate::mount::{SignalWatch, leave_terminal};
 use crate::repair::Plan;
 use crate::tools::{self, Tools};
-use crate::{browsers, logging, player, store, system};
+use crate::{audio, browsers, logging, player, store, system};
 
 const JS_RUNTIMES: [&str; 4] = ["node", "bun", "deno", "qjs"];
 const MOUNT_HINT: &str = "ytmusicfs mount --mount-point ~/Music/ytmusic --browser brave";
@@ -623,7 +623,7 @@ fn doctor(host: &Host, config: &Config, terminal: &mut Terminal) -> Result<u8> {
 
 fn cache(host: &Host, config: &Config, action: CacheAction, terminal: &mut Terminal) -> Result<u8> {
     let folder = &config.cache_dir;
-    let (name, trigger, audio): (_, _, &[&str]) = match action {
+    let (name, trigger, songs): (_, _, &[&str]) = match action {
         CacheAction::Stats => return cache_stats(folder, terminal),
         CacheAction::Clear => ("clear", Trigger::Clear, &["audio", "ranges"]),
         CacheAction::Refresh => ("refresh", Trigger::Refresh, &[]),
@@ -643,21 +643,31 @@ fn cache(host: &Host, config: &Config, action: CacheAction, terminal: &mut Termi
         terminal.print(format!("Cache {name}: trigger sent to mount at {active}"))?;
         return Ok(0);
     }
-    for name in audio {
-        gone(std::fs::remove_dir_all(folder.join(name)))?;
-    }
     for trigger in [Trigger::Clear, Trigger::Refresh] {
         gone(std::fs::remove_file(folder.join(trigger.file_name())))?;
     }
+    let database = Some(folder.join("cache.db")).filter(|file| file.exists());
+    let store = database.and_then(|file| Some(Arc::new(store::Store::open(&file).ok()?)));
     // Emptied, because the window can have it open and would go on with a deleted file.
-    let database = folder.join("cache.db");
-    let is_empty =
-        database.exists() && store::Store::open(&database).is_ok_and(|store| store.clear());
-    if !is_empty {
+    let store = store.filter(|store| {
+        audio::note_cut_off(folder, store);
+        store.clear()
+    });
+    if store.is_none() {
         for name in ["cache.db", "cache.db-wal", "cache.db-shm"] {
             gone(std::fs::remove_file(folder.join(name)))?;
         }
     }
+    // Fails when someone saves a song meanwhile.
+    let mut deleted = songs
+        .iter()
+        .map(|name| gone(std::fs::remove_dir_all(folder.join(name))));
+    let deleted = deleted.try_for_each(|result| result);
+    if let Some(store) = store {
+        // Again, because the window can have looked at the audio until now.
+        store.mark_cleared();
+    }
+    deleted?;
     terminal.print(format!("Cache {name}: done in {}", folder.display()))?;
     Ok(0)
 }
@@ -1541,6 +1551,51 @@ mod tests {
             let has_audio = computer.path(".cache/ytmusicfs/audio").exists();
             assert_eq!(has_audio, command == "cache refresh");
         }
+    }
+
+    #[test]
+    fn a_window_looks_again_once_all_audio_is_deleted() {
+        let computer = Computer::new();
+        for number in 0..3000 {
+            computer.write(&format!(".cache/ytmusicfs/audio/{number}.m4a"), "x");
+        }
+        let window = store::Store::open(&computer.path(".cache/ytmusicfs/cache.db")).unwrap();
+        let audio = computer.path(".cache/ytmusicfs/audio");
+        window.cleared();
+        let last = std::thread::scope(|scope| {
+            let cleared = scope.spawn(|| computer.print("cache clear"));
+            let mut last = 0.;
+            while !cleared.is_finished() {
+                let cleared = window.cleared();
+                if audio.exists() {
+                    last = cleared;
+                }
+            }
+            last
+        });
+        assert!(window.cleared() > last);
+    }
+
+    #[test]
+    fn audio_that_cannot_be_deleted_does_not_keep_the_rest() {
+        let computer = Computer::new();
+        computer.write(".cache/ytmusicfs/audio", "a file where a folder should be");
+        let store = store::Store::open(&computer.path(".cache/ytmusicfs/cache.db")).unwrap();
+        store.set("old", 1);
+        assert!(computer.run("cache clear").0.is_err());
+        assert_eq!(store.get("old"), None);
+    }
+
+    #[test]
+    fn a_refresh_notes_which_songs_have_no_end() {
+        let computer = Computer::new();
+        computer.write(".cache/ytmusicfs/audio/a.m4a", "x");
+        computer.write(".cache/ytmusicfs/audio/a.status", "complete:141");
+        let store = store::Store::open(&computer.path(".cache/ytmusicfs/cache.db")).unwrap();
+        store.set("filesize:a", 5);
+        computer.print("cache refresh");
+        let status = std::fs::read_to_string(computer.path(".cache/ytmusicfs/audio/a.status"));
+        assert_eq!(status.unwrap(), "downloading:141");
     }
 
     #[test]

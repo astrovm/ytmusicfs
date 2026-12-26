@@ -158,8 +158,16 @@ impl Store {
         let deleted = lock(&self.connection).execute("DELETE FROM cache_entries", []);
         let is_empty = deleted.is_ok();
         or_warn(deleted, "clear");
-        self.set(CLEARED, true);
+        self.mark_cleared();
+        // Deleted rows stay in the file until then. It is empty without this too.
+        let _smaller =
+            lock(&self.connection).execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
         is_empty
+    }
+
+    /// Lets whoever has the database open look at the cache again.
+    pub fn mark_cleared(&self) {
+        self.set(CLEARED, true);
     }
 
     /// Changes when this process or another one deletes everything.
@@ -167,7 +175,7 @@ impl Store {
         let cleared = || self.get_old(CLEARED).map(|saved| saved.time);
         cleared().unwrap_or_else(|| {
             // Earlier versions delete this too, and do not say when.
-            self.set(CLEARED, true);
+            self.mark_cleared();
             cleared().unwrap_or_default()
         })
     }
@@ -287,6 +295,21 @@ pub mod tests {
         assert_eq!(store.get("/a_processed"), None);
         let store = Store::open(&folder.path().join("cache.db")).unwrap();
         assert!(store.cleared() > second);
+    }
+
+    #[test]
+    fn nothing_is_left_in_the_file_of_a_cleared_database() {
+        let (folder, store) = open();
+        let _other = Store::open(&folder.path().join("cache.db")).unwrap();
+        for number in 0..100 {
+            store.set(&format!("/{number}"), "a song title".repeat(100));
+        }
+        assert!(store.clear());
+        for file in std::fs::read_dir(folder.path()).unwrap() {
+            let data = std::fs::read(file.unwrap().path()).unwrap();
+            assert!(data.len() < 40_000);
+            assert!(!data.windows(12).any(|text| text == b"a song title"));
+        }
     }
 
     #[test]

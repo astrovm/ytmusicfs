@@ -121,6 +121,18 @@ pub struct AudioCache {
     state: Mutex<State>,
 }
 
+/// Notes which finished tracks have lost their end. Without the saved sizes, nobody sees that.
+pub fn note_cut_off(folder: &Path, store: &Arc<Store>) {
+    let (tasks, stats) = (Arc::default(), Arc::default());
+    AudioCache::new(
+        folder.into(),
+        Arc::clone(store),
+        tasks,
+        stats,
+        Duration::ZERO,
+    );
+}
+
 impl AudioCache {
     pub fn new(
         folder: PathBuf,
@@ -1442,7 +1454,13 @@ mod tests {
         let (_, first) = start(&setup);
         let (cache, stream) = (Arc::clone(&second), setup.stream("141"));
         let waiting = std::thread::spawn(move || cache.download("a", &stream));
-        eventually("the second download", || second.is_downloading("a"));
+        let path = setup.path("audio/a.m4a").canonicalize().unwrap();
+        eventually("the second download", || {
+            let open = files(Path::new("/proc/self/fd")).into_iter();
+            open.filter(|file| std::fs::read_link(file).is_ok_and(|file| file == path))
+                .count()
+                == 2
+        });
         // Another process clears the cache, and starts with this track again.
         open(&setup.folder).clear();
         setup.write("audio/a.m4a", &audio(5000, 2)[..3000]);
@@ -1486,6 +1504,9 @@ mod tests {
         assert_eq!(status(), "complete:141");
         drop(other);
         assert!(!open(&setup.folder).is_complete("a"));
+        assert_eq!(status(), "downloading:141");
+        std::fs::write(setup.path("audio/a.status"), "complete:141").unwrap();
+        note_cut_off(setup.folder.path(), &setup.cache.store);
         assert_eq!(status(), "downloading:141");
         // A refresh forgets how large it is.
         setup.cache.store.clear();
