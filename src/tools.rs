@@ -219,17 +219,9 @@ impl Tools {
     }
 
     fn get(&self, tool: &Tool, file: &str) -> Result<ureq::http::Response<ureq::Body>> {
-        let timeout = Some(Duration::from_secs(30));
-        let http: ureq::Agent = ureq::Agent::config_builder()
-            .accept_encoding("identity")
-            .timeout_connect(timeout)
-            .timeout_recv_response(timeout)
-            .timeout_per_read(timeout)
-            .build()
-            .into();
         let (origin, project) = (&self.origin, tool.project);
         let url = format!("{origin}/{project}/releases/latest/download/{file}");
-        Ok(http.get(url).call()?)
+        Ok(http().get(url).call()?)
     }
 
     fn unpack(&self, mut archive: NamedTempFile, name: &str) -> Result<NamedTempFile> {
@@ -241,6 +233,18 @@ impl Tools {
     }
 }
 
+/// Asks for files that are the same for everyone.
+pub fn http() -> ureq::Agent {
+    let timeout = Some(Duration::from_secs(30));
+    ureq::Agent::config_builder()
+        .accept_encoding("identity")
+        .timeout_connect(timeout)
+        .timeout_recv_response(timeout)
+        .timeout_per_read(timeout)
+        .build()
+        .into()
+}
+
 /// The checksum of a file in a list with lines such as `57fb976d...  yt-dlp_linux`.
 fn checksum<'a>(list: &'a str, file: &str) -> Option<&'a str> {
     let mut lines = list.lines().filter_map(|line| line.split_once("  "));
@@ -248,8 +252,8 @@ fn checksum<'a>(list: &'a str, file: &str) -> Option<&'a str> {
     Some(checksum)
 }
 
-/// Copies everything and returns its checksum.
-fn save(from: &mut dyn Read, to: &mut dyn Write, wanted: &dyn Fn() -> bool) -> Result<String> {
+/// Copies everything and returns its checksum. Stops early, with an error, once `wanted` is false.
+pub fn save(from: &mut dyn Read, to: &mut dyn Write, wanted: &dyn Fn() -> bool) -> Result<String> {
     let mut checksum = Sha256::new();
     let mut buffer = vec![0; 256 * 1024];
     loop {
@@ -300,7 +304,7 @@ pub mod tests {
 
     const SCRIPT: &str = "#!/bin/sh\necho 'yt-dlp 2026.12.12'\n";
 
-    fn sha256(bytes: &[u8]) -> String {
+    pub fn sha256(bytes: &[u8]) -> String {
         save(&mut &*bytes, &mut io::sink(), &|| true).unwrap()
     }
 

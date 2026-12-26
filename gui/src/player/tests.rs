@@ -8,6 +8,7 @@ use super::*;
 use crate::backend::tests::Fake;
 use crate::skin::canvas::tests::{RED, encoded};
 use crate::skin::canvas::{Canvas, Rect};
+use crate::skin::{ORIGINALS, Skin};
 use crate::sound::deck::tests::{Shelf, hear, listen, song};
 use fake_youtube::eventually;
 use futures::FutureExt as _;
@@ -761,7 +762,8 @@ fn a_song_goes_on_where_the_knob_is_left(cx: &TestAppContext) {
     let mut stage = Stage::new(&settings("tone"), cx);
     // Nothing plays.
     stage.hold_slider(Slider::Position, 0.5);
-    assert_eq!(stage.words(), "YTMusicFS 0.3.0");
+    let title = format!("YTMusicFS {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(stage.words(), title);
     stage.up();
     assert_eq!(
         (stage.state(), stage.words()),
@@ -1423,11 +1425,16 @@ fn skins_are_kept(cx: &TestAppContext) {
         assert!(!stage.read(|player| Arc::ptr_eq(&player.skin, &Skin::usual())));
         assert!(copy.exists());
     }
+    assert_eq!(stage.words(), "Skin: Blue");
+    // Nothing else is left there.
+    let kept = stage.fake.path("skins").read_dir().unwrap().count();
+    assert_eq!(kept, 1);
     // A folder stays where it is.
-    let folder = stage.fake.path("Red");
+    let folder = stage.fake.path("Red 5.5");
     write_skin(&folder);
     stage.update(|player, _, cx| player.open_path(&folder, cx));
     assert_eq!(skin(&stage), Some(folder));
+    assert_eq!(stage.words(), "Skin: Red 5.5");
 
     let song = stage.fake.path("song");
     stage.update(|player, _, cx| player.open_path(&song, cx));
@@ -1446,6 +1453,84 @@ fn skins_are_kept(cx: &TestAppContext) {
     stage.perform(Act::Skin(None));
     assert_eq!(skin(&stage), None);
     assert!(stage.read(|player| Arc::ptr_eq(&player.skin, &Skin::usual())));
+}
+
+#[gpui::test]
+fn the_original_skins_come_from_the_museum(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings(""), cx);
+    let skin = |stage: &Stage| stage.read(|player| player.settings.skin.clone());
+    let [two, three, five, bento] = &ORIGINALS;
+    write_skin_file(&stage.fake.path("Red.wsz"));
+    let get = "mkdir -p \"${4%/*}\"; cp \"$here/Red.wsz\" \"$4\"";
+    let folder = stage.fake.path("skins");
+    stage.fake.answer("skin", get);
+    stage.perform(Act::GetSkin(two));
+    let worn = two.file(&folder);
+    assert_eq!(worn, folder.join("Winamp 2.wsz"));
+    assert_eq!(skin(&stage), Some(worn.clone()));
+    assert_eq!(stage.words(), "Skin: Winamp 2");
+    assert!(!stage.read(|player| Arc::ptr_eq(&player.skin, &Skin::usual())));
+    let call = format!("skin {} {} {}", two.id, two.checksum, worn.display());
+    assert_eq!(stage.fake.calls(), [call]);
+
+    let mut perform = |acts: &[(Act, &str)]| {
+        let player = stage.player.clone();
+        stage.cx.update(|window, cx| {
+            player.update(cx, |player, cx| {
+                for (act, words) in acts {
+                    player.perform(act.clone(), window, cx);
+                    assert_eq!(player.words(), *words, "{act:?}");
+                }
+            });
+        });
+        stage.settle();
+        (skin(&stage), stage.words(), stage.fake.calls().len())
+    };
+    // A menu that was opened before does not download it again.
+    let usual = "Skin: YTMusicFS";
+    let again = [
+        (Act::Skin(None), usual),
+        (Act::GetSkin(two), "Skin: Winamp 2"),
+    ];
+    assert_eq!(perform(&again), (Some(worn), "Skin: Winamp 2".into(), 0));
+    // Another choice is newer than a slow download.
+    let late = [
+        (Act::GetSkin(three), "Downloading Winamp3 Classified…"),
+        (Act::Skin(None), usual),
+    ];
+    assert_eq!(perform(&late), (None, usual.into(), 1));
+    assert!(three.file(&folder).exists());
+    // It is still the same download, also after another choice.
+    let words = "Downloading Winamp5 Classified…";
+    let twice = [
+        (Act::GetSkin(five), words),
+        (Act::GetSkin(five), words),
+        (Act::Skin(None), usual),
+        (Act::GetSkin(five), words),
+    ];
+    let worn = Some(five.file(&folder));
+    assert_eq!(
+        perform(&twice),
+        (worn.clone(), "Skin: Winamp5 Classified".into(), 1)
+    );
+
+    stage.fake.answer("skin", "echo 'No network'; exit 1");
+    // Without a network, the next try is a new download.
+    for _ in 0..2 {
+        stage.perform(Act::GetSkin(bento));
+        assert_eq!(
+            (skin(&stage), stage.words()),
+            (worn.clone(), "No network".into())
+        );
+        assert_eq!(stage.fake.calls().len(), 1);
+    }
+    // Another player got it first.
+    stage
+        .fake
+        .answer("skin", &format!("{get}; echo 'File exists'; exit 1"));
+    stage.perform(Act::GetSkin(bento));
+    assert_eq!(skin(&stage), Some(bento.file(&folder)));
+    assert_eq!(stage.words(), "Skin: Bento Classified");
 }
 
 #[gpui::test]
@@ -1504,10 +1589,11 @@ fn dialogs_can_be_closed_or_missing(cx: &TestAppContext) {
     stage.perform(Act::SaveList);
     stage.cx.simulate_new_path_selection(|_| None);
     stage.settle();
-    assert_eq!(stage.words(), "YTMusicFS 0.3.0");
+    let title = format!("YTMusicFS {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(stage.words(), title);
     stage.update(|player, _, _| {
         assert_eq!(player.chosen::<u8, _>(Err("the dialog is gone")), None);
-        assert_eq!(player.message, None);
+        assert!(player.message.is_none());
         let missing = Ok::<_, ()>(Err(anyhow::anyhow!("no portal")));
         assert_eq!(player.chosen::<u8, _>(missing), None);
     });
@@ -2402,6 +2488,18 @@ impl Stage {
     }
 }
 
+fn slider(name: &str, words: &str, value: f64, ends: [f64; 2]) -> Value {
+    json!({
+        "role": "Slider",
+        "on_action": ["Focus", "Decrement", "Increment"],
+        "label": name,
+        "value": words,
+        "numeric_value": value,
+        "min_numeric_value": ends[0],
+        "max_numeric_value": ends[1],
+    })
+}
+
 #[gpui::test]
 fn a_screen_reader_finds_everything(cx: &TestAppContext) {
     let mut stage = Stage::new(
@@ -2417,21 +2515,13 @@ fn a_screen_reader_finds_everything(cx: &TestAppContext) {
     let mut check = |name: &str, expected: &[Value]| {
         assert_eq!(stage.nodes(name), expected, "{name}");
     };
-    let slider = |name: &str, words: &str, value: f64| {
-        json!({
-            "role": "Slider",
-            "on_action": ["Focus", "Decrement", "Increment"],
-            "label": name,
-            "value": words,
-            "numeric_value": value,
-            "min_numeric_value": 0.,
-            "max_numeric_value": 100.,
-        })
-    };
-    check("Volume", &[slider("Volume", "Volume: 80%", 80.)]);
+    check(
+        "Volume",
+        &[slider("Volume", "Volume: 80%", 80., [0., 100.])],
+    );
     check(
         "Preamplifier",
-        &[slider("Preamplifier", "Preamp: +0.0 dB", 50.)],
+        &[slider("Preamplifier", "Preamp: +0.0 dB", 0., [-12., 12.])],
     );
     let switch = |name: &str, is_on: &str| {
         json!({
@@ -2467,6 +2557,16 @@ fn a_screen_reader_finds_everything(cx: &TestAppContext) {
     );
     assert_eq!(stage.nodes("tone")[0]["selected"], true);
     assert_eq!(stage.nodes("Add")[0]["expanded"], true);
+    // So does what the main window says.
+    assert!(stage.nodes("Hello").is_empty());
+    stage.update(|player, _, cx| {
+        player.say("Hello");
+        cx.notify();
+    });
+    assert_eq!(
+        stage.nodes("Hello"),
+        [json!({"role": "Status", "label": "Hello"})]
+    );
     // Only the visible rows are there.
     stage.update(|player, _, cx| player.add(tunes("d e f g h i"), false, cx));
     assert_eq!((stage.nodes("h").len(), stage.nodes("i").len()), (1, 0));
@@ -2485,6 +2585,60 @@ fn a_screen_reader_finds_everything(cx: &TestAppContext) {
     assert_eq!(settings.volume, 85);
     assert!((settings.sliders.preamp + 1.).abs() < 0.001);
     assert_eq!(stage.state(), State::Playing);
+}
+
+#[gpui::test]
+fn a_slider_says_its_value_itself(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    stage.cx.simulate_accessibility_activation();
+    stage.settle();
+    let messages = |stage: &mut Stage, words: &str| {
+        let nodes = stage.nodes(words).into_iter();
+        nodes.filter(|node| node["role"] == "Status").count()
+    };
+    stage.keys("up");
+    assert_eq!(messages(&mut stage, "Volume: 82%"), 1);
+
+    let focus = |stage: &mut Stage, pane, slider| {
+        let control = Control::Slider(slider);
+        stage.update(|player, window, cx| {
+            let focuses = &mut player.focuses.iter();
+            let is_it = |key: &Key| key.pane == pane && key.control == control;
+            let focus = &focuses.find(|(key, _)| is_it(key)).unwrap().1;
+            focus.focus(window, cx);
+        });
+    };
+    focus(&mut stage, Pane::Main, Slider::Position);
+    stage.update(|player, _, _| player.message = None);
+    stage.keys("up");
+    let title = format!("YTMusicFS {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(stage.words(), title);
+    focus(&mut stage, Pane::Main, Slider::Volume);
+    stage.keys("up");
+    assert_eq!(stage.words(), "Volume: 87%");
+    assert_eq!(messages(&mut stage, "Volume: 87%"), 0);
+    // Not when the keyboard goes away either.
+    stage.keys("tab");
+    assert_eq!(stage.words(), "Volume: 87%");
+    assert_eq!(messages(&mut stage, "Volume: 87%"), 0);
+
+    // On Linux it only has the number.
+    focus(&mut stage, Pane::Main, Slider::Balance);
+    stage.keys("down");
+    let words = "Balance: 10% left";
+    let expected = slider("Balance", words, -10., [-100., 100.]);
+    assert_eq!(stage.nodes("Balance"), [expected]);
+    focus(&mut stage, Pane::Equalizer, Slider::Band(1));
+    stage.keys("up");
+    let expected = slider("60 Hz", "60 Hz: +1.0 dB", 1., [-12., 12.]);
+    assert_eq!(stage.nodes("60 Hz"), [expected]);
+
+    // Other messages come back.
+    stage.update(|player, _, cx| {
+        player.say("Hello");
+        cx.notify();
+    });
+    assert_eq!(messages(&mut stage, "Hello"), 1);
 }
 
 #[gpui::test]

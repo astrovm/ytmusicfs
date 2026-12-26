@@ -17,7 +17,7 @@ use crate::fs::{Core, Settings, Timing, Trigger, VERSION};
 use crate::mount::{SignalWatch, leave_terminal};
 use crate::repair::Plan;
 use crate::tools::{self, Tools};
-use crate::{audio, browsers, logging, player, store, system};
+use crate::{audio, browsers, logging, player, skins, store, system};
 
 const JS_RUNTIMES: [&str; 4] = ["node", "bun", "deno", "qjs"];
 const MOUNT_HINT: &str = "ytmusicfs mount --mount-point ~/Music/ytmusic --browser brave";
@@ -38,6 +38,8 @@ pub struct Host {
     pub os_release: PathBuf,
     /// The address of YouTube Music.
     pub origin: String,
+    /// The address of the museum of skins.
+    pub museum: String,
     /// Where a service finds this program later.
     pub program: PathBuf,
     pub tools: Tools,
@@ -155,6 +157,18 @@ enum Command {
         #[command(flatten)]
         common: Common,
     },
+    /// Download a skin of the Winamp Skin Museum for the window
+    #[command(hide = true)]
+    Skin {
+        /// What the museum calls it
+        id: String,
+        /// The SHA-256 of the file
+        checksum: String,
+        /// Where to save it
+        file: PathBuf,
+        #[command(flatten)]
+        common: Common,
+    },
     /// Inspect or clear cache
     Cache {
         #[command(flatten)]
@@ -225,8 +239,9 @@ enum ServiceAction {
     Status,
 }
 
-/// Runs the command this program was started with. `origin` is where YouTube Music is.
-pub fn main(origin: &str) -> ExitCode {
+/// Runs the command this program was started with. `origin` is where YouTube Music is, and
+/// `museum` where the skins are.
+pub fn main(origin: &str, museum: &str) -> ExitCode {
     let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) else {
         eprintln!("HOME is not set");
         return ExitCode::FAILURE;
@@ -241,6 +256,7 @@ pub fn main(origin: &str) -> ExitCode {
         mountinfo: "/proc/self/mountinfo".into(),
         os_release: "/etc/os-release".into(),
         origin: origin.to_owned(),
+        museum: museum.to_owned(),
         program: system::lasting_program(
             &std::env::current_exe().unwrap_or_default(),
             variable("APPDIR").as_deref(),
@@ -302,6 +318,7 @@ impl Command {
             | Self::Doctor { common }
             | Self::Repair { common }
             | Self::Player { common }
+            | Self::Skin { common, .. }
             | Self::Cache { common, .. } => (common.debug, true),
             Self::Logs { debug, .. } => (*debug, false),
             Self::Service { debug, .. } => (*debug, true),
@@ -353,6 +370,13 @@ impl Command {
             Self::Doctor { common } => doctor(host, &config(common)?, terminal),
             Self::Repair { common } => repair(host, &config(common)?, terminal),
             Self::Player { common } => play(host, &config(common)?, terminal),
+            Self::Skin {
+                id, checksum, file, ..
+            } => {
+                skins::download(&host.museum, &id, &checksum, &host.resolve(&file))
+                    .context("Cannot download this skin")?;
+                Ok(0)
+            }
             Self::Cache { common, action } => cache(host, &config(common)?, action, terminal),
             Self::Logs { tail, path, .. } => {
                 logs(&config::log_file(&host.home), tail, path, terminal)
@@ -971,6 +995,7 @@ fn systemctl(host: &Host, action: &str, terminal: &mut Terminal) -> Result<u8> {
 mod tests {
     use super::*;
     use crate::fs::tests::quick;
+    use crate::tools::tests::sha256;
     use fake_youtube::{Answer, YouTube, playlist, search};
     use std::time::Duration;
     use tempfile::TempDir;
@@ -1015,6 +1040,7 @@ mod tests {
                 mountinfo: home.path().join("mountinfo"),
                 os_release: home.path().join("os-release"),
                 origin: youtube.origin.clone(),
+                museum: youtube.origin.clone(),
                 program: "/apps/ytmusicfs".into(),
                 tools: Tools::new(home.path(), &youtube.origin),
                 timing: quick(),
@@ -2132,5 +2158,21 @@ mod tests {
             let expected = format!("systemctl --user {action} ytmusicfs.service");
             assert_eq!(calls.last(), Some(&expected));
         }
+    }
+
+    #[test]
+    fn a_skin_is_saved_where_the_window_wants_it() {
+        let computer = Computer::new();
+        let checksum = sha256(b"a skin");
+        let command = format!("skin 0a1b {checksum} skins/One.wsz");
+        let error = computer.error(&command);
+        assert_eq!(error, "Cannot download this skin: http status: 404");
+        let skin = Answer::WholeAudio(b"a skin".to_vec());
+        computer.youtube.set_answers("/skins/0a1b.wsz", vec![skin]);
+        assert_eq!(computer.print(&command), "");
+        assert_eq!(
+            std::fs::read(computer.path("skins/One.wsz")).unwrap(),
+            b"a skin"
+        );
     }
 }

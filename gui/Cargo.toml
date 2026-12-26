@@ -20,6 +20,7 @@ rustfft = "6.4.1"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 symphonia = { version = "0.6.1", default-features = false, features = ["aac", "isomp4", "opt-simd"] }
+tempfile = "3.27.0"
 zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2"] }
 
 
@@ -27,7 +28,6 @@ zip = { version = "9.10.0", default-features = false, features = ["deflate-flate
 gpui = { version = "0.3.0", default-features = false, features = ["test-support"] }
 gpui_platform = { version = "0.3.0", default-features = false, features = ["test-support"] }
 fake-youtube = { path = "../tests/fake-youtube" }
-tempfile = "3.27.0"
 ytmusicfs = { path = ".." }
 
 [[bin]]

@@ -6,6 +6,7 @@ use gpui::{Bounds, Pixels, Role, point, px};
 
 use super::list::Order;
 use super::settings::{BarStyle, Picture, Settings, WaveStyle};
+use crate::skin::Original;
 use crate::skin::canvas::Rect;
 use crate::sound::equalizer::{BANDS, LIMIT};
 
@@ -99,6 +100,8 @@ pub enum Act {
     KeepForSong,
     ForgetForSong,
     Skin(Option<PathBuf>),
+    /// Downloads this skin and wears it.
+    GetSkin(&'static Original),
     OpenSkin,
     MoreSkins,
     NextPicture,
