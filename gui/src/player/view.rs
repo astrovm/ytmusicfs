@@ -11,8 +11,7 @@ use gpui::{
 };
 
 use super::controls::{
-    self, Act, Control, Key, Menu, PANES, Page, Pane, Slider, controls, describe, is_shaded,
-    is_shown,
+    self, Act, Control, Key, Menu, PANES, Page, Pane, Slider, describe, is_shaded, is_shown,
 };
 use super::draw::{self, Scene, WORDS};
 use super::list::{Choice, Order};
@@ -140,9 +139,12 @@ impl Player {
         };
         self.active = pane;
         let spot = self.pixel(pane, event.position);
-        let controls = controls(pane, &self.settings, drawer);
-        let found = controls.into_iter().find(|(_, place)| place.contains(spot));
-        let (control, place) = found.unwrap_or((Control::Title, Rect::default()));
+        let mut keys = controls::keys(pane, &self.settings, drawer);
+        let found = keys.find(|(_, place)| place.contains(spot));
+        let is_in_drawer = found.as_ref().is_some_and(|(key, _)| key.is_in_drawer);
+        let (control, place) = found.map_or((Control::Title, Rect::default()), |(key, place)| {
+            (key.control, place)
+        });
         let pointer = Bounds::new(event.position, size(px(1.), px(1.)));
         let row = (control == Control::Rows)
             .then(|| self.row_at(spot))
@@ -200,8 +202,7 @@ impl Player {
             }
             Control::Button(_) | Control::Resize => {
                 // The buttons that opened from another one stay until the end.
-                let is_in = |act: &Act| control == Control::Button(act.clone());
-                self.open = drawer.filter(|drawer| drawer.acts().iter().any(is_in));
+                self.open = drawer.filter(|_| is_in_drawer);
                 self.held = Some(held);
             }
         }

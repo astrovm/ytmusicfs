@@ -186,6 +186,8 @@ impl Player<'_> {
 
     fn songs(&self, folder: &str) -> Result<Value> {
         let library = &self.core.library;
+        // A mount can have found another folder with this name.
+        library.load_saved();
         if library.folder(folder).is_none() {
             // The window can know the folders from an earlier run of this command.
             self.folders(false)?;
@@ -659,6 +661,20 @@ mod tests {
         youtube.set_ytdlp("PL1", &["ERROR: Offline".into()]);
         assert_eq!(second.mix(), ["One", "Two"]);
         second.close();
+    }
+
+    #[test]
+    fn a_window_shows_the_folder_that_a_mount_has_found() {
+        let mut window = window();
+        assert_eq!(window.mix(), ["One", "Two"]);
+        let youtube = &window.setup.youtube;
+        youtube.set_library(&[("PL9", "Mix")], &[]);
+        youtube.set_playlist("PL9", &[("a3", "Three", "Artist", 61)]);
+        let mount = window.setup.mount();
+        mount.library.refresh_folders().unwrap();
+        mount.stop();
+        assert_eq!(window.mix(), ["Three"]);
+        window.close();
     }
 
     #[test]

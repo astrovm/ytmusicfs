@@ -658,16 +658,16 @@ fn cache(host: &Host, config: &Config, action: CacheAction, terminal: &mut Termi
             gone(std::fs::remove_file(folder.join(name)))?;
         }
     }
-    // Fails when someone saves a song meanwhile.
-    let mut deleted = songs
+    // Fails when someone saves a song meanwhile. The others are deleted anyway.
+    let deleted = songs
         .iter()
         .map(|name| gone(std::fs::remove_dir_all(folder.join(name))));
-    let deleted = deleted.try_for_each(|result| result);
+    let deleted: Vec<_> = deleted.collect();
     if let Some(store) = store {
         // Again, because the window can have looked at the audio until now.
         store.mark_cleared();
     }
-    deleted?;
+    deleted.into_iter().collect::<io::Result<()>>()?;
     terminal.print(format!("Cache {name}: done in {}", folder.display()))?;
     Ok(0)
 }
@@ -1582,7 +1582,9 @@ mod tests {
         computer.write(".cache/ytmusicfs/audio", "a file where a folder should be");
         let store = store::Store::open(&computer.path(".cache/ytmusicfs/cache.db")).unwrap();
         store.set("old", 1);
+        computer.write(".cache/ytmusicfs/ranges/141/a/0-1.part", "x");
         assert!(computer.run("cache clear").0.is_err());
+        assert!(!computer.path(".cache/ytmusicfs/ranges").exists());
         assert_eq!(store.get("old"), None);
     }
 

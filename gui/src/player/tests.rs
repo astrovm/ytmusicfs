@@ -1959,11 +1959,21 @@ fn the_playlist_has_drawers(cx: &TestAppContext) {
     assert_eq!(open(&stage), None);
     stage.up();
     assert!(stage.read(|player| player.settings.repeats));
-    stage.click(Pane::List, select);
-    let play = stage.place(Pane::List, &Control::Button(Act::Play));
-    stage.down(Pane::List, play, |_| {});
-    assert_eq!(open(&stage), None);
-    stage.up();
+    // Even one that does the same as one of its buttons.
+    let add = drawer(&stage, Drawer::Add);
+    let search = Control::Button(Act::Find(Page::Search));
+    for (pane, control) in [
+        (Pane::List, Control::Button(Act::Play)),
+        (Pane::Main, search),
+    ] {
+        let button = stage.place(pane, &control);
+        stage.click(Pane::List, add);
+        stage.down(pane, button, |_| {});
+        assert_eq!(open(&stage), None);
+        // Somewhere else, where it does nothing.
+        stage.drag(pane, (0, 0));
+        stage.up();
+    }
     // A drawer can open a menu.
     stage.click(Pane::List, drawer(&stage, Drawer::Misc));
     stage.press(Pane::List, Act::Menu(Menu::Sort));
