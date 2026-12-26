@@ -1481,9 +1481,9 @@ fn the_original_skins_come_from_the_museum(cx: &TestAppContext) {
         (skin(&stage), stage.words(), stage.fake.calls().len())
     };
     // A menu that was opened before does not download it again.
-    let usual = "YTMusicFS: press L to find music";
+    let usual = "Skin: YTMusicFS";
     let again = [
-        (Act::Skin(None), "Skin: Winamp 2"),
+        (Act::Skin(None), usual),
         (Act::GetSkin(two), "Skin: Winamp 2"),
     ];
     assert_eq!(perform(&again), (Some(worn), "Skin: Winamp 2".into(), 0));
@@ -1494,9 +1494,14 @@ fn the_original_skins_come_from_the_museum(cx: &TestAppContext) {
     ];
     assert_eq!(perform(&late), (None, usual.into(), 1));
     assert!(three.file(&folder).exists());
-    // It is still the same download.
+    // It is still the same download, also after another choice.
     let words = "Downloading Winamp5 Classified…";
-    let twice = [(Act::GetSkin(five), words), (Act::GetSkin(five), words)];
+    let twice = [
+        (Act::GetSkin(five), words),
+        (Act::GetSkin(five), words),
+        (Act::Skin(None), usual),
+        (Act::GetSkin(five), words),
+    ];
     let worn = Some(five.file(&folder));
     assert_eq!(
         perform(&twice),
@@ -1513,6 +1518,13 @@ fn the_original_skins_come_from_the_museum(cx: &TestAppContext) {
         );
         assert_eq!(stage.fake.calls().len(), 1);
     }
+    // Another player got it first.
+    stage
+        .fake
+        .answer("skin", &format!("{get}; echo 'File exists'; exit 1"));
+    stage.perform(Act::GetSkin(bento));
+    assert_eq!(skin(&stage), Some(bento.file(&folder)));
+    assert_eq!(stage.words(), "Skin: Bento Classified");
 }
 
 #[gpui::test]
@@ -2544,6 +2556,28 @@ fn a_screen_reader_finds_everything(cx: &TestAppContext) {
         stage.nodes("Hello"),
         [json!({"role": "Status", "label": "Hello"})]
     );
+    // Except what the slider with the keyboard says itself.
+    let volume = |stage: &mut Stage, step: i32, words: &str| {
+        stage.update(|player, window, cx| player.perform(Act::Louder(step), window, cx));
+        stage.nodes(words).len()
+    };
+    assert_eq!(volume(&mut stage, 2, "Volume: 82%"), 1);
+    let slider = Key {
+        pane: Pane::Main,
+        control: Control::Slider(Slider::Volume),
+        is_in_drawer: false,
+    };
+    stage.update(|player, window, cx| {
+        let focuses = &mut player.focuses.iter();
+        let focus = &focuses.find(|(key, _)| *key == slider).unwrap().1;
+        focus.focus(window, cx);
+    });
+    assert_eq!(volume(&mut stage, -2, "Volume: 80%"), 0);
+    stage.update(|player, _, cx| {
+        player.say("Hello");
+        cx.notify();
+    });
+    assert_eq!(stage.nodes("Hello").len(), 1);
     // Only the visible rows are there.
     stage.update(|player, _, cx| player.add(tunes("d e f g h i"), false, cx));
     assert_eq!((stage.nodes("h").len(), stage.nodes("i").len()), (1, 0));

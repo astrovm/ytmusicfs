@@ -324,6 +324,7 @@ impl Render for View {
                 .debug_selector(|| item.name.to_string())
                 .role(Role::MenuItem)
                 .aria_label(item.name.clone())
+                .aria_description(item.keys)
                 .when_some(item.is_on, |row, on| {
                     row.aria_toggled(if on { Toggled::True } else { Toggled::False })
                 })

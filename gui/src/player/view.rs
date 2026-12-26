@@ -1014,7 +1014,13 @@ impl Render for Player {
             .into_iter()
             .filter_map(|(key, place)| self.accessible(key, place, cx));
         let accessible: Vec<_> = accessible.collect();
-        let message = self.message.as_ref().map(|(words, _)| {
+        // The slider with the keyboard says its value itself.
+        let is_said = |words: &str| {
+            let focused = self.focused(window).map(|key| &key.control);
+            matches!(focused, Some(Control::Slider(slider)) if self.say_value(*slider) == words)
+        };
+        let message = self.message.as_ref().filter(|(words, _)| !is_said(words));
+        let message = message.map(|(words, _)| {
             let status = div()
                 .id("message")
                 .role(Role::Status)

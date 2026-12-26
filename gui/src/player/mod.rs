@@ -10,6 +10,7 @@ pub mod menu;
 pub mod settings;
 pub mod view;
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -153,7 +154,9 @@ pub struct Player {
     pub list: List,
     skin: Arc<Skin>,
     skins: Vec<Found>,
-    /// The skin that is worn once it arrives.
+    /// The skins that are on their way.
+    coming: Vec<&'static Original>,
+    /// The one of them that is worn once it arrives.
     wanted: Option<&'static Original>,
     status: Status,
     /// The last song that ended by itself, and how.
@@ -244,6 +247,7 @@ impl Player {
             list,
             skin: skin.unwrap_or_else(Skin::usual),
             skins: Vec::new(),
+            coming: Vec::new(),
             wanted: None,
             status: Status::default(),
             ended: None,
@@ -760,15 +764,15 @@ impl Player {
 
     /// Changes the skin. Without a path it is the one of this app.
     fn wear(&mut self, path: Option<PathBuf>) {
-        if self.wanted.take().is_some() {
-            // Nobody waits for that download any more.
-            self.message = None;
-        }
+        self.wanted = None;
         match path
             .as_deref()
             .map_or_else(|| Ok(Skin::usual()), Skin::load)
         {
             Ok(skin) => {
+                let name = path.as_deref().and_then(Path::file_stem);
+                let name = name.map_or("YTMusicFS".into(), OsStr::to_string_lossy);
+                self.say(format!("Skin: {name}"));
                 self.skin = skin;
                 // Others cannot be written into the settings.
                 self.settings.skin = path.filter(|path| path.to_str().is_some());
@@ -787,9 +791,11 @@ impl Player {
             return;
         }
         self.say(format!("Downloading {name}…"));
-        if self.wanted.replace(original) == Some(original) {
+        self.wanted = Some(original);
+        if self.coming.contains(&original) {
             return;
         }
+        self.coming.push(original);
         let arguments = [
             "skin".into(),
             original.id.into(),
@@ -801,16 +807,15 @@ impl Player {
         cx.spawn(async move |this, cx| {
             let done = done.await;
             this.update(cx, |this, cx| {
+                this.coming.retain(|other| *other != original);
                 if this.wanted != Some(original) {
                     return;
                 }
                 this.wanted = None;
                 match done {
-                    Ok(()) => {
-                        this.say(format!("Skin: {name}"));
-                        this.wear(Some(file));
-                    }
-                    Err(error) => this.say(error),
+                    // Another player can have been faster.
+                    Err(error) if !file.exists() => this.say(error),
+                    _ => this.wear(Some(file)),
                 }
                 cx.notify();
             })
@@ -846,9 +851,12 @@ impl Player {
         let copy = copy.map(|(folder, name)| (folder, folder.join(name)));
         let result = Skin::load(path).and_then(|_| match copy {
             Some((folder, copy)) if path.is_file() && copy != path => {
+                // Under this name it is only there when it is complete.
+                let new = copy.with_extension("new");
                 std::fs::create_dir_all(folder)
-                    .and_then(|()| std::fs::copy(path, &copy))
-                    .map(|_| copy)
+                    .and_then(|()| std::fs::copy(path, &new))
+                    .and_then(|_| std::fs::rename(new, &copy))
+                    .map(|()| copy)
                     .map_err(|error| format!("Cannot keep this skin: {error}"))
             }
             _ => Ok(path.to_owned()),
