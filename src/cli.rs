@@ -1,6 +1,6 @@
 //! The `ytmusicfs` command.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -99,6 +99,9 @@ enum Command {
         /// Run in foreground
         #[arg(short, long)]
         foreground: bool,
+        /// Write the log file also when running in foreground
+        #[arg(long)]
+        log: bool,
         /// Browser to use for cookies (e.g., 'chrome', 'firefox', 'brave')
         #[arg(short, long)]
         browser: Option<String>,
@@ -278,11 +281,14 @@ pub fn run(arguments: Vec<OsString>, host: &Host, terminal: &mut Terminal) -> u8
 impl Command {
     fn start_logging(&self, host: &Host) -> Result<()> {
         // `logs` should not add lines to what it shows, and a mount in the foreground leaves
-        // its lines to whoever started it.
+        // its lines to whoever started it, unless that is the service.
         let (debug, to_file) = match self {
             Self::Mount {
-                foreground, common, ..
-            } => (common.debug, !foreground),
+                foreground,
+                log,
+                common,
+                ..
+            } => (common.debug, *log || !foreground),
             Self::Unmount { common, .. }
             | Self::Setup { common }
             | Self::Status { common, .. }
@@ -425,7 +431,7 @@ fn mount(
     let core = host.core(config, &browser)?;
     let result = (|| {
         let signals = SignalWatch::start(&core)?;
-        let refresh_folders = core.load()?;
+        let refresh_folders = core.load_or_update()?;
         info!("Mounting at {}", mount_point.display());
         signals.serve(&core, &mount_point, || {
             saved.insert(MOUNT_POINT.into(), json!(mount_point.to_string_lossy()));
@@ -560,9 +566,12 @@ fn report(host: &Host, config: &Config) -> Value {
     let saved = config.load();
     let [fusermount, ytdlp, js_runtime, cache_writable] =
         checks(host, config).map(|(_, works)| works);
-    let songs = audio_sizes(&config.cache_dir);
-    let service = std::fs::read_to_string(service_path(host)).unwrap_or_default();
-    let service_program = service.lines().find_map(started_program);
+    let songs = std::fs::read_dir(config.cache_dir.join("audio")).into_iter();
+    let songs = songs.flatten().flatten().map(|file| file.path());
+    let songs = songs.filter(|file| file.extension() == Some(OsStr::new("m4a")));
+    let service = std::fs::read_to_string(service_path(host)).ok();
+    let service_program = service.iter().flat_map(|text| text.lines());
+    let service_program = service_program.filter_map(started_program).next();
     json!({
         "version": VERSION,
         "mount_point": config::text(&saved, MOUNT_POINT),
@@ -579,11 +588,15 @@ fn report(host: &Host, config: &Config) -> Value {
         "fuse_install_command": host.fuse_install_command(),
         "service": {
             "available": system::which("systemctl", &host.path).is_some(),
-            "enabled": host.home.join(SERVICE_LINK).is_symlink(),
+            // systemd ignores a link to a file that someone deleted.
+            "enabled": service.is_some() && host.home.join(SERVICE_LINK).is_symlink(),
             // For example after an AppImage was moved.
             "broken": service_program.is_some_and(|program| !program.exists()),
         },
-        "cache": {"files": songs.len(), "bytes": songs.iter().sum::<u64>()},
+        "cache": {
+            "songs": songs.count(),
+            "bytes": audio_sizes(&config.cache_dir).iter().sum::<u64>(),
+        },
     })
 }
 
@@ -850,7 +863,7 @@ fn service_path(host: &Host) -> PathBuf {
 /// The program that a line of our service file starts.
 fn started_program(line: &str) -> Option<PathBuf> {
     let quoted = line.strip_prefix("ExecStart=\"")?;
-    let quoted = quoted.strip_suffix("\" mount --foreground")?;
+    let (quoted, _) = quoted.rsplit_once("\" mount --foreground")?;
     let mut program = String::new();
     let mut characters = quoted.chars();
     while let Some(character) = characters.next() {
@@ -887,7 +900,7 @@ fn service_file(program: &str, path: &str) -> String {
          [Service]\n\
          Type=simple\n\
          Environment={path}\n\
-         ExecStart={program} mount --foreground\n\
+         ExecStart={program} mount --foreground --log\n\
          ExecStop={program} unmount\n\
          Restart=on-failure\n\
          \n\
@@ -920,6 +933,7 @@ mod tests {
     use super::*;
     use crate::fs::tests::quick;
     use fake_youtube::{Answer, YouTube, playlist, search};
+    use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
     struct Computer {
@@ -1222,6 +1236,36 @@ mod tests {
         assert!(error.contains("cookies from firefox"), "{error}");
         assert_eq!(computer.print("config show"), before);
         assert!(computer.config().load_mount().is_empty());
+    }
+
+    #[test]
+    fn a_mount_replaces_a_copy_of_yt_dlp_that_is_too_old() {
+        let mut computer = Computer::new();
+        computer.host.path = computer.host.tools.path();
+        let copy = computer.path(".local/share/ytmusicfs/bin/yt-dlp");
+        let fails = |computer: &Computer| computer.error("mount -f -m music -b brave");
+        let install_old = || {
+            let _missing = std::fs::remove_file(&copy);
+            std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+            std::fs::write(&copy, "#!/bin/sh\necho ERROR: too old >&2\nexit 1\n").unwrap();
+            std::fs::set_permissions(&copy, PermissionsExt::from_mode(0o755)).unwrap();
+        };
+        install_old();
+        // Without a connection.
+        assert!(fails(&computer).starts_with("Mount failed: Failed to download yt-dlp: "));
+        tools::tests::publish_both(&computer.youtube);
+        let old = "Mount failed: Failed to read cookies from brave: too old";
+        assert_ne!(fails(&computer), old);
+        assert!(copy.is_symlink());
+        // It was just updated, so another download would not help.
+        install_old();
+        assert_eq!(fails(&computer), old);
+        // The user's own copy is not ours to update.
+        std::fs::remove_dir_all(copy.parent().unwrap()).unwrap();
+        computer.youtube.set_cookies(None);
+        computer.host.path = computer.youtube.programs().into();
+        assert!(fails(&computer).starts_with("Mount failed: Failed to read cookies"));
+        assert!(!copy.exists());
     }
 
     #[test]
@@ -1778,7 +1822,7 @@ mod tests {
             ]
         );
         let text = std::fs::read_to_string(&file).unwrap();
-        let start = "ExecStart=\"/apps/ytmusicfs\" mount --foreground\n";
+        let start = "ExecStart=\"/apps/ytmusicfs\" mount --foreground --log\n";
         assert!(text.contains(start), "{text}");
         let path = computer.host.path.to_string_lossy();
         assert!(text.contains(&format!("Environment=\"PATH={path}\"\n")));
@@ -1821,6 +1865,9 @@ mod tests {
             assert_eq!(started, [Path::new(program)]);
         }
         assert_eq!(started_program("ExecStart=\"/bin/other\" -x"), None);
+        // From before there was a log file for it.
+        let old = "ExecStart=\"/bin/ytmusicfs\" mount --foreground";
+        assert_eq!(started_program(old), Some("/bin/ytmusicfs".into()));
     }
 
     #[test]
@@ -1866,7 +1913,7 @@ mod tests {
                 },
                 "fuse_install_command": null,
                 "service": {"available": false, "enabled": false, "broken": false},
-                "cache": {"files": 0, "bytes": 0},
+                "cache": {"songs": 0, "bytes": 0},
             })
         );
         for name in ["fusermount3", "deno", "systemctl"] {
@@ -1879,6 +1926,7 @@ mod tests {
         computer.set_mounted("music");
         computer.write("os-release", "ID=ubuntu\n");
         computer.write(".cache/ytmusicfs/audio/a.m4a", "12345");
+        computer.write(".cache/ytmusicfs/audio/a.status", "1");
         computer.write(".cache/ytmusicfs/audio/b.m4a", "123");
         computer.print("service install");
         let link = computer.path(SERVICE_LINK);
@@ -1902,12 +1950,15 @@ mod tests {
                 "fuse_install_command": "sudo apt install fuse3",
                 // Nothing is at /apps/ytmusicfs.
                 "service": {"available": true, "enabled": true, "broken": true},
-                "cache": {"files": 2, "bytes": 8},
+                "cache": {"songs": 2, "bytes": 9},
             })
         );
         let text = service_file(&computer.display("mountinfo"), "/bin");
         computer.write(".config/systemd/user/ytmusicfs.service", &text);
         assert_eq!(report()["service"]["broken"], false);
+        std::fs::remove_file(computer.path(".config/systemd/user/ytmusicfs.service")).unwrap();
+        let removed = json!({"available": true, "enabled": false, "broken": false});
+        assert_eq!(report()["service"], removed);
     }
 
     #[test]
@@ -1920,7 +1971,7 @@ mod tests {
              [Service]\n\
              Type=simple\n\
              Environment=\"PATH=/bin:/100%%\"\n\
-             ExecStart=\"/a b/$x%%\\\"\\\\\" mount --foreground\n\
+             ExecStart=\"/a b/$x%%\\\"\\\\\" mount --foreground --log\n\
              ExecStop=\"/a b/$x%%\\\"\\\\\" unmount\n\
              Restart=on-failure\n\
              \n\

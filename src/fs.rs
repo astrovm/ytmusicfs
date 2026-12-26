@@ -275,11 +275,26 @@ impl Core {
             }
         });
         // Whoever installed another `yt-dlp` also updates it.
-        if self.settings.ytdlp.starts_with(&self.settings.tools.folder) {
+        if self.settings.tools.has(&self.settings.ytdlp) {
             let core = Arc::clone(self);
             self.tasks
                 .spawn(Pool::Service, move || core.keep_tools_new());
         }
+    }
+
+    /// Loads the library, again with a new `yt-dlp` when our copy is old: it can be too old to
+    /// log in, and only a mount updates it.
+    pub fn load_or_update(&self) -> Result<bool> {
+        let tools = &self.settings.tools;
+        self.load().or_else(|error| {
+            let is_ours = tools.has(&self.settings.ytdlp);
+            if !is_ours || !tools.is_outdated(self.timing().tools_age) {
+                return Err(error);
+            }
+            warn!("{error:#}. Trying again with a new yt-dlp");
+            tools.update(&|| !self.tasks.stopping(), &mut |line| info!("{line}"))?;
+            self.load()
+        })
     }
 
     /// YouTube changes often, and an old `yt-dlp` stops working.
@@ -797,6 +812,7 @@ pub mod tests {
     use crate::store::tests::{DAY, age};
     use crate::tools;
     use fake_youtube::{Answer, YouTube, audio, eventually, search};
+    use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
     const LONG: Duration = Duration::from_secs(20);
@@ -1061,6 +1077,21 @@ pub mod tests {
     }
 
     #[test]
+    fn yt_dlp_finds_our_copy_of_deno() {
+        let youtube = YouTube::new();
+        let folder = tempfile::tempdir().unwrap();
+        let script = "#!/bin/sh\necho \"ERROR: $PATH\" >&2\nexit 1\n";
+        // It is a link to the script that every test uses.
+        std::fs::remove_file(youtube.ytdlp()).unwrap();
+        std::fs::write(youtube.ytdlp(), script).unwrap();
+        std::fs::set_permissions(youtube.ytdlp(), PermissionsExt::from_mode(0o755)).unwrap();
+        let core = open(&youtube, &folder, quick());
+        let error = format!("{:#}", core.load().unwrap_err());
+        let ours = core.settings.tools.folder.display();
+        assert!(error.contains(&format!("{ours}:")), "{error}");
+    }
+
+    #[test]
     fn a_mount_updates_our_copy_of_yt_dlp_only() {
         let youtube = YouTube::new();
         tools::tests::publish_both(&youtube);
@@ -1083,9 +1114,9 @@ pub mod tests {
             core
         };
         let core = start();
-        eventually("the update", || ours.join("checked").exists());
+        eventually("the update", || ours.join("deno").exists());
         core.stop();
-        assert!(ours.join("yt-dlp").exists() && ours.join("deno").exists());
+        assert!(ours.join("yt-dlp").exists() && ours.join("checked").exists());
         // It is new, so nobody asks again.
         let list = "/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
         assert_eq!(youtube.requests(list).len(), 1);

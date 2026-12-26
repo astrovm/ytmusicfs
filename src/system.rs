@@ -62,22 +62,26 @@ fn unescape(text: &str) -> PathBuf {
 ///
 /// An AppImage runs from a folder, `APPDIR`, that goes away when it ends. The file that stays is
 /// `APPIMAGE`. Programs started from another AppImage see its variables, so the folder must match.
-/// Each update of a Flatpak has a folder of its own, next to a link to the current one.
+/// Each version of a Flatpak has a folder of its own, next to the link `active` to the newest one.
 pub fn lasting_program(program: &Path, appdir: Option<&Path>, appimage: Option<&Path>) -> PathBuf {
-    if let (Some(appdir), Some(appimage)) = (appdir, appimage)
-        && program.starts_with(appdir)
-    {
-        return appimage.to_owned();
+    if let (Some(appdir), Some(appimage)) = (appdir, appimage) {
+        // The kernel tells the path of a program without links, but `/tmp` can be one.
+        let resolved = appdir.canonicalize();
+        if program.starts_with(resolved.as_deref().unwrap_or(appdir)) {
+            return appimage.to_owned();
+        }
     }
-    current_version(program).unwrap_or_else(|| program.to_owned())
+    newest_version(program).unwrap_or_else(|| program.to_owned())
 }
 
-/// The same program through the link `active` next to its version's folder, if there is one.
-fn current_version(program: &Path) -> Option<PathBuf> {
-    let version = program.ancestors().nth(3)?;
+/// The program of `VERSION/files/bin` in the newest version, also when that is another one: an
+/// update can happen while this one runs.
+fn newest_version(program: &Path) -> Option<PathBuf> {
+    let files = program.ancestors().nth(2)?;
+    let version = files.parent().filter(|_| files.ends_with("files"))?;
     let active = version.with_file_name("active");
-    let current = active.join(program.strip_prefix(version).ok()?);
-    (current.canonicalize().ok()? == program.canonicalize().ok()?).then_some(current)
+    let newest = active.join(program.strip_prefix(version).ok()?);
+    newest.exists().then_some(newest)
 }
 
 /// Makes a typed path absolute, with `~` and symbolic links resolved.
@@ -262,6 +266,23 @@ mod tests {
     }
 
     #[test]
+    fn the_folder_of_an_appimage_can_be_behind_a_link() {
+        let folder = tempfile::tempdir().unwrap();
+        let real = folder.path().canonicalize().unwrap().join("real");
+        std::fs::create_dir_all(real.join("mount")).unwrap();
+        symlink(&real, folder.path().join("tmp")).unwrap();
+        let appimage = Path::new("/apps/YTMusicFS.AppImage");
+        assert_eq!(
+            lasting_program(
+                &real.join("mount/usr/bin/ytmusicfs"),
+                Some(&folder.path().join("tmp/mount")),
+                Some(appimage)
+            ),
+            appimage
+        );
+    }
+
+    #[test]
     fn a_service_follows_the_updates_of_a_flatpak() {
         let folder = tempfile::tempdir().unwrap();
         let versions = folder.path().canonicalize().unwrap();
@@ -274,11 +295,15 @@ mod tests {
         assert_eq!(lasting("two"), program("two"));
         symlink("two", versions.join("active")).unwrap();
         assert_eq!(lasting("two"), program("active"));
-        // An older one that still runs is not what the link leads to.
-        assert_eq!(lasting("one"), program("one"));
-        assert_eq!(lasting("gone"), program("gone"));
+        // It was updated while it runs.
+        assert_eq!(lasting("one"), program("active"));
         std::fs::remove_file(program("two")).unwrap();
-        assert_eq!(lasting("two"), program("two"));
+        assert_eq!(lasting("one"), program("one"));
+        // A folder that only looks similar.
+        let other = versions.join("one/other/bin/ytmusicfs");
+        std::fs::create_dir_all(versions.join("two/other/bin")).unwrap();
+        std::fs::write(versions.join("two/other/bin/ytmusicfs"), "").unwrap();
+        assert_eq!(lasting_program(&other, None, None), other);
     }
 
     #[test]

@@ -1,11 +1,12 @@
 //! Our own copies of `yt-dlp` and Deno, for people who do not want to install and update them.
 
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io::{self, Read, Seek, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
@@ -15,8 +16,11 @@ use crate::util::is_within;
 
 pub const ORIGIN: &str = "https://github.com";
 
+const CHECKED: &str = "checked";
 /// A list of checksums, which is text of a few lines.
 const LIST_LIMIT: u64 = 1024 * 1024;
+/// How long after its last use a file that nobody needs any more is deleted.
+const LEFTOVER: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long a program may be busy because another process is just being started.
 const BUSY_PATIENCE: Duration = Duration::from_secs(2);
 
@@ -60,6 +64,9 @@ fn tools(arch: &str) -> Option<[Tool; 2]> {
 }
 
 /// The folder with our copies, and where new ones come from.
+///
+/// Each version has a file of its own, and the name of the program is a link to the current one:
+/// `yt-dlp` reads its own file again while it runs, so that file must not change.
 #[derive(Clone, Debug)]
 pub struct Tools {
     pub folder: PathBuf,
@@ -84,6 +91,11 @@ impl Tools {
         folders.join(OsStr::new(":"))
     }
 
+    /// Whether a program is one of our copies.
+    pub fn has(&self, program: &Path) -> bool {
+        program.starts_with(&self.folder)
+    }
+
     /// Whether nobody looked for new versions for this long.
     pub fn is_outdated(&self, limit: Duration) -> bool {
         let checked = std::fs::metadata(self.checked()).and_then(|file| file.modified());
@@ -91,9 +103,10 @@ impl Tools {
         !age.is_some_and(|age| is_within(age, limit))
     }
 
-    /// Exists since the last successful update.
+    /// Written when everything was new, and after each download. So a download that does not work
+    /// here is not repeated all the time.
     fn checked(&self) -> PathBuf {
-        self.folder.join("checked")
+        self.folder.join(CHECKED)
     }
 
     /// Downloads what is missing or old, and tells `report` about it. Stops early, with an
@@ -103,6 +116,7 @@ impl Tools {
             .with_context(|| format!("There is no yt-dlp for this computer ({})", self.arch))?;
         std::fs::create_dir_all(&self.folder)
             .with_context(|| format!("Failed to create {}", self.folder.display()))?;
+        self.delete_leftovers(&tools)?;
         for tool in &tools {
             self.update_one(tool, wanted, report)
                 .with_context(|| format!("Failed to download {}", tool.name))?;
@@ -121,10 +135,15 @@ impl Tools {
         let list = list.body_mut().with_config().limit(LIST_LIMIT);
         let list = list.read_to_string()?;
         let expected = checksum(&list, tool.file).context("The release has no checksum for it")?;
-        let program = self.folder.join(tool.name);
-        // Of the downloaded file, which is not always the program itself.
-        let record = self.folder.join(format!("{}.sha256", tool.name));
-        if program.exists() && std::fs::read_to_string(&record).is_ok_and(|old| old == expected) {
+        let link = self.folder.join(tool.name);
+        // The checksum is that of the download, which is not always the program itself.
+        let current = format!("{}-{expected}", tool.name);
+        let previous = std::fs::read_link(&link);
+        if link.exists()
+            && previous
+                .as_ref()
+                .is_ok_and(|file| file == Path::new(&current))
+        {
             report(format!("{} is up to date", tool.name));
             return Ok(());
         }
@@ -133,6 +152,7 @@ impl Tools {
         report(format!("Downloading {} ({megabytes} MB)", tool.name));
         let mut file = NamedTempFile::new_in(&self.folder)?;
         let actual = save(&mut response.into_body().into_reader(), &mut file, wanted)?;
+        std::fs::write(self.checked(), "")?;
         if actual != expected {
             bail!("The file is damaged. Try again");
         }
@@ -143,11 +163,31 @@ impl Tools {
         std::fs::set_permissions(&pending, PermissionsExt::from_mode(0o755))?;
         // One that does not work here must not replace one that does.
         let version = version(&pending, BUSY_PATIENCE)?;
-        // Without a record, the next update repeats this one if it stops here.
-        let _missing = std::fs::remove_file(&record);
-        pending.persist(&program)?;
-        std::fs::write(&record, expected)?;
+        pending.persist(self.folder.join(&current))?;
+        // Something can still run the previous one for a while.
+        let _missing = previous
+            .and_then(|file| File::open(self.folder.join(file)))
+            .and_then(|file| file.set_modified(SystemTime::now()));
+        let new = tempfile::Builder::new().make_in(&self.folder, |path| symlink(&current, path))?;
+        new.into_temp_path().persist(&link)?;
         report(format!("Installed {} {version}", tool.name));
+        Ok(())
+    }
+
+    /// Deletes replaced versions, and downloads that were interrupted.
+    fn delete_leftovers(&self, tools: &[Tool]) -> io::Result<()> {
+        let mut needed = vec![PathBuf::from(CHECKED)];
+        for tool in tools {
+            needed.push(tool.name.into());
+            needed.extend(std::fs::read_link(self.folder.join(tool.name)));
+        }
+        for file in std::fs::read_dir(&self.folder)? {
+            let file = file?;
+            let age = file.metadata()?.modified()?.elapsed().unwrap_or_default();
+            if !needed.contains(&file.file_name().into()) && !is_within(age, LEFTOVER) {
+                std::fs::remove_file(file.path())?;
+            }
+        }
         Ok(())
     }
 
@@ -355,8 +395,13 @@ pub mod tests {
             "Installed deno 2.9.10",
         ];
         assert_eq!(lines, expected);
-        let files = ["checked", "deno", "deno.sha256", "yt-dlp", "yt-dlp.sha256"];
-        assert_eq!(setup.files(), files);
+        let files = setup.files();
+        assert_eq!(files.len(), 5, "{files:?}");
+        for (name, file) in [("deno", 1), ("yt-dlp", 3)] {
+            assert_eq!(files[file], name);
+            let link = std::fs::read_link(setup.tools.folder.join(name)).unwrap();
+            assert_eq!(link, Path::new(&files[file + 1]));
+        }
         let output = Command::new(setup.tools.folder.join("deno")).output();
         assert_eq!(output.unwrap().stdout, b"deno 2.9.10 (stable)\n");
 
@@ -396,11 +441,44 @@ pub mod tests {
     }
 
     #[test]
+    fn a_version_that_still_runs_stays_for_a_day() {
+        let setup = setup();
+        setup.update().0.unwrap();
+        let file = |name: &str| setup.tools.folder.join(name);
+        let make_old = |name: &str| {
+            let old = SystemTime::now() - LEFTOVER;
+            File::open(file(name)).unwrap().set_modified(old).unwrap();
+        };
+        let old = std::fs::read_link(file("yt-dlp")).unwrap();
+        let old = old.to_str().unwrap();
+        make_old(old);
+        make_old("checked");
+        std::fs::write(file(".tmpNew"), "").unwrap();
+        std::fs::write(file(".tmpOld"), "").unwrap();
+        make_old(".tmpOld");
+        publish(
+            &setup.server,
+            &setup.ytdlp(),
+            "#!/bin/sh\necho 2027.01.01\n",
+        );
+        setup.update().0.unwrap();
+        // It was in use until now, although it was installed long ago.
+        assert_eq!(std::fs::read(file(old)).unwrap(), SCRIPT.as_bytes());
+        assert!(file(".tmpNew").exists() && !file(".tmpOld").exists());
+        make_old(old);
+        for name in ["yt-dlp", "deno"] {
+            make_old(name);
+        }
+        setup.update().0.unwrap();
+        assert!(!file(old).exists());
+        assert_eq!(setup.files().len(), 6);
+    }
+
+    #[test]
     fn a_bad_download_does_not_replace_a_working_program() {
         let setup = setup();
         setup.update().0.unwrap();
         let (before, tool) = (setup.files(), setup.ytdlp());
-        std::fs::remove_file(setup.tools.checked()).unwrap();
         let broken = b"#!/bin/sh\nexit 3\n";
         let foreign = b"#!/no/such/shell\n";
         let too_long = "x".repeat(usize::try_from(LIST_LIMIT).unwrap() + 1);
@@ -427,6 +505,7 @@ pub mod tests {
             ),
         ] {
             publish_file(&setup.server, &tool, file, &sum);
+            std::fs::remove_file(setup.tools.checked()).unwrap();
             let error = setup.error();
             assert!(
                 error.starts_with(&format!("Failed to download yt-dlp: {expected}")),
@@ -434,9 +513,12 @@ pub mod tests {
             );
             let old = std::fs::read(setup.tools.folder.join("yt-dlp")).unwrap();
             assert_eq!(old, SCRIPT.as_bytes());
-            assert_eq!(setup.files().len(), before.len() - 1);
+            // A download that does not work here is not repeated all the time.
+            let was_downloaded = sum.len() < 100;
+            assert_eq!(setup.tools.is_outdated(Duration::MAX), !was_downloaded);
+            std::fs::write(setup.tools.checked(), "").unwrap();
+            assert_eq!(setup.files(), before);
         }
-        assert!(setup.tools.is_outdated(Duration::MAX));
     }
 
     #[test]

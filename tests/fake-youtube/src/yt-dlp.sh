@@ -13,10 +13,7 @@ done
 # A test that sees this can start another call, which gets the next answer.
 printf '%s\n' "$*" >> "$folder/calls"
 
-# Skips the options that every call has.
-shift 9
-
-if [ "$1" = --cookies-from-browser ]; then
+if [ "$4" = --cookies-from-browser ]; then
     if [ -e "$folder/cookies.txt" ]; then
         # The real one refuses to start from an empty file.
         [ -e "$last" ] && exit 3
@@ -34,8 +31,8 @@ if [ "$1" = --cookies-from-browser ]; then
 fi
 
 # The real one rewrites its cookies when it ends.
-[ "$1" = --cookies ] && [ -s "$2" ] || exit 4
-echo "changed by yt-dlp" >> "$2"
+[ "$4" = --cookies ] && [ -s "$5" ] || exit 4
+echo "changed by yt-dlp" >> "$5"
 
 if [ ! -e "$answers/$number" ]; then
     echo "ERROR: [youtube] ${last##*=}: Video unavailable. This video is not available" >&2

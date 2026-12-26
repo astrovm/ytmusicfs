@@ -99,16 +99,6 @@ struct Quality {
     wasted_retries: u32,
 }
 
-/// `yt-dlp` only uses Deno unless it is told that it may use the others too.
-const JS_RUNTIMES: [&str; 6] = [
-    "--js-runtimes",
-    "node",
-    "--js-runtimes",
-    "quickjs",
-    "--js-runtimes",
-    "bun",
-];
-
 pub struct YtDlp {
     program: PathBuf,
     /// Where it finds the programs it needs.
@@ -252,7 +242,6 @@ impl YtDlp {
         }
         let child = Command::new(&self.program)
             .args(["--ignore-config", "--quiet", "--no-warnings"])
-            .args(JS_RUNTIMES)
             .args(arguments)
             .env("PATH", &self.path)
             // So that a copy of the browser's cookies never stays behind.
@@ -537,10 +526,9 @@ mod tests {
             ["yt_dlp_cookies", "ytmusicfs-browser.cookies"]
         );
         let call = &youtube.calls()[0];
-        assert!(call.starts_with(
-            "--ignore-config --quiet --no-warnings --js-runtimes node --js-runtimes quickjs \
-                 --js-runtimes bun --cookies-from-browser brave"
-        ));
+        assert!(
+            call.starts_with("--ignore-config --quiet --no-warnings --cookies-from-browser brave")
+        );
     }
 
     #[test]
