@@ -1930,7 +1930,7 @@ mod tests {
             computer.youtube.add_program(name);
         }
         std::fs::remove_file(computer.youtube.ytdlp()).unwrap();
-        std::fs::create_dir_all(computer.path(".config/vivaldi")).unwrap();
+        computer.write(".config/vivaldi/Local State", "{}");
         computer.print("config set browser vivaldi");
         computer.print("config set mount-point music");
         computer.set_mounted("music");
