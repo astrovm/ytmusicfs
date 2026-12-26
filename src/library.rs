@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::api::{Api, LibraryItem, Song, join_artists, without_topic};
-use crate::store::{MAX_AGE_SECONDS, Saved, Store};
+use crate::store::{MAX_AGE_SECONDS, Saved, Source, Store};
 use crate::util::{is_within, lock, system_time, unix_now};
 use crate::ytdlp::{self, Playlist, YtDlp, is_partial};
 
@@ -290,7 +290,8 @@ impl Library {
         // Someone can have saved its tracks after everything was deleted, also the folders.
         let is_other = |folder: &&Folder| {
             let tracks = self.store.get_old(&tracks_key(&folder.path));
-            tracks.and_then(|saved| saved.owner).as_ref() != Some(&folder.id)
+            let source = tracks.and_then(|saved| saved.source);
+            source.is_none_or(|source| source.id != folder.id)
         };
         let old = folders.iter().filter(is_new).filter(is_other);
         let old: Vec<_> = old.map(|folder| tracks_key(&folder.path)).collect();
@@ -329,9 +330,11 @@ impl Library {
     /// Reads the saved tracks of a folder if they were fetched since then, and remembers them.
     fn read(&self, path: &str, since: f64) -> Option<Arc<Listing>> {
         let version = lock(&self.state).version;
-        let (tracks, time, fetched, _) = self
-            .saved(path)
-            .filter(|(_, _, fetched, _)| *fetched >= since)?;
+        let (tracks, time, source) = self.saved(path)?;
+        let fetched = fetch_time(source.as_ref());
+        if fetched < since {
+            return None;
+        }
         // Another process can have found a replacement while this one saved the list.
         let tracks = self.with_replacements(tracks);
         let listing = Arc::new(Listing::new(tracks, time, fetched));
@@ -342,14 +345,14 @@ impl Library {
         Some(listing)
     }
 
-    /// The saved tracks of a folder, when that was, when YouTube sent them, and for which ID.
-    fn saved(&self, path: &str) -> Option<(Vec<Track>, f64, f64, Option<String>)> {
+    /// The saved tracks of a folder, when that was, and where they come from.
+    fn saved(&self, path: &str) -> Option<(Vec<Track>, f64, Option<Source>)> {
         let key = tracks_key(path);
         let mut saved = self.store.get(&key)?;
         let folder = self.folder(path);
-        let is_right = match &saved.owner {
+        let is_right = match &saved.source {
             // Another process can have saved it for the folder that has this path there.
-            Some(owner) => folder.is_none_or(|folder| *owner == folder.id),
+            Some(source) => folder.is_none_or(|folder| source.id == folder.id),
             None if path == LIKED_SONGS => true,
             // Earlier versions did not save it. It is the folder on disk.
             None => folder.is_some_and(|folder| is_only(&folder, &self.saved_folders().0)),
@@ -357,15 +360,12 @@ impl Library {
         if !is_right {
             return None;
         }
-        if saved.owner.is_none() {
+        if saved.source.is_none() {
             // It is gone if another folder got this path just before that.
             saved = self.store.get(&key).filter(|now| *now == saved)?;
         }
         let tracks: Vec<Track> = values(Some(saved.value));
-        // Earlier versions did not save it, and the tracks can have changed since.
-        let fetched = self.store.get_old(&fetched_key(path));
-        let fetched = fetched.map_or(0., |fetched| fetched.time);
-        (!tracks.is_empty()).then_some((tracks, saved.time, fetched, saved.owner))
+        (!tracks.is_empty()).then_some((tracks, saved.time, saved.source))
     }
 
     fn remember(&self, path: &str, listing: &Arc<Listing>) {
@@ -584,12 +584,9 @@ impl Library {
     fn save(&self, folder: &Folder, tracks: Vec<Track>, fetched: f64) -> Arc<Listing> {
         let listing = Arc::new(Listing::new(tracks, unix_now(), fetched));
         let key = tracks_key(&folder.path);
-        if self
-            .store
-            .set_owned(&key, &listing.tracks, Some(&folder.id))
-        {
-            self.store.set(&fetched_key(&folder.path), true);
-        }
+        let id = folder.id.clone();
+        self.store
+            .set_from(&key, &listing.tracks, Some(Source { id, fetched }));
         self.remember(&folder.path, &listing);
         listing
     }
@@ -796,21 +793,24 @@ impl Library {
         };
         // Without a saved list, someone has just deleted it because it is old, or saved the one
         // of another folder.
-        let mut owner = None;
+        let mut saved = None;
         // Another process can have changed the list, or saved a newer one.
-        if let Some((tracks, time, fetched, id)) = self.saved(path) {
+        if let Some((tracks, time, source)) = self.saved(path) {
+            let fetched = fetch_time(source.as_ref());
             if fetched >= known.fetched {
                 known = Arc::new(Listing::new(tracks, time, fetched));
             }
-            owner = Some(id);
+            saved = Some(source);
         }
         let mut tracks = self.with_replacements(known.tracks.clone());
         tracks.retain(keep);
         if tracks != known.tracks {
             known = Arc::new(Listing::new(tracks, unix_now(), known.fetched));
-            if let Some(id) = owner {
+            if let Some(source) = saved {
+                let fetched = known.fetched;
+                let source = source.map(|source| Source { fetched, ..source });
                 let key = tracks_key(path);
-                self.store.update(&key, &known.tracks, id.as_deref());
+                self.store.update(&key, &known.tracks, source);
             }
         }
         self.remember(path, &known);
@@ -832,10 +832,9 @@ fn tracks_key(path: &str) -> String {
     format!("{path}_processed")
 }
 
-/// The time of this row is when the tracks were fetched. The one of the tracks also changes with
-/// each replacement.
-fn fetched_key(path: &str) -> String {
-    format!("fetched:{path}")
+/// When YouTube sent a saved list. Nobody knows that about the lists of earlier versions.
+fn fetch_time(source: Option<&Source>) -> f64 {
+    source.map_or(0., |source| source.fetched)
 }
 
 fn unavailable_key(id: &str) -> String {
@@ -1047,8 +1046,8 @@ mod tests {
         let two = library.folder("/playlists/Two").unwrap();
         library.refresh(&two).unwrap();
         let ages = ["/playlists/Mix", "/playlists/Two"].map(|path| {
-            let (_, _, fetched, _) = library.saved(path).unwrap();
-            ((unix_now() - fetched) / DAY).round()
+            let (_, _, source) = library.saved(path).unwrap();
+            ((unix_now() - fetch_time(source.as_ref())) / DAY).round()
         });
         assert_eq!(ages, [1., 0.]);
     }
@@ -1118,12 +1117,14 @@ mod tests {
         let store = &setup.library.store;
         let key = tracks_key("/playlists/Mix");
         // For example because the disk was full.
-        store.set_owned(&key, &new.tracks[..1], Some("PL1"));
+        store.set_from(&key, &new.tracks[..1], source("PL1"));
         let later = unix_now() + 60.;
         let new = Arc::new(Listing::new(new.tracks.clone(), later, later));
         setup.library.remember("/playlists/Mix", &new);
         setup.library.replace_track(ONE.0, &new_song("b1", "One"));
-        let saved: Vec<Track> = values(store.get(&key).map(|saved| saved.value));
+        let saved = store.get(&key).unwrap();
+        assert_eq!(saved.source.unwrap().fetched, later);
+        let saved: Vec<Track> = values(Some(saved.value));
         assert_eq!((saved[0].id.as_str(), saved.len()), ("b1", 2));
     }
 
@@ -1399,18 +1400,19 @@ mod tests {
         library.store.set(REGISTRY_KEY, [mix()]);
         let key = tracks_key(MIX);
         let tracks = [track(&entry("a", "A", "B"))];
-        for (owner, is_known) in [(None, true), (Some("PL1"), true), (Some("PL2"), false)] {
-            library.store.set_owned(&key, &tracks, owner);
+        let cases = [(None, true), (source("PL1"), true), (source("PL2"), false)];
+        for (source, is_known) in cases {
+            library.store.set_from(&key, &tracks, source.clone());
             library.reload();
-            assert_eq!(library.peek(MIX).is_some(), is_known, "{owner:?}");
+            assert_eq!(library.peek(MIX).is_some(), is_known, "{source:?}");
         }
         // Nor does a change of the known songs replace them.
-        library.store.set_owned(&key, &tracks, Some("PL1"));
+        library.store.set_from(&key, &tracks, source("PL1"));
         library.peek(MIX).unwrap();
-        library.store.set_owned(&key, &tracks, Some("PL2"));
+        library.store.set_from(&key, &tracks, source("PL2"));
         library.replace_track("a", &new_song("b", "B"));
         let saved = library.store.get(&key).unwrap();
-        assert_eq!(saved.owner.unwrap(), "PL2");
+        assert_eq!(saved.source, source("PL2"));
         assert_eq!(values::<Track>(Some(saved.value))[0].id, "a");
         assert_eq!(library.peek(MIX).unwrap().tracks[0].id, "b");
     }
@@ -1586,6 +1588,11 @@ mod tests {
             let known = paths.map(|path| first(&other, path).is_some());
             assert_eq!(known, [false, true, true], "{broken}");
         }
+    }
+
+    fn source(id: &str) -> Option<Source> {
+        let id = id.to_owned();
+        Some(Source { id, fetched: 1. })
     }
 
     fn liked() -> Folder {

@@ -49,7 +49,15 @@ struct Row<T> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    owner: Option<String>,
+    source: Option<Source>,
+}
+
+/// The playlist or album that a saved list is about, because another one can get the same key.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Source {
+    pub id: String,
+    /// When YouTube sent the list. Later changes do not count.
+    pub fetched: f64,
 }
 
 /// A saved value and when it was saved, in seconds since 1970.
@@ -57,9 +65,8 @@ struct Row<T> {
 pub struct Saved {
     pub value: Value,
     pub time: f64,
-    /// What the value is about, when the key can come to mean something else. Earlier versions
-    /// did not save it.
-    pub owner: Option<String>,
+    /// Earlier versions did not save it.
+    pub source: Option<Source>,
 }
 
 impl Saved {
@@ -126,16 +133,13 @@ impl Store {
     }
 
     pub fn set(&self, key: &str, value: impl Serialize) {
-        self.set_owned(key, value, None);
+        self.set_from(key, value, None);
     }
 
-    /// Returns whether that worked.
-    pub fn set_owned(&self, key: &str, value: impl Serialize, owner: Option<&str>) -> bool {
-        let written = entry(key, value, owner)
+    pub fn set_from(&self, key: &str, value: impl Serialize, source: Option<Source>) {
+        let written = entry(key, value, source)
             .and_then(|entry| lock(&self.connection).execute(SET, [short_key(key), entry]));
-        let is_written = written.is_ok();
         or_warn(written, "write");
-        is_written
     }
 
     /// Saves a value and deletes others at the same time, and returns whether that worked.
@@ -154,13 +158,14 @@ impl Store {
         is_written
     }
 
-    /// Changes a value, unless someone has deleted it or saved one of another owner.
-    pub fn update(&self, key: &str, value: impl Serialize, owner: Option<&str>) {
-        let written = entry(key, value, owner).and_then(|entry| {
+    /// Changes a value, unless someone has deleted it or saved one from another playlist.
+    pub fn update(&self, key: &str, value: impl Serialize, source: Option<Source>) {
+        let id = source.as_ref().map(|source| source.id.clone());
+        let written = entry(key, value, source).and_then(|entry| {
             lock(&self.connection).execute(
                 "UPDATE cache_entries SET entry = ?2
-                    WHERE key = ?1 AND json_extract(entry, '$.owner') IS ?3",
-                (short_key(key), entry, owner),
+                    WHERE key = ?1 AND json_extract(entry, '$.source.id') IS ?3",
+                (short_key(key), entry, id),
             )
         });
         or_warn(written, "write");
@@ -226,12 +231,12 @@ fn or_warn<T: Default>(result: rusqlite::Result<T>, action: &str) -> T {
 }
 
 /// The text of a row that is written now.
-fn entry(key: &str, value: impl Serialize, owner: Option<&str>) -> rusqlite::Result<String> {
+fn entry(key: &str, value: impl Serialize, source: Option<Source>) -> rusqlite::Result<String> {
     let row = Row {
         data: value,
         time: unix_now(),
         path: Some(key.to_owned()),
-        owner: owner.map(str::to_owned),
+        source,
     };
     serde_json::to_string(&row)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))
@@ -246,7 +251,7 @@ fn read(entry: Option<String>) -> Option<(Option<String>, Saved)> {
     let saved = Saved {
         value: row.data,
         time: row.time,
-        owner: row.owner,
+        source: row.source,
     };
     Some((row.path, saved))
 }
@@ -274,7 +279,8 @@ pub mod tests {
     /// Makes everything that is saved in a folder this old, in seconds.
     pub fn age(folder: &tempfile::TempDir, seconds: f64) {
         let database = Connection::open(folder.path().join("cache.db")).unwrap();
-        let change = "UPDATE cache_entries SET entry = json_set(entry, '$.time', ?1)";
+        let change = "UPDATE cache_entries
+            SET entry = json_replace(entry, '$.time', ?1, '$.source.fetched', ?1)";
         assert!(database.execute(change, [unix_now() - seconds]).unwrap() > 0);
     }
 
@@ -349,23 +355,28 @@ pub mod tests {
         let (_folder, store) = open();
         let value = || {
             let saved = store.get("/a b").unwrap();
-            (saved.value, saved.owner)
+            (saved.value, saved.source)
         };
-        let (me, you) = (Some("me"), Some("you"));
+        let source = |id: &str, fetched| {
+            let id = id.to_owned();
+            Some(Source { id, fetched })
+        };
+        let (me, you) = (source("me", 1.), source("you", 1.));
         store.update("/a b", 1, None);
         assert_eq!(store.get("/a b"), None);
         store.set("/a b", 1);
-        store.update("/a b", 2, me);
+        store.update("/a b", 2, me.clone());
         assert_eq!(value(), (json!(1), None));
         store.update("/a b", 2, None);
         assert_eq!(value(), (json!(2), None));
-        assert!(store.set_owned("/a b", 3, me));
+        store.set_from("/a b", 3, me.clone());
         for other in [you, None] {
             store.update("/a b", 4, other);
-            assert_eq!(value(), (json!(3), me.map(str::to_owned)));
+            assert_eq!(value(), (json!(3), me.clone()));
         }
-        store.update("/a b", 5, me);
-        assert_eq!(value(), (json!(5), me.map(str::to_owned)));
+        let later = source("me", 2.);
+        store.update("/a b", 5, later.clone());
+        assert_eq!(value(), (json!(5), later));
     }
 
     #[test]
@@ -477,7 +488,8 @@ pub mod tests {
         lock(&store.connection)
             .execute_batch("DROP TABLE cache_entries")
             .unwrap();
-        assert!(!store.set_owned("a", 1, None));
+        store.set("a", 1);
+        assert!(!store.replace("a", 1, &[]));
         store.delete("a");
         assert!(!store.clear());
         assert_eq!(store.cleared(), 0.);
@@ -501,6 +513,14 @@ pub mod tests {
             let short = short_key(&key);
             prop_assert!(short.chars().count() <= MAX_KEY_LENGTH);
             prop_assert!(!short.contains([' ', '/']));
+        }
+
+        /// Whoever reads one compares it with the one in memory.
+        #[test]
+        fn times_stay_exact(fetched in 1.7e9..2e9) {
+            let source = Some(Source { id: "a".into(), fetched });
+            let (_, saved) = read(entry("a", 1, source.clone()).ok()).unwrap();
+            prop_assert_eq!(saved.source, source);
         }
     }
 }

@@ -548,7 +548,8 @@ mod tests {
             if is_of_earlier_version {
                 let path = first.setup.folder.path().join("cache.db");
                 let database = rusqlite::Connection::open(path).unwrap();
-                let change = "DELETE FROM cache_entries WHERE key GLOB 'fetched:*'";
+                let change = "UPDATE cache_entries SET entry = json_remove(entry, '$.source')
+                    WHERE key GLOB '*_processed'";
                 assert_eq!(database.execute(change, []).unwrap(), 1);
             }
             let mut second = first.reopen_after(DAY * 20.);
