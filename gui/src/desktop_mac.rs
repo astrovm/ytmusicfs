@@ -125,7 +125,7 @@ mod tests {
         stage.cx.dispatch_action(About);
         assert!(stage.cx.opened_url().unwrap().ends_with("/ytmusicfs"));
         stage.keys("cmd-,");
-        assert_eq!(stage.other().window_title().unwrap(), crate::panel::NAME);
+        assert!(stage.others()[0].downcast::<crate::panel::Panel>().is_some());
         let panel = stage.other();
         panel.simulate_keystrokes("cmd-w");
         assert_eq!(stage.others().len(), 0);
