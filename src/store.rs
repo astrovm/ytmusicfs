@@ -125,11 +125,11 @@ impl Store {
             .collect()
     }
 
-    /// Returns whether that worked.
-    pub fn set(&self, key: &str, value: impl Serialize) -> bool {
-        self.set_owned(key, value, None)
+    pub fn set(&self, key: &str, value: impl Serialize) {
+        self.set_owned(key, value, None);
     }
 
+    /// Returns whether that worked.
     pub fn set_owned(&self, key: &str, value: impl Serialize, owner: Option<&str>) -> bool {
         let written = entry(key, value, owner)
             .and_then(|entry| lock(&self.connection).execute(SET, [short_key(key), entry]));
@@ -354,7 +354,7 @@ pub mod tests {
         let (me, you) = (Some("me"), Some("you"));
         store.update("/a b", 1, None);
         assert_eq!(store.get("/a b"), None);
-        assert!(store.set("/a b", 1));
+        store.set("/a b", 1);
         store.update("/a b", 2, me);
         assert_eq!(value(), (json!(1), None));
         store.update("/a b", 2, None);
@@ -477,7 +477,7 @@ pub mod tests {
         lock(&store.connection)
             .execute_batch("DROP TABLE cache_entries")
             .unwrap();
-        assert!(!store.set("a", 1));
+        assert!(!store.set_owned("a", 1, None));
         store.delete("a");
         assert!(!store.clear());
         assert_eq!(store.cleared(), 0.);

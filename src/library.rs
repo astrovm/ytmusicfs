@@ -143,8 +143,8 @@ struct State {
     replaced: HashMap<String, Replaced>,
     paused: HashMap<String, Pause>,
     fetching: HashSet<String>,
-    /// When the folders were fetched, if they could not be saved. Those on disk are older then,
-    /// unless another process saved them since.
+    /// When the folders were asked for, if they could not be saved. Those on disk are older then,
+    /// unless another process has saved them since.
     unsaved: Option<f64>,
     /// Changes when saved lists were deleted, so that nobody remembers one that was read before.
     version: u64,
@@ -227,12 +227,12 @@ impl Library {
         let unsaved = lock(&self.state).unsaved;
         let (folders, time) = self.saved_folders();
         if unsaved.is_some_and(|unsaved| time <= unsaved) {
-            return true;
+            return !folders.is_empty();
         }
         if folders.iter().all(|folder| folder.kind == Kind::LikedSongs) {
             return false;
         }
-        self.set_folders(folders, None);
+        self.set_folders(folders);
         true
     }
 
@@ -245,9 +245,8 @@ impl Library {
     }
 
     /// Uses these folders from now on. A path can belong to another one than before.
-    fn set_folders(&self, folders: Vec<Folder>, unsaved: Option<f64>) {
+    fn set_folders(&self, folders: Vec<Folder>) {
         let mut state = lock(&self.state);
-        state.unsaved = unsaved;
         for folder in &folders {
             let earlier = state.by_path.get(&folder.path);
             let earlier = earlier.and_then(|index| state.folders.get(*index));
@@ -286,29 +285,18 @@ impl Library {
         let _changing = lock(&self.changing);
         // Another process can have changed them since.
         let (saved, _) = self.saved_folders();
-        // Tracks are saved by path, and another folder can have had this one until now. The
-        // Python version could even give one path to two folders.
-        let is_new = |folder: &&Folder| {
-            let earlier = saved.iter().filter(|saved| saved.path == folder.path);
-            !earlier.map(|saved| &saved.id).eq([&folder.id])
-        };
+        // Tracks are saved by path, and another folder can have had this one until now.
+        let is_new = |folder: &&Folder| folder.kind != Kind::LikedSongs && !is_only(folder, &saved);
         // Someone can have saved its tracks after everything was deleted, also the folders.
         let is_other = |folder: &&Folder| {
             let tracks = self.store.get_old(&tracks_key(&folder.path));
             tracks.and_then(|saved| saved.owner).as_ref() != Some(&folder.id)
         };
-        let named = folders
-            .iter()
-            .filter(|folder| folder.kind != Kind::LikedSongs);
-        let new = named.filter(is_new).filter(is_other);
-        let new: Vec<_> = new.map(|folder| folder.path.clone()).collect();
-        let old: Vec<_> = new.iter().map(|path| tracks_key(path)).collect();
+        let old = folders.iter().filter(is_new).filter(is_other);
+        let old: Vec<_> = old.map(|folder| tracks_key(&folder.path)).collect();
         let is_saved = self.store.replace(REGISTRY_KEY, &folders, &old);
-        self.set_folders(folders, (!is_saved).then_some(start));
-        let mut state = lock(&self.state);
-        for path in &new {
-            state.listings.remove(path);
-        }
+        self.set_folders(folders);
+        lock(&self.state).unsaved = (!is_saved).then_some(start);
         Ok(())
     }
 
@@ -333,14 +321,17 @@ impl Library {
 
     /// The tracks of a folder if they are known, without using the network.
     pub fn peek(&self, path: &str) -> Option<Arc<Listing>> {
-        let state = lock(&self.state);
-        let known = state.listings.get(path).cloned();
-        let version = state.version;
-        drop(state);
-        if let Some(listing) = known.filter(|listing| listing.is_current()) {
-            return Some(listing);
-        }
-        let (tracks, time, fetched, _) = self.saved(path)?;
+        let known = lock(&self.state).listings.get(path).cloned();
+        let known = known.filter(|listing| listing.is_current());
+        known.or_else(|| self.read(path, 0.))
+    }
+
+    /// Reads the saved tracks of a folder if they were fetched since then, and remembers them.
+    fn read(&self, path: &str, since: f64) -> Option<Arc<Listing>> {
+        let version = lock(&self.state).version;
+        let (tracks, time, fetched, _) = self
+            .saved(path)
+            .filter(|(_, _, fetched, _)| *fetched >= since)?;
         // Another process can have found a replacement while this one saved the list.
         let tracks = self.with_replacements(tracks);
         let listing = Arc::new(Listing::new(tracks, time, fetched));
@@ -353,16 +344,22 @@ impl Library {
 
     /// The saved tracks of a folder, when that was, when YouTube sent them, and for which ID.
     fn saved(&self, path: &str) -> Option<(Vec<Track>, f64, f64, Option<String>)> {
-        let saved = self.store.get(&tracks_key(path))?;
+        let key = tracks_key(path);
+        let mut saved = self.store.get(&key)?;
         let folder = self.folder(path);
         let is_right = match &saved.owner {
             // Another process can have saved it for the folder that has this path there.
             Some(owner) => folder.is_none_or(|folder| *owner == folder.id),
-            // Earlier versions did not save it. It is one of the folders on disk.
-            None => lock(&self.state).unsaved.is_none(),
+            None if path == LIKED_SONGS => true,
+            // Earlier versions did not save it. It is the folder on disk.
+            None => folder.is_some_and(|folder| is_only(&folder, &self.saved_folders().0)),
         };
         if !is_right {
             return None;
+        }
+        if saved.owner.is_none() {
+            // It is gone if another folder got this path just before that.
+            saved = self.store.get(&key).filter(|now| *now == saved)?;
         }
         let tracks: Vec<Track> = values(Some(saved.value));
         // Earlier versions did not save it.
@@ -411,6 +408,11 @@ impl Library {
             match self.peek_recent(&folder.path) {
                 Some(known) if known.as_ref().map_or(true, is_enough) => Ok((known?, false)),
                 _ => {
+                    // Another process can have fetched them since.
+                    self.load_saved();
+                    if let Some(known) = self.read(&folder.path, time) {
+                        return Ok((known, false));
+                    }
                     let new = self.fetch(folder).map(|new| (new.0, true));
                     // Another folder can have this path now.
                     new.or_else(|error| Ok((self.peek(&folder.path).ok_or(error)?, false)))
@@ -502,7 +504,6 @@ impl Library {
         self.keep_names(&folder.path, &mut tracks);
         let tracks = self.with_replacements(tracks);
         let listing = self.save(folder, tracks, unix_now());
-        self.store.set(&fetched_key(&folder.path), true);
         info!("{} has {} tracks", folder.path, listing.tracks.len());
         Ok((listing, ids))
     }
@@ -583,8 +584,12 @@ impl Library {
     fn save(&self, folder: &Folder, tracks: Vec<Track>, fetched: f64) -> Arc<Listing> {
         let listing = Arc::new(Listing::new(tracks, unix_now(), fetched));
         let key = tracks_key(&folder.path);
-        self.store
-            .set_owned(&key, &listing.tracks, Some(&folder.id));
+        if self
+            .store
+            .set_owned(&key, &listing.tracks, Some(&folder.id))
+        {
+            self.store.set(&fetched_key(&folder.path), true);
+        }
         self.remember(&folder.path, &listing);
         listing
     }
@@ -789,21 +794,23 @@ impl Library {
         let Some(mut known) = self.peek(path) else {
             return;
         };
-        let mut id = None;
+        // Without a saved list, someone has just deleted it because it is old.
+        let mut owner = None;
         // Another process can have changed the list, or saved a newer one.
-        if let Some((tracks, time, fetched, owner)) = self.saved(path) {
+        if let Some((tracks, time, fetched, id)) = self.saved(path) {
             if fetched >= known.fetched {
                 known = Arc::new(Listing::new(tracks, time, fetched));
             }
-            id = owner;
+            owner = Some(id);
         }
         let mut tracks = self.with_replacements(known.tracks.clone());
         tracks.retain(keep);
         if tracks != known.tracks {
             known = Arc::new(Listing::new(tracks, unix_now(), known.fetched));
-            // Without a saved list, someone has just deleted it because it is old.
-            let key = tracks_key(path);
-            self.store.update(&key, &known.tracks, id.as_deref());
+            if let Some(id) = owner {
+                let key = tracks_key(path);
+                self.store.update(&key, &known.tracks, id.as_deref());
+            }
         }
         self.remember(path, &known);
     }
@@ -811,6 +818,12 @@ impl Library {
 
 pub fn parent_and_name(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
+}
+
+/// Whether no other of these folders has its path. The Python version could give one to two.
+fn is_only(folder: &Folder, folders: &[Folder]) -> bool {
+    let same = folders.iter().filter(|other| other.path == folder.path);
+    same.map(|other| &other.id).eq([&folder.id])
 }
 
 fn tracks_key(path: &str) -> String {
@@ -1001,7 +1014,7 @@ mod tests {
     fn a_list_knows_when_it_was_fetched() {
         let setup = setup();
         setup.youtube.set_playlist("PL1", &[ONE, TWO]);
-        setup.library.set_folders(vec![mix()], None);
+        setup.library.set_folders(vec![mix()]);
         let before = unix_now();
         setup.library.listing(&mix()).unwrap();
         let after = unix_now();
@@ -1043,7 +1056,7 @@ mod tests {
         let setup = setup();
         let another = open(&setup.youtube, &setup.folder, PAUSE);
         for library in [&setup.library, &another] {
-            library.set_folders(vec![mix()], None);
+            library.set_folders(vec![mix()]);
         }
         let titles = |tracks: &[Track]| {
             let ids = tracks.iter().map(|track| track.id.clone());
@@ -1083,7 +1096,7 @@ mod tests {
     #[test]
     fn a_change_does_not_bring_back_a_list_that_was_deleted() {
         let setup = setup();
-        setup.library.set_folders(vec![mix()], None);
+        setup.library.set_folders(vec![mix()]);
         setup.youtube.set_playlist("PL1", &[ONE, TWO]);
         setup.library.refresh(&mix()).unwrap();
         setup.library.store.clear();
@@ -1097,7 +1110,7 @@ mod tests {
     #[test]
     fn a_change_keeps_a_list_that_is_newer_than_the_saved_one() {
         let setup = setup();
-        setup.library.set_folders(vec![mix()], None);
+        setup.library.set_folders(vec![mix()]);
         setup.youtube.set_playlist("PL1", &[ONE, TWO]);
         let new = setup.library.refresh(&mix()).unwrap();
         let store = &setup.library.store;
@@ -1116,7 +1129,7 @@ mod tests {
     fn changes_of_a_list_wait_for_each_other() {
         let setup = setup();
         let library = &setup.library;
-        library.set_folders(vec![mix()], None);
+        library.set_folders(vec![mix()]);
         setup.youtube.set_playlist("PL1", &[ONE]);
         library.refresh(&mix()).unwrap();
         let late = format!("WAIT\n{}", fake_youtube::playlist(&[ONE, TWO], 2));
@@ -1151,7 +1164,7 @@ mod tests {
         let setup = setup();
         let library = &setup.library;
         let path = "/playlists/Mix";
-        library.set_folders(vec![mix()], None);
+        library.set_folders(vec![mix()]);
         let tracks = (0..3000).map(|number| track(&entry(&number.to_string(), "One", "A")));
         let tracks: Vec<_> = tracks.collect();
         for number in 0..20 {
@@ -1181,7 +1194,7 @@ mod tests {
     fn songs_are_not_saved_for_a_folder_that_is_another_one_now() {
         let setup = setup();
         let library = &setup.library;
-        library.set_folders(vec![mix()], None);
+        library.set_folders(vec![mix()]);
         setup.youtube.set_library(&[("PL2", "Mix")], &[]);
         std::thread::scope(|scope| {
             // As while someone else saves songs.
@@ -1267,7 +1280,7 @@ mod tests {
     fn a_folder_that_changes_during_a_fetch_is_fetched_again() {
         let setup = setup();
         let library = &setup.library;
-        library.set_folders(vec![mix()], None);
+        library.set_folders(vec![mix()]);
         let late = format!("WAIT\n{}", fake_youtube::playlist(&[ONE], 1));
         setup.youtube.set_ytdlp("PL1", &[late]);
         setup.youtube.set_playlist("PL2", &[TWO]);
@@ -1287,7 +1300,7 @@ mod tests {
     fn a_failed_fetch_never_returns_the_songs_of_another_folder() {
         let setup = setup();
         let library = &setup.library;
-        library.set_folders(vec![mix()], None);
+        library.set_folders(vec![mix()]);
         setup.youtube.set_playlist("PL1", &[ONE]);
         library.refresh(&mix()).unwrap();
         let late = format!("WAIT\n{}", fake_youtube::playlist(&[ONE], 1));
@@ -1308,7 +1321,7 @@ mod tests {
     fn songs_that_another_process_saved_are_not_fetched() {
         let setup = setup();
         let library = &setup.library;
-        library.set_folders(vec![mix()], None);
+        library.set_folders(vec![mix()]);
         let other = open(&setup.youtube, &setup.folder, PAUSE);
         setup.youtube.set_library(&[("PL2", "Mix")], &[]);
         setup.youtube.set_playlist("PL2", &[TWO]);
@@ -1321,10 +1334,33 @@ mod tests {
     }
 
     #[test]
+    fn newer_songs_that_another_process_saved_are_used() {
+        let setup = setup();
+        let library = &setup.library;
+        library.set_folders(vec![mix()]);
+        library.store.set(REGISTRY_KEY, [mix()]);
+        setup.youtube.set_playlist("PL1", &[ONE]);
+        library.refresh(&mix()).unwrap();
+        let time = unix_now();
+        setup.youtube.set_playlist("PL1", &[ONE, TWO]);
+        open(&setup.youtube, &setup.folder, PAUSE)
+            .refresh(&mix())
+            .unwrap();
+        for _ in 0..2 {
+            let (listing, is_new) = library.listing_since(&mix(), time).unwrap();
+            assert_eq!((listing.tracks.len(), is_new), (2, false));
+        }
+        assert_eq!(setup.youtube.calls_about("PL1"), 2);
+        assert!(library.listing_since(&mix(), unix_now()).unwrap().1);
+        assert_eq!(setup.youtube.calls_about("PL1"), 3);
+    }
+
+    #[test]
     fn songs_that_belong_to_another_folder_are_ignored() {
         let setup = setup();
         let library = &setup.library;
-        library.set_folders(vec![mix()], None);
+        library.set_folders(vec![mix()]);
+        library.store.set(REGISTRY_KEY, [mix()]);
         let key = tracks_key(MIX);
         let tracks = [track(&entry("a", "A", "B"))];
         for (owner, is_known) in [(None, true), (Some("PL1"), true), (Some("PL2"), false)] {
@@ -1356,6 +1392,19 @@ mod tests {
     }
 
     #[test]
+    fn the_likes_of_an_earlier_version_need_no_saved_folders() {
+        let setup = setup();
+        let library = &setup.library;
+        let tracks = [track(&entry("a", "A", "B"))];
+        library.store.set(&tracks_key(LIKED_SONGS), &tracks);
+        for _ in 0..2 {
+            library.reload();
+            assert_eq!(library.peek(LIKED_SONGS).unwrap().tracks[0].id, "a");
+            library.refresh_folders().unwrap();
+        }
+    }
+
+    #[test]
     fn songs_that_were_saved_after_a_clear_stay() {
         let setup = setup();
         let library = &setup.library;
@@ -1374,30 +1423,85 @@ mod tests {
         }
     }
 
+    /// Makes the changes of the database that match fail.
+    fn break_database(setup: &Setup, change: &str) -> rusqlite::Connection {
+        let path = setup.folder.path().join("cache.db");
+        let database = rusqlite::Connection::open(path).unwrap();
+        let trigger = format!(
+            "CREATE TRIGGER broken BEFORE {change} BEGIN SELECT RAISE(FAIL, 'broken'); END"
+        );
+        database.execute_batch(&trigger).unwrap();
+        database
+    }
+
+    fn repair_database(database: &rusqlite::Connection) {
+        database.execute_batch("DROP TRIGGER broken").unwrap();
+    }
+
     #[test]
     fn a_full_disk_does_not_hide_new_folders() {
         let setup = setup();
         let library = &setup.library;
-        setup.youtube.set_library(&[("PL1", "Mix")], &[]);
-        library.refresh_folders().unwrap();
-        let database = rusqlite::Connection::open(setup.folder.path().join("cache.db")).unwrap();
-        let full = "CREATE TRIGGER full BEFORE INSERT ON cache_entries
-            BEGIN SELECT RAISE(FAIL, 'full'); END";
-        database.execute_batch(full).unwrap();
-        let id = || library.folder(MIX).unwrap().id;
-        setup.youtube.set_library(&[("PL2", "Mix")], &[]);
-        library.refresh_folders().unwrap();
-        assert!(library.load_saved());
+        let other = open(&setup.youtube, &setup.folder, PAUSE);
+        let use_id = |library: &Library, id: &str| {
+            setup.youtube.set_library(&[(id, "Mix")], &[]);
+            library.refresh_folders().unwrap();
+        };
+        let id = || {
+            assert!(library.load_saved());
+            library.folder(MIX).unwrap().id
+        };
+        use_id(library, "PL1");
+        let database = break_database(&setup, "INSERT ON cache_entries");
+        use_id(library, "PL2");
         assert_eq!(id(), "PL2");
         // With space again, others can change them too.
-        database.execute_batch("DROP TRIGGER full").unwrap();
-        let other = open(&setup.youtube, &setup.folder, PAUSE);
+        repair_database(&database);
         for new in ["PL3", "PL4"] {
-            setup.youtube.set_library(&[(new, "Mix")], &[]);
-            other.refresh_folders().unwrap();
-            assert!(library.load_saved());
+            use_id(&other, new);
             assert_eq!(id(), new);
         }
+
+        // Someone else can save newer ones while this process waits to save its own.
+        std::thread::scope(|scope| {
+            let changing = lock(&library.changing);
+            setup.youtube.set_library(&[("PL5", "Mix")], &[]);
+            let asked = setup.youtube.requests("FEmusic_liked_albums").len();
+            let refresh = scope.spawn(|| library.refresh_folders().unwrap());
+            eventually("the new folders", || {
+                setup.youtube.requests("FEmusic_liked_albums").len() > asked
+            });
+            use_id(&other, "PL6");
+            let database = break_database(&setup, "INSERT ON cache_entries");
+            drop(changing);
+            refresh.join().unwrap();
+            assert_eq!(library.folder(MIX).unwrap().id, "PL5");
+            assert_eq!(id(), "PL6");
+            use_id(library, "PL7");
+            repair_database(&database);
+        });
+
+        // Whoever deletes everything wants everything again.
+        library.store.clear();
+        assert!(!library.load_saved());
+        assert_eq!(library.folder(MIX).unwrap().id, "PL7");
+    }
+
+    #[test]
+    fn songs_that_could_not_be_saved_are_not_new_for_others() {
+        let setup = setup();
+        let library = &setup.library;
+        library.set_folders(vec![mix()]);
+        library.store.set(REGISTRY_KEY, [mix()]);
+        setup.youtube.set_playlist("PL1", &[ONE]);
+        library.refresh(&mix()).unwrap();
+        let change = "INSERT ON cache_entries WHEN new.key GLOB '*_processed'";
+        let database = break_database(&setup, change);
+        let time = unix_now();
+        library.refresh(&mix()).unwrap();
+        repair_database(&database);
+        let other = open(&setup.youtube, &setup.folder, PAUSE);
+        assert!(other.listing_since(&mix(), time).unwrap().1);
     }
 
     #[test]
@@ -1405,30 +1509,46 @@ mod tests {
         for broken in ["INSERT", "DELETE"] {
             let setup = setup();
             let library = &setup.library;
-            setup.youtube.set_library(&[("PL1", "Mix")], &[]);
+            let first = |library: &Library, path: &str| {
+                let listing = library.peek(path)?;
+                Some(listing.tracks[0].id.clone())
+            };
+            let old = [("PL1", "Mix"), ("PL3", "Other")];
+            setup.youtube.set_library(&old, &[]);
             library.refresh_folders().unwrap();
-            let tracks = [track(&entry("a", "A", "B"))];
-            library.store.set(&tracks_key(MIX), &tracks);
-            assert!(library.peek(MIX).is_some());
-            let path = setup.folder.path().join("cache.db");
-            let database = rusqlite::Connection::open(path).unwrap();
-            let trigger = format!(
-                "CREATE TRIGGER broken BEFORE {broken} ON cache_entries
-                    BEGIN SELECT RAISE(FAIL, 'broken'); END"
-            );
-            database.execute_batch(&trigger).unwrap();
-            setup.youtube.set_library(&[("PL2", "Mix")], &[]);
+            let paths = [MIX, "/playlists/Other", LIKED_SONGS];
+            for path in paths {
+                let tracks = [track(&entry("a", "A", "B"))];
+                library.store.set(&tracks_key(path), &tracks);
+                assert_eq!(first(library, path).unwrap(), "a");
+            }
+            let database = break_database(&setup, &format!("{broken} ON cache_entries"));
+            let new = [("PL2", "Mix"), ("PL3", "Other")];
+            setup.youtube.set_library(&new, &[]);
             library.refresh_folders().unwrap();
-            assert_eq!(library.folder(MIX).unwrap().id, "PL2");
-            assert!(library.peek(MIX).is_none(), "{broken}");
+            let now = library.folder(MIX).unwrap();
+            assert_eq!(now.id, "PL2");
+            library.reload();
+            let known = paths.map(|path| first(library, path).is_some());
+            assert_eq!(known, [false, true, true], "{broken}");
+
+            if broken == "INSERT" {
+                setup.youtube.set_playlist("PL2", &[TWO]);
+                library.refresh(&now).unwrap();
+                repair_database(&database);
+                library.replace_track(TWO.0, &new_song("b", "B"));
+                assert_eq!(first(library, MIX).unwrap(), "b");
+            } else {
+                repair_database(&database);
+            }
             // Whoever comes later knows the earlier folder with its songs.
             let other = open(&setup.youtube, &setup.folder, PAUSE);
             assert!(other.load_saved());
             assert_eq!(other.folder(MIX).unwrap().id, "PL1");
-            assert!(other.peek(MIX).is_some());
-            database.execute_batch("DROP TRIGGER broken").unwrap();
+            assert_eq!(first(&other, MIX).unwrap(), "a");
             other.refresh_folders().unwrap();
-            assert!(other.peek(MIX).is_none());
+            let known = paths.map(|path| first(&other, path).is_some());
+            assert_eq!(known, [false, true, true], "{broken}");
         }
     }
 
@@ -1745,7 +1865,7 @@ mod tests {
     fn a_replacement_keeps_the_file_name() {
         let setup = setup();
         setup.youtube.set_playlist("PL1", &[ONE, TWO]);
-        setup.library.set_folders(vec![liked(), mix()], None);
+        setup.library.set_folders(vec![liked(), mix()]);
         setup.library.listing(&mix()).unwrap();
         let path = "/playlists/Mix/Artist - One.m4a";
         setup.library.mark_unavailable("aaaaaaaaaa1", path, "gone");
@@ -2136,7 +2256,8 @@ mod tests {
             library.store.set(REGISTRY_KEY, &folders);
             assert!(library.load_saved());
             library.reload();
-            assert!(library.peek("/playlists/Hits").is_some());
+            // Nobody knows which of them it is about.
+            assert!(library.peek("/playlists/Hits").is_none());
         };
         save_like_python();
         library.refresh_folders().unwrap();
