@@ -1,5 +1,5 @@
-//! Uses the real window on a virtual screen with the keyboard, the way a person does. It controls
-//! the real `ytmusicfs`, which mounts a fake library.
+//! Uses the real windows on a virtual screen, the way a person does. They control the real
+//! `ytmusicfs`, which plays and mounts a fake library, and the sound is recorded.
 //!
 //! The window starts the program beside it. So this test has no test harness: when a server's
 //! address is in the environment, it is `ytmusicfs` with that server.
@@ -7,12 +7,13 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, PipeReader, pipe};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Output, Stdio};
 use std::time::Duration;
 
-use fake_youtube::{YouTube, audio, eventually};
+use fake_youtube::sound::SoundServer;
+use fake_youtube::{Answer, YouTube, audio, eventually, search};
 use tempfile::TempDir;
 
 const ORIGIN: &str = "YTMUSICFS_TEST_ORIGIN";
@@ -22,13 +23,14 @@ fn main() -> ExitCode {
     if let Ok(origin) = std::env::var(ORIGIN) {
         return ytmusicfs::cli::main(&origin);
     }
-    let tests: [(&str, fn()); 3] = [
+    let tests: [(&str, fn()); 4] = [
         ("a_window_needs_a_display", a_window_needs_a_display),
         (
             "a_package_test_ends_by_itself",
             a_package_test_ends_by_itself,
         ),
         ("a_person_mounts_and_unmounts", a_person_mounts_and_unmounts),
+        ("a_person_plays_music", a_person_plays_music),
     ];
     let filters: Vec<_> = std::env::args()
         .skip(1)
@@ -77,10 +79,35 @@ impl Screen {
             .expect("this test needs xdotool")
     }
 
-    fn press(&self, keys: &str) {
-        let output = self.xdotool(&format!("key --delay 50 {keys}"));
+    /// Does something with the keyboard or the pointer.
+    fn act(&self, words: &str) {
+        let output = self.xdotool(words);
         assert!(output.status.success(), "{output:?}");
     }
+
+    fn press(&self, keys: &str) {
+        self.act(&format!("key --delay 50 {keys}"));
+    }
+
+    /// Waits for a window and gives it the keyboard. There is no desktop that does this.
+    fn focus(&self, name: &str) {
+        eventually(name, || {
+            let found = self.xdotool(&format!("search --name ^{name}$ windowfocus --sync"));
+            found.status.success()
+        });
+        settle();
+    }
+
+    /// Uses the pointer at a place in the player.
+    fn point(&self, x: u32, y: u32, words: &str) {
+        let find = "search --name ^YTMusicFS$ mousemove --window %1";
+        self.act(&format!("{find} {x} {y} {words}"));
+    }
+}
+
+/// Windows still have to draw what they know.
+fn settle() {
+    std::thread::sleep(Duration::from_secs(1));
 }
 
 impl Drop for Screen {
@@ -165,20 +192,21 @@ impl User {
         (command.spawn().unwrap(), BufReader::new(output))
     }
 
-    /// Opens the window, and waits until it has the keyboard and shows the status.
+    /// Opens the player, and waits until it has the keyboard.
     fn open_and_wait(&self, screen: &Screen) -> Child {
-        let _missing = fs::remove_file(self.path("calls"));
         let (window, _output) = self.open(&screen.display, &[]);
-        eventually("the window", || {
-            let found = screen.xdotool("search --name ^YTMusicFS$ windowfocus --sync");
-            found.status.success()
-        });
+        screen.focus("YTMusicFS");
+        window
+    }
+
+    /// Opens the settings with some keys, and waits until they show the status.
+    fn open_settings(&self, screen: &Screen, keys: &str) {
+        let _missing = fs::remove_file(self.path("calls"));
+        screen.press(keys);
         eventually("the status", || {
             fs::read_to_string(self.path("calls")).is_ok_and(|calls| calls.contains("status"))
         });
-        // The window still has to draw what the command printed.
-        std::thread::sleep(Duration::from_secs(1));
-        window
+        screen.focus("YTMusicFS.settings");
     }
 
     fn is_mounted(&self) -> bool {
@@ -225,6 +253,7 @@ fn a_package_test_ends_by_itself() {
 fn a_person_mounts_and_unmounts() {
     let (user, screen) = (User::new(), Screen::new());
     let mut window = user.open_and_wait(&screen);
+    user.open_settings(&screen, "ctrl+p");
     // Home, Cache, Logs, Mount.
     screen.press("Tab Tab Tab Tab Return");
     let song = user.path("Music/ytmusic/playlists/Mix/Artist - One.m4a");
@@ -236,9 +265,58 @@ fn a_person_mounts_and_unmounts() {
     assert_eq!(window.wait().unwrap().code(), Some(0));
     assert!(user.is_mounted());
     let mut window = user.open_and_wait(&screen);
+    user.open_settings(&screen, "ctrl+p");
     // Home, Cache, Logs, Open folder, Unmount.
     screen.press("Tab Tab Tab Tab Tab Return");
     eventually("the end of the mount", || !user.is_mounted());
+    // Only this window closes.
     screen.press("ctrl+w");
+    screen.focus("YTMusicFS");
+    screen.press("ctrl+q");
     assert_eq!(window.wait().unwrap().code(), Some(0));
+}
+
+fn a_person_plays_music() {
+    let (user, screen, sound) = (User::new(), Screen::new(), SoundServer::new());
+    fs::create_dir(user.path("pulse")).unwrap();
+    symlink(sound.socket(), user.path("pulse/native")).unwrap();
+    let song = include_bytes!("tone.m4a");
+    user.youtube.set_track("a1", "141", song);
+    let found = Answer::Json(search(&[("a1", "One", "Artist", 3)]));
+    user.youtube.set_answers("search", vec![found]);
+
+    let mut window = user.open_and_wait(&screen);
+    screen.press("l");
+    screen.focus("YTMusicFS.music");
+    screen.act("type --delay 50 one");
+    screen.press("Return");
+    eventually("the search", || !user.youtube.requests("search").is_empty());
+    settle();
+    // Search, Play all.
+    screen.press("Tab Tab Return");
+    let length = || sound.parts().iter().map(|part| part.1).sum::<f64>();
+    eventually("the whole song", || length() > 2.9);
+    settle();
+    let parts = sound.parts();
+    // Without holes and only once.
+    assert!(parts.len() == 1 && parts[0].1 < 3.2, "{parts:?}");
+
+    // The button that plays it again. The other window was in front of it.
+    screen.press("Escape");
+    screen.focus("YTMusicFS");
+    screen.point(50, 97, "click 1");
+    eventually("the song again", || length() > 4.);
+    // These ask the desktop for something, and here is none.
+    screen.point(150, 7, "mousedown 1 mousemove_relative 5 5 mouseup 1");
+    screen.point(14, 36, "click 1");
+    screen.press("alt+m");
+    // A menu leads to the settings.
+    let to_settings = "alt+f Down Down Down Down Down Down Down Down Down Return";
+    user.open_settings(&screen, to_settings);
+    screen.press("ctrl+w");
+    screen.focus("YTMusicFS");
+    screen.press("ctrl+q");
+    assert_eq!(window.wait().unwrap().code(), Some(0));
+    let saved = fs::read_to_string(user.path(".config/ytmusicfs/player.json")).unwrap();
+    assert!(saved.contains(r#""title": "One""#), "{saved}");
 }
