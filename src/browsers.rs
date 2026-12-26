@@ -144,4 +144,26 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn every_browser_is_found_where_it_keeps_its_profiles() {
+        for (file, value) in [
+            (".mozilla/firefox/profiles.ini", "firefox"),
+            (".config/mozilla/firefox/profiles.ini", "firefox"),
+            (".config/google-chrome/Local State", "chrome"),
+            (".config/BraveSoftware/Brave-Browser/Local State", "brave"),
+            (".config/chromium/Local State", "chromium"),
+            (".config/microsoft-edge/Local State", "edge"),
+            (".config/vivaldi/Local State", "vivaldi"),
+            (".config/opera/Local State", "opera"),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let file = home.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+            let found = installed(home.path());
+            assert_eq!(found.len(), 1, "{value}");
+            assert_eq!(found[0]["value"], value);
+        }
+    }
 }

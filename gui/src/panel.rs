@@ -477,7 +477,7 @@ impl Panel {
                 // It only checks songs that did not play.
                 Repair::Done(result) if result.starts_with("checked 0") => {
                     this.say(
-                        "No broken liked songs. YTMusicFS notices one when it cannot play it.",
+                        "YTMusicFS knows of no broken liked songs. It notices one when it cannot play it.",
                     );
                 }
                 Repair::Done(result) => this.say(format!("Nothing to change now: {result}")),
@@ -1503,7 +1503,7 @@ mod tests {
         for (counts, status) in [
             (
                 "checked 0, repaired 0",
-                "No broken liked songs. YTMusicFS notices one when it cannot play it.",
+                "YTMusicFS knows of no broken liked songs. It notices one when it cannot play it.",
             ),
             (
                 "checked 1, repaired 0",
