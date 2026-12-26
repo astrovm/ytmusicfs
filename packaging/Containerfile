@@ -1,0 +1,17 @@
+# Builds the programs of every package. The window uses the system's glibc, so it only starts
+# where that is at least as new as the one here: Ubuntu 22.04 has glibc 2.35. The command is
+# static, because the Flatpak runs it outside its sandbox, on any distribution.
+FROM docker.io/library/rust:1.100.1-slim AS rust
+FROM docker.io/library/ubuntu:22.04
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    build-essential ca-certificates cmake libfontconfig-dev libfreetype-dev libxcb1-dev libxcursor1 \
+    libxi6 libxkbcommon-dev libxkbcommon-x11-dev musl-tools pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+# musl-gcc only looks for headers here, and one of the libraries needs those of the kernel.
+RUN multiarch=$(uname -m)-linux-gnu musl=/usr/include/$(uname -m)-linux-musl \
+    && ln -s "/usr/include/$multiarch/asm" /usr/include/asm-generic /usr/include/linux "$musl/"
+COPY --from=rust /usr/local/rustup /opt/rustup
+COPY --from=rust /usr/local/cargo/bin/ /usr/local/bin/
+ENV RUSTUP_HOME=/opt/rustup
+RUN rustup target add "$(uname -m)-unknown-linux-musl"
+WORKDIR /app

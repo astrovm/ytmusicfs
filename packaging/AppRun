@@ -1,0 +1,7 @@
+#!/bin/sh
+# Without a command, the AppImage opens the window. With one, it is `ytmusicfs`.
+here=$(dirname "$(readlink -f "$0")")
+case ${1-} in
+    "" | --smoke-test) exec "$here/usr/bin/ytmusicfs-gui" "$@" ;;
+    *) exec "$here/usr/bin/ytmusicfs" "$@" ;;
+esac

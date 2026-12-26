@@ -17,11 +17,12 @@ expect_code() {
 
 # A repository shaped like this one, with a fake cargo that records its arguments.
 repo="$work/repo"
-mkdir -p "$repo/scripts" "$repo/src/nested" "$repo/tests" "$work/bin"
+mkdir -p "$repo/scripts" "$repo/src/nested" "$repo/gui/src" "$repo/tests" "$work/bin"
 cp scripts/mutants.sh "$repo/scripts/"
 printf '[toolchain]\nchannel = "1.0.0"\n' >"$repo/rust-toolchain.toml"
 printf 'fn a() {}\n' >"$repo/src/a.rs"
 printf 'fn n() {}\n' >"$repo/src/nested/n.rs"
+printf 'fn w() {}\n' >"$repo/gui/src/window.rs"
 printf 'fn b() {}\n' >"$repo/tests/b.rs"
 printf 'notes\n' >"$repo/src/notes.md"
 cat >"$work/bin/cargo" <<'CARGO'
@@ -72,12 +73,13 @@ expect_code 0 mutants scripts/mutants.sh diff main
 grep -q 'No changes to mutate' "$work/output" || fail 'no message for an empty diff'
 [[ ! -s $work/calls ]] || fail 'cargo ran with nothing to mutate'
 
-# Only changed Rust files of the program go to cargo-mutants, nested ones included.
+# Only changed Rust files of the programs go to cargo-mutants, nested ones included.
 printf 'fn a() { 1; }\n' >"$repo/src/a.rs"
 printf 'fn n() { 2; }\n' >"$repo/src/nested/n.rs"
+printf 'fn w() { 3; }\n' >"$repo/gui/src/window.rs"
 git -C "$repo" -c user.name=t -c user.email=t@example.com commit -q -am core
 expect_code 0 mutants scripts/mutants.sh diff main
-grep -Fq 'mutants -p ytmusicfs' "$work/calls" || fail 'not limited to the program'
+grep -Fq 'mutants -p ytmusicfs -p ytmusicfs-gui ' "$work/calls" || fail 'not limited to the programs'
 grep -Fq -- '--in-diff build/mutants/changes.diff' "$work/calls" || fail 'no --in-diff'
 grep -Fq -- '--baseline' "$work/calls" && fail 'the unchanged code is not tested first'
 grep -Fq -- '--in-place' "$work/calls" && fail 'in-place outside CI'
@@ -87,6 +89,7 @@ grep -Fxq unset "$work/calls.target" || fail 'copies share a build folder'
 diff="$repo/build/mutants/changes.diff"
 grep -q 'a/src/a.rs' "$diff" || fail 'a.rs missing from the diff'
 grep -q 'a/src/nested/n.rs' "$diff" || fail 'nested file missing from the diff'
+grep -q 'a/gui/src/window.rs' "$diff" || fail 'the window missing from the diff'
 grep -q 'b.rs' "$diff" && fail 'tests in the diff'
 grep -q 'notes.md' "$diff" && fail 'markdown in the diff'
 

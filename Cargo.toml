@@ -1,5 +1,7 @@
 [workspace]
-members = ["tests/fake-youtube"]
+members = ["gui", "tests/fake-youtube"]
+# The command builds without the libraries of the window.
+default-members = ["."]
 
 [package]
 name = "ytmusicfs"
@@ -25,10 +27,12 @@ rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha1 = "0.11.0"
+sha2 = "0.11.3"
 signal-hook = "0.4.6"
 tempfile = "3.27.0"
 unicode-normalization = "0.1.26"
 ureq = "3.6.0"
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
 fake-youtube = { path = "tests/fake-youtube" }
@@ -45,12 +49,15 @@ test = false
 name = "program"
 harness = false
 
-[lints.rust]
+[lints]
+workspace = true
+
+[workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage_nightly)"] }
 unsafe_code = "forbid"
 unused_must_use = "deny"
 
-[lints.clippy]
+[workspace.lints.clippy]
 dbg_macro = "deny"
 expect_used = "deny"
 panic = "deny"

@@ -47,6 +47,7 @@ static LOGGER: Logger = Logger {
     output: Mutex::new(Output {
         level: LevelFilter::Off,
         file: None,
+        json: false,
     }),
 };
 
@@ -57,6 +58,8 @@ struct Logger {
 struct Output {
     level: LevelFilter,
     file: Option<File>,
+    /// Another program reads the output, so the lines go to the errors.
+    json: bool,
 }
 
 /// Removes request and cookie secrets from text that will be shown or saved.
@@ -68,8 +71,9 @@ pub fn redact(text: &str) -> String {
     text
 }
 
-/// Sends log lines to the terminal and, when given, appends them to a file.
-pub fn init(debug: bool, file: Option<&Path>) -> io::Result<()> {
+/// Sends log lines to the terminal and, when given, appends them to a file. They stay out of
+/// output that is `json`.
+pub fn init(debug: bool, file: Option<&Path>, json: bool) -> io::Result<()> {
     let file = match file {
         Some(path) => {
             path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
@@ -84,6 +88,7 @@ pub fn init(debug: bool, file: Option<&Path>) -> io::Result<()> {
             LevelFilter::Info
         },
         file,
+        json,
     };
     // Fails when an earlier command in this process already installed it.
     let _installed = log::set_logger(&LOGGER);
@@ -131,7 +136,11 @@ impl Log for Logger {
             redact(&record.args().to_string()),
         );
         // A full disk or a closed terminal must not stop the mount.
-        let _written = io::stdout().write_all(line.as_bytes());
+        let _written = if output.json {
+            io::stderr().write_all(line.as_bytes())
+        } else {
+            io::stdout().write_all(line.as_bytes())
+        };
         if let Some(file) = &mut output.file {
             let _written = file.write_all(line.as_bytes());
         }
@@ -212,7 +221,11 @@ pub mod tests {
 
     #[test]
     fn only_failures_of_other_libraries_are_logged() {
-        let output = |level| Output { level, file: None };
+        let output = |level| Output {
+            level,
+            file: None,
+            json: false,
+        };
         let accepts = |level, record, target: &str| {
             output(level).accepts(&Metadata::builder().level(record).target(target).build())
         };
@@ -232,6 +245,7 @@ pub mod tests {
             output: Mutex::new(Output {
                 level: LevelFilter::Info,
                 file: None,
+                json: false,
             }),
         };
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

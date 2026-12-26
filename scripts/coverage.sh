@@ -5,11 +5,17 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # Branch coverage needs a nightly compiler. Pinned, because another one can count differently.
 toolchain=nightly-2026-09-20
 report=target/coverage.json
-only_program=(--branch --ignore-filename-regex '/tests/')
+packages=(ytmusicfs ytmusicfs-gui)
+# Without their names, the report leaves out every package except the main one.
+only_program=("${packages[@]/#/--package=}" --branch --ignore-filename-regex '/tests/')
 mkdir -p target
-# What an earlier run covered must not count.
-cargo "+$toolchain" llvm-cov clean --workspace --profraw-only
-cargo "+$toolchain" llvm-cov --locked --branch --no-report
+# What an earlier run covered must not count, nor programs from before the last change.
+cargo "+$toolchain" llvm-cov clean --workspace
+# One after the other. Built together, they would share the features of their libraries, and the
+# command would not be tested as it is released.
+for package in "${packages[@]}"; do
+    cargo "+$toolchain" llvm-cov --locked --package "$package" --branch --no-report
+done
 cargo "+$toolchain" llvm-cov report "${only_program[@]}" --json --output-path "$report"
 status=0
 cargo "+$toolchain" llvm-cov report "${only_program[@]}" \

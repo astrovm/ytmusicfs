@@ -136,8 +136,8 @@ mod tests {
         assert!(config.load().is_empty());
 
         let mut values = Map::new();
-        values.insert(MOUNT_POINT.into(), json!("/music"));
         values.insert(BROWSER.into(), json!("brave"));
+        values.insert(MOUNT_POINT.into(), json!("/music"));
         config.save(&values).unwrap();
         assert_eq!(
             std::fs::read_to_string(home.path().join(".config/ytmusicfs/config.json")).unwrap(),

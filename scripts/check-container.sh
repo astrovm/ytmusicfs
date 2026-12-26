@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs the checks in a container, without the host's home folder, credentials or services. The
 # tests mount real FUSE filesystems, so it gets /dev/fuse and may mount inside its namespace.
-# Usage: scripts/check-container.sh [test|lint|coverage|check|mutants ARGUMENTS...]
+# Usage: scripts/check-container.sh [test|test-window|lint|coverage|check|mutants ARGUMENTS...]
 set -euo pipefail
 
 if [[ ${1:-} != --inside ]]; then
@@ -33,12 +33,13 @@ if (($#)); then shift; fi
 lint() {
     cargo fmt --all -- --check
     cargo clippy --locked --workspace --all-targets -- -D warnings
-    shellcheck scripts/*.sh scripts/tests/*.sh tests/fake-youtube/src/*.sh
+    shellcheck packaging/AppRun scripts/*.sh scripts/tests/*.sh tests/fake-youtube/src/*.sh
     scripts/tests/mutants.sh
 }
 
 case "$mode" in
     test) cargo test --locked "$@" ;;
+    test-window) cargo test --locked --package ytmusicfs-gui "$@" ;;
     lint) lint ;;
     coverage) scripts/coverage.sh ;;
     check)

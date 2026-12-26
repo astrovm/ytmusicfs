@@ -1,0 +1,87 @@
+name: Packages
+# Builds and tries the downloads of a release. The quality checks run it for every pull request,
+# and the release workflow for a version tag.
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-26.04
+            appimagetool: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+            runtime: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+            appimagetool: f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158
+            runtime: 00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444
+    env:
+      APPIMAGETOOL: ${{ github.workspace }}/build/appimagetool
+      # Becomes the first part of the AppImage, which starts the rest.
+      APPIMAGE_RUNTIME: ${{ github.workspace }}/build/appimage-runtime
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Pull requests can only restore what main saved. The programs of this project are always
+      # built again.
+      - name: Cache the build
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/packages
+          key: packages-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'packaging/Containerfile') }}
+      - name: Build the programs
+        run: CARGO_BUILD_JOBS=$(nproc) scripts/package.sh build
+      - name: Save the build
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/packages
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends appstream dbus-daemon desktop-file-utils \
+            flatpak flatpak-builder fonts-dejavu-core fuse3 libegl1 libgl1-mesa-dri libxcursor1 \
+            libxi6 mesa-vulkan-drivers xauth xvfb zsync
+      - name: Check the description of the app
+        run: |
+          desktop-file-validate packaging/*.desktop
+          appstreamcli validate --no-net packaging/*.metainfo.xml
+      - name: Archive
+        run: |
+          scripts/package.sh archive
+          scripts/tests/packages.sh archive
+      - name: AppImage
+        run: |
+          releases=https://github.com/AppImage
+          curl -fsSL --retry 5 --retry-all-errors \
+            -o "$APPIMAGETOOL" "$releases/appimagetool/releases/download/1.9.1/appimagetool-${{ matrix.arch }}.AppImage" \
+            -o "$APPIMAGE_RUNTIME" "$releases/type2-runtime/releases/download/20251108/runtime-${{ matrix.arch }}"
+          printf '%s  %s\n' '${{ matrix.appimagetool }}' "$APPIMAGETOOL" \
+            '${{ matrix.runtime }}' "$APPIMAGE_RUNTIME" | sha256sum --check
+          chmod +x "$APPIMAGETOOL"
+          scripts/package.sh appimage
+          scripts/tests/packages.sh appimage
+      - name: Flatpak
+        run: |
+          runtime=$(sed -n "s/^runtime-version: '\(.*\)'$/\1/p" packaging/*.yml)
+          sudo flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          sudo flatpak install -y --noninteractive flathub "org.freedesktop.Platform//$runtime"
+          scripts/package.sh flatpak
+          scripts/tests/packages.sh flatpak
+      - name: Upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-${{ matrix.arch }}
+          path: build/packages/*
+          if-no-files-found: error

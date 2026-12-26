@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <!-- A folder with a music note in front. -->
+  <path fill="#4a2aa0" d="M10 34a10 10 0 0 1 10-10h27a10 10 0 0 1 7.6 3.5L62 36h46a10 10 0 0 1 10 10v20H10z"/>
+  <path fill="#7a52e0" d="M10 50a8 8 0 0 1 8-8h92a8 8 0 0 1 8 8v46a10 10 0 0 1-10 10H20a10 10 0 0 1-10-10z"/>
+  <path fill="#fff" d="M55 55.5a4 4 0 0 1 3.1-3.9l22-5A4 4 0 0 1 85 50.5V81a10 8.5 0 1 1-7-8.1V61.5l-16 3.6V86a10 8.5 0 1 1-7-8.1z"/>
+</svg>

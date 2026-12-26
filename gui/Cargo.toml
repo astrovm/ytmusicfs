@@ -1,0 +1,38 @@
+[package]
+name = "ytmusicfs-gui"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.100"
+description = "The window of YTMusicFS"
+license = "MIT"
+repository = "https://github.com/astrovm/ytmusicfs"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+async-channel = "2.5.0"
+gpui = { version = "0.3.0", default-features = false }
+gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[dev-dependencies]
+gpui = { version = "0.3.0", default-features = false, features = ["test-support"] }
+gpui_platform = { version = "0.3.0", default-features = false, features = ["test-support"] }
+fake-youtube = { path = "../tests/fake-youtube" }
+tempfile = "3.27.0"
+ytmusicfs = { path = ".." }
+
+[[bin]]
+name = "ytmusicfs-gui"
+path = "src/main.rs"
+# It has none, and building an empty test program takes as long as a real one.
+test = false
+
+[[test]]
+name = "window"
+harness = false
+
+[lints]
+workspace = true

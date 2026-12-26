@@ -5,6 +5,7 @@
 
 pub mod api;
 pub mod audio;
+pub mod browsers;
 pub mod cli;
 pub mod config;
 pub mod fs;
@@ -19,5 +20,6 @@ pub mod store;
 pub mod streams;
 pub mod system;
 pub mod tasks;
+pub mod tools;
 pub mod util;
 pub mod ytdlp;

@@ -1,0 +1,51 @@
+# Packs the programs that `scripts/package.sh build` made.
+app-id: io.github.astrovm.YTMusicFS
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+# Nothing is compiled here, so the smaller runtime is enough to build in.
+sdk: org.freedesktop.Platform
+command: ytmusicfs-gui
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # The window starts `ytmusicfs` outside the sandbox: a mount from inside would only be visible
+  # there, and a sandbox may not use FUSE.
+  - --talk-name=org.freedesktop.Flatpak
+  # The folder dialog only tells the real path of a folder that the sandbox can see.
+  - --filesystem=host
+modules:
+  - name: ytmusicfs
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 -t /app/bin build/programs/ytmusicfs build/programs/ytmusicfs-gui
+      - install -Dm644 -t /app/share/applications packaging/io.github.astrovm.YTMusicFS.desktop
+      - install -Dm644 -t /app/share/metainfo packaging/io.github.astrovm.YTMusicFS.metainfo.xml
+      - install -Dm644 gui/assets/icon.svg /app/share/icons/hicolor/scalable/apps/io.github.astrovm.YTMusicFS.svg
+      - install -Dm644 -t /app/share/licenses/ytmusicfs LICENSE build/programs/GPUI-LICENSE
+    # The command is built for any system and has nothing to split off.
+    build-options:
+      no-debuginfo: true
+      strip: false
+    sources:
+      - type: file
+        path: ../build/programs/ytmusicfs
+        dest: build/programs
+      - type: file
+        path: ../build/programs/ytmusicfs-gui
+        dest: build/programs
+      - type: file
+        path: ../build/programs/GPUI-LICENSE
+        dest: build/programs
+      - type: file
+        path: ../LICENSE
+      - type: file
+        path: ../gui/assets/icon.svg
+        dest: gui/assets
+      - type: file
+        path: io.github.astrovm.YTMusicFS.desktop
+        dest: packaging
+      - type: file
+        path: io.github.astrovm.YTMusicFS.metainfo.xml
+        dest: packaging

@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output, Stdio};
@@ -176,10 +177,50 @@ fn the_installed_program_works() {
     assert_eq!(code, Some(0));
     assert!(status.contains("Active mount: none"));
     assert_eq!(run(&["nonsense"], home.path()), (Some(2), String::new()));
+    // A warning must not end up in what another program reads.
+    let config = home.path().join(".config/ytmusicfs/config.json");
+    fs::write(&config, "{").unwrap();
+    let (_, text) = run(&["config", "show"], home.path());
+    assert!(text.contains("WARNING - Ignoring invalid config file"));
+    let (code, report) = run(&["status", "--json"], home.path());
+    assert_eq!(code, Some(0));
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["version"], env!("CARGO_PKG_VERSION"));
+    a_service_starts_what_stays(home.path());
     let mut command = Command::new(env!("CARGO_BIN_EXE_ytmusicfs"));
     let output = command.arg("status").env("HOME", "").output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(output.stderr, b"HOME is not set\n");
+}
+
+/// Our copies of programs count too, and a service refers to an AppImage, not to its mount.
+fn a_service_starts_what_stays(home: &Path) {
+    let program = Path::new(env!("CARGO_BIN_EXE_ytmusicfs"));
+    let ours = home.join(".local/share/ytmusicfs/bin");
+    fs::create_dir_all(&ours).unwrap();
+    for name in ["deno", "systemctl"] {
+        fs::write(ours.join(name), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(ours.join(name), PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    let run = |arguments: &[&str]| {
+        let mut command = Command::new(program);
+        command
+            .args(arguments)
+            .env("HOME", home)
+            .env("PATH", "/no/such/folder")
+            .env("APPDIR", program.parent().unwrap())
+            .env("APPIMAGE", "/apps/YTMusicFS.AppImage");
+        String::from_utf8(command.output().unwrap().stdout).unwrap()
+    };
+    let report: serde_json::Value = serde_json::from_str(&run(&["status", "--json"])).unwrap();
+    assert_eq!(report["checks"]["js_runtime"], true);
+    assert_eq!(report["checks"]["yt_dlp"], false);
+    let config = r#"{"last_mount_point": "/music", "last_browser": "brave"}"#;
+    fs::write(home.join(".config/ytmusicfs/config.json"), config).unwrap();
+    assert!(run(&["service", "install"]).contains("systemctl enable: ok"));
+    let service = fs::read_to_string(home.join(".config/systemd/user/ytmusicfs.service")).unwrap();
+    let start = "ExecStart=\"/apps/YTMusicFS.AppImage\" mount --foreground --log\n";
+    assert!(service.contains(start), "{service}");
 }
 
 fn a_background_mount() {
@@ -275,14 +316,16 @@ fn a_signal_unmounts() {
     for signal in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP] {
         let user = User::new();
         let mut command = user.command(&["mount", "-f", "-m", "music", "-b", "brave"]);
+        // A mount in the foreground leaves its messages to whoever started it.
+        let writes_log = signal == Signal::SIGTERM;
+        command.args(writes_log.then_some("--log"));
         let mut child = command.stdout(Stdio::null()).spawn().unwrap();
         eventually("the mount", || user.is_mounted());
         kill(Pid::from_raw(child.id().cast_signed()), signal).unwrap();
         assert!(child.wait().unwrap().success());
         assert!(!user.is_mounted());
         assert_eq!(user.cookie_folders(), 0);
-        // A mount in the foreground leaves its messages to whoever started it.
-        assert_eq!(user.log(), "");
+        assert_eq!(user.log().contains("Mounting at"), writes_log);
     }
 }
 

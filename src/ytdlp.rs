@@ -101,6 +101,8 @@ struct Quality {
 
 pub struct YtDlp {
     program: PathBuf,
+    /// Where it finds the programs it needs.
+    path: OsString,
     browser: String,
     /// Holds the cookie files. Only this user can open it, and dropping it deletes them.
     folder: tempfile::TempDir,
@@ -114,6 +116,7 @@ impl YtDlp {
     pub fn new(program: PathBuf, browser: &str) -> Result<Self> {
         Ok(Self {
             program,
+            path: std::env::var_os("PATH").unwrap_or_default(),
             browser: browser.to_owned(),
             folder: tempfile::Builder::new()
                 .prefix("ytmusicfs-")
@@ -124,6 +127,11 @@ impl YtDlp {
             children: Mutex::default(),
             quality: Mutex::default(),
         })
+    }
+
+    /// Makes `yt-dlp` look for the programs it needs in other folders than we do.
+    pub fn with_path(self, path: OsString) -> Self {
+        Self { path, ..self }
     }
 
     /// Ends running `yt-dlp` processes, refuses new ones, and deletes the cookies.
@@ -235,6 +243,7 @@ impl YtDlp {
         let child = Command::new(&self.program)
             .args(["--ignore-config", "--quiet", "--no-warnings"])
             .args(arguments)
+            .env("PATH", &self.path)
             // So that a copy of the browser's cookies never stays behind.
             .env("TMPDIR", self.folder.path())
             .stdin(Stdio::null())
@@ -490,6 +499,22 @@ mod tests {
     }
 
     #[test]
+    fn yt_dlp_finds_its_programs_on_our_path() {
+        let folder = tempfile::tempdir().unwrap();
+        let program = folder.path().join("yt-dlp");
+        std::fs::write(&program, "#!/bin/sh\necho \"$PATH\"\n").unwrap();
+        std::fs::set_permissions(&program, Permissions::from_mode(0o755)).unwrap();
+        let ytdlp = YtDlp::new(program, "brave").unwrap();
+        let path = |ytdlp: &YtDlp| {
+            let output = ytdlp.run(Vec::new()).unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let inherited = std::env::var("PATH").unwrap();
+        assert_eq!(path(&ytdlp), format!("{inherited}\n"));
+        assert_eq!(path(&ytdlp.with_path("/ours:/bin".into())), "/ours:/bin\n");
+    }
+
+    #[test]
     fn session_takes_youtube_cookies_only() {
         let youtube = YouTube::new();
         let ytdlp = start(&youtube);
@@ -720,8 +745,10 @@ mod tests {
         assert_eq!(stream.url, format!("{}/audio/aaaaaaaaaa1", youtube.origin));
         assert_eq!(stream.format, "141");
         let headers = [("Range", "bytes=7-"), ("User-Agent", "Player")];
+        let mut found = stream.headers;
+        found.sort();
         assert_eq!(
-            stream.headers,
+            found,
             headers.map(|(name, value)| (name.to_owned(), value.to_owned()))
         );
         assert_eq!(youtube.calls_about("aaaaaaaaaa1"), 1);

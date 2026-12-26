@@ -31,11 +31,13 @@ pub fn active_mounts(mountinfo: &Path) -> Vec<PathBuf> {
 }
 
 /// The mount point of a `mountinfo` line, when it is one of ours.
+///
+/// An AppImage mounts itself too, with its file name as the source and in the kind, such as
+/// `fuse.ytmusicfs`. So only both together tell that it is a library.
 fn mount_point(line: &str) -> Option<PathBuf> {
     let (mount, filesystem) = line.split_once(" - ")?;
-    let mut filesystem = filesystem.split(' ');
-    let (kind, source) = (filesystem.next()?, filesystem.next()?);
-    (kind.contains("ytmusicfs") || source.contains("ytmusicfs"))
+    filesystem
+        .starts_with("fuse ytmusicfs ")
         .then(|| mount.split(' ').nth(4).map(unescape))
         .flatten()
 }
@@ -54,6 +56,31 @@ fn unescape(text: &str) -> PathBuf {
         rest = after.get(3..).filter(|_| code.is_some()).unwrap_or(after);
     }
     PathBuf::from(OsString::from_vec(bytes))
+}
+
+/// Where this program will still be after a restart or an update, for a systemd service.
+///
+/// An AppImage runs from a folder, `APPDIR`, that goes away when it ends. The file that stays is
+/// `APPIMAGE`. Programs started from another AppImage see its variables, so the folder must match.
+/// Each version of a Flatpak has a folder of its own, next to the link `active` to the newest one.
+pub fn lasting_program(program: &Path, appdir: Option<&Path>, appimage: Option<&Path>) -> PathBuf {
+    if let (Some(appdir), Some(appimage)) = (appdir, appimage) {
+        // The kernel tells the path of a program without links, but `/tmp` can be one.
+        let resolved = appdir.canonicalize();
+        if program.starts_with(resolved.as_deref().unwrap_or(appdir)) {
+            return appimage.to_owned();
+        }
+    }
+    newest_version(program).unwrap_or_else(|| program.to_owned())
+}
+
+/// The program of `VERSION/files/bin` in the newest version.
+fn newest_version(program: &Path) -> Option<PathBuf> {
+    let files = program.ancestors().nth(2)?;
+    let version = files.parent().filter(|_| files.ends_with("files"))?;
+    let active = version.with_file_name("active");
+    let newest = active.join(program.strip_prefix(version).ok()?);
+    newest.exists().then_some(newest)
 }
 
 /// Makes a typed path absolute, with `~` and symbolic links resolved.
@@ -86,6 +113,24 @@ pub fn resolve(path: &Path, home: &Path, current: &Path) -> PathBuf {
 
 pub fn unmount_program(path: &OsStr) -> Option<PathBuf> {
     which("fusermount3", path).or_else(|| which("fusermount", path))
+}
+
+/// How to install FUSE on the distribution that an `os-release` file describes.
+pub fn fuse_install_command(os_release: &str) -> Option<&'static str> {
+    let value = |key| {
+        let line = os_release.lines().find_map(|line| line.strip_prefix(key));
+        line.unwrap_or_default().trim_matches(['"', '\''])
+    };
+    // The distribution itself, then the ones it is based on.
+    let mut names = value("ID=").split(' ').chain(value("ID_LIKE=").split(' '));
+    names.find_map(|name| match name {
+        "debian" | "ubuntu" => Some("sudo apt install fuse3"),
+        "fedora" | "rhel" => Some("sudo dnf install fuse3"),
+        "arch" => Some("sudo pacman -S fuse3"),
+        "suse" | "opensuse" => Some("sudo zypper install fuse3"),
+        "alpine" => Some("sudo apk add fuse3"),
+        _ => None,
+    })
 }
 
 pub fn unmount(program: &Path, mount_point: &Path) -> Result<()> {
@@ -134,6 +179,33 @@ mod tests {
     }
 
     #[test]
+    fn each_distribution_has_its_own_command_for_fuse() {
+        for (os_release, command) in [
+            ("NAME=x\nID=debian\n", Some("sudo apt install fuse3")),
+            (
+                "ID_LIKE=\"ubuntu debian\"\nID=linuxmint\n",
+                Some("sudo apt install fuse3"),
+            ),
+            ("ID=fedora", Some("sudo dnf install fuse3")),
+            (
+                "ID='rocky'\nID_LIKE='rhel centos fedora'",
+                Some("sudo dnf install fuse3"),
+            ),
+            ("ID=arch", Some("sudo pacman -S fuse3")),
+            (
+                "ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"",
+                Some("sudo zypper install fuse3"),
+            ),
+            ("ID=sles\nID_LIKE=suse", Some("sudo zypper install fuse3")),
+            ("ID=alpine", Some("sudo apk add fuse3")),
+            ("ID=nixos", None),
+            ("", None),
+        ] {
+            assert_eq!(fuse_install_command(os_release), command, "{os_release}");
+        }
+    }
+
+    #[test]
     fn unmount_program_prefers_fuse_3() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().as_os_str();
@@ -158,16 +230,79 @@ mod tests {
             &table,
             "36 35 98:0 /ytmusicfs /mnt rw,noatime master:1 - ext3 /dev/root rw\n\
              90 29 0:50 / /home/me/My\\040Music ro,nosuid shared:5 - fuse ytmusicfs ro,user_id=1\n\
-             91 29 0:51 / /b ro - fuse.ytmusicfs none ro\n\
+             91 29 0:51 / /tmp/.mount_ytmusiA ro - fuse.ytmusicfs.AppImage ytmusicfs.AppImage ro\n\
+             91 29 0:51 / /tmp/.mount_ytmusiB ro - fuse.ytmusicfs ytmusicfs ro\n\
+             91 29 0:51 / /tmp/.mount_ytmusiC ro - fuse ytmusicfs.AppImage ro\n\
              bad line ytmusicfs\n\
              92 29 0:52 / /c ro - fuse\n",
         )
         .unwrap();
-        assert_eq!(
-            active_mounts(&table),
-            [PathBuf::from("/home/me/My Music"), PathBuf::from("/b")]
-        );
+        assert_eq!(active_mounts(&table), [Path::new("/home/me/My Music")]);
         assert!(active_mounts(&folder.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn a_service_starts_the_appimage_and_not_the_folder_it_runs_from() {
+        let lasting = |program: &str, appdir: Option<&str>, appimage: Option<&str>| {
+            lasting_program(
+                Path::new(program),
+                appdir.map(Path::new),
+                appimage.map(Path::new),
+            )
+        };
+        let (folder, file) = (Some("/tmp/.mount_a"), Some("/apps/YTMusicFS.AppImage"));
+        let inside = "/tmp/.mount_a/usr/bin/ytmusicfs";
+        assert_eq!(
+            lasting(inside, folder, file),
+            Path::new("/apps/YTMusicFS.AppImage")
+        );
+        // Started from a terminal that is another AppImage.
+        let outside = "/usr/bin/ytmusicfs";
+        assert_eq!(lasting(outside, folder, file), Path::new(outside));
+        for (appdir, appimage) in [(folder, None), (None, file), (None, None)] {
+            assert_eq!(lasting(inside, appdir, appimage), Path::new(inside));
+        }
+    }
+
+    #[test]
+    fn the_folder_of_an_appimage_can_be_behind_a_link() {
+        let folder = tempfile::tempdir().unwrap();
+        let real = folder.path().canonicalize().unwrap().join("real");
+        std::fs::create_dir_all(real.join("mount")).unwrap();
+        symlink(&real, folder.path().join("tmp")).unwrap();
+        let appimage = Path::new("/apps/YTMusicFS.AppImage");
+        assert_eq!(
+            lasting_program(
+                &real.join("mount/usr/bin/ytmusicfs"),
+                Some(&folder.path().join("tmp/mount")),
+                Some(appimage)
+            ),
+            appimage
+        );
+    }
+
+    #[test]
+    fn a_service_follows_the_updates_of_a_flatpak() {
+        let folder = tempfile::tempdir().unwrap();
+        let versions = folder.path().canonicalize().unwrap();
+        let program = |version: &str| versions.join(version).join("files/bin/ytmusicfs");
+        for version in ["one", "two"] {
+            std::fs::create_dir_all(versions.join(version).join("files/bin")).unwrap();
+            std::fs::write(program(version), "").unwrap();
+        }
+        let lasting = |version: &str| lasting_program(&program(version), None, None);
+        assert_eq!(lasting("two"), program("two"));
+        symlink("two", versions.join("active")).unwrap();
+        assert_eq!(lasting("two"), program("active"));
+        // The link is what will be there later, also for another version.
+        assert_eq!(lasting("one"), program("active"));
+        std::fs::remove_file(program("two")).unwrap();
+        assert_eq!(lasting("one"), program("one"));
+        // A folder that only looks similar.
+        let other = versions.join("one/other/bin/ytmusicfs");
+        std::fs::create_dir_all(versions.join("two/other/bin")).unwrap();
+        std::fs::write(versions.join("two/other/bin/ytmusicfs"), "").unwrap();
+        assert_eq!(lasting_program(&other, None, None), other);
     }
 
     #[test]

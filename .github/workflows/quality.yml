@@ -27,39 +27,31 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fuse3 shellcheck
+        # The window links with the last ones.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fuse3 shellcheck \
+            libfontconfig-dev libfreetype-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
       - name: Format
         run: cargo fmt --all -- --check
       - name: Lint
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Scripts
         run: |
-          shellcheck scripts/*.sh scripts/tests/*.sh tests/fake-youtube/src/*.sh
+          shellcheck packaging/AppRun scripts/*.sh scripts/tests/*.sh tests/fake-youtube/src/*.sh
           scripts/tests/mutants.sh
           scripts/mutants-post.test.sh
       - name: Tests
         run: cargo test --locked
 
-  # On its own, because the optimized build takes longer than all the checks above.
-  build:
-    runs-on: ubuntu-26.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Rust toolchain
-        run: rustup show
-      - name: Cache Rust build
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build
-        run: |
-          cargo build --locked --release
-          target/release/ytmusicfs --version
+  # Also builds both programs the way they are released.
+  packages:
+    uses: ./.github/workflows/packages.yml
 
+  # Runs the tests of both programs.
   coverage:
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Rust toolchain
@@ -74,7 +66,12 @@ jobs:
         with:
           tool: cargo-llvm-cov@0.9.4
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fuse3
+        # The window needs all but the first, and its tests a virtual screen.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fuse3 \
+            libfontconfig-dev libfreetype-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            fonts-dejavu-core libegl1 libgl1-mesa-dri mesa-vulkan-drivers xdotool xvfb
       - name: Every line and branch is tested
         run: scripts/coverage.sh
 
@@ -84,7 +81,7 @@ jobs:
     if: ${{ always() && github.event_name == 'pull_request' }}
     needs:
       - checks
-      - build
+      - packages
       - coverage
     runs-on: ubuntu-26.04
     timeout-minutes: 5

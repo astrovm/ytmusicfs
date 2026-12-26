@@ -6,57 +6,61 @@ YTMusicFS is a YouTube Music FUSE filesystem. It mounts your library as a standa
 
 ![Audacious with Winamp skin](https://github.com/user-attachments/assets/f148ef9e-90b1-4eca-86fd-02973209ff88)
 
+It comes with a window for the setup and the mount, and with a command for the terminal.
+
 ## Requirements
 
-- Linux with FUSE 3
-- A YouTube Music account, logged in with a browser that `yt-dlp` can read cookies from, such as Brave, Chrome, or Firefox
-- [`yt-dlp`](https://github.com/yt-dlp/yt-dlp), which finds the audio streams
-- One JavaScript runtime, which `yt-dlp` needs for high quality streams
-- Rust and a C compiler, to build it
+- Linux with FUSE 3, on a 64-bit Intel, AMD or ARM processor
+- A YouTube Music account, logged in with Firefox, Chrome, Brave, Chromium, Edge, Vivaldi or Opera
 
 ## ⬇️ Install
 
-**1. Install system dependencies:**
+**1. Install FUSE 3.** Most desktops already have it. The window tells you when it is missing.
 
 | Distro | Command |
 | --- | --- |
-| Debian/Ubuntu | `sudo apt install fuse3 build-essential git pipx` |
-| Fedora/RHEL | `sudo dnf install fuse3 gcc git pipx` |
-| Arch Linux | `sudo pacman -S fuse3 base-devel git python-pipx` |
+| Debian/Ubuntu | `sudo apt install fuse3` |
+| Fedora/RHEL | `sudo dnf install fuse3` |
+| Arch Linux | `sudo pacman -S fuse3` |
 
-Install Rust with [rustup](https://rustup.rs).
+**2. Download YTMusicFS** from the [latest release](https://github.com/astrovm/ytmusicfs/releases/latest). Choose one:
 
-**2. Install yt-dlp.**
-YouTube changes often, and an old `yt-dlp` stops working, so use one you can update yourself:
+| File | What you get | How to start it |
+| --- | --- | --- |
+| `.AppImage` | The window and the command, in one file | `chmod +x YTMusicFS-*.AppImage`, then open it. With a command, such as `./YTMusicFS-*.AppImage status`, it is `ytmusicfs`. |
+| `.flatpak` | The window, in your app menu | `flatpak install ./YTMusicFS-*.flatpak` |
+| `.tar.gz` | The command alone, for any distribution | `tar xf ytmusicfs-*.tar.gz`, then copy `ytmusicfs` to a folder in your `PATH`, such as `~/.local/bin` |
+
+`x86_64` is for Intel and AMD processors, and `aarch64` for ARM.
+The window needs Ubuntu 22.04, Debian 12, Fedora 36 or newer as an AppImage, and any distribution with Flatpak as a Flatpak.
+
+**3. Get yt-dlp and Deno.**
+[`yt-dlp`](https://github.com/yt-dlp/yt-dlp) finds the audio streams, and it needs a JavaScript runtime for the high quality ones.
+Press **Download** in the window, or run:
 
 ```bash
-pipx install 'yt-dlp[default]'
+ytmusicfs setup
 ```
 
-`[default]` adds the scripts that `yt-dlp` runs in the JavaScript runtime.
-If songs stop loading, run `pipx upgrade yt-dlp` first.
+- **Where.** They go to `~/.local/share/ytmusicfs/bin`, about 140 MB. Nothing else on your computer uses them.
+- **Checked.** Each download must match the SHA-256 that its project publishes.
+- **Always new.** YouTube changes often, and an old `yt-dlp` stops working. While mounted, YTMusicFS updates its own copy once a day.
+- **Your own copy also works.** Without `ytmusicfs setup`, it uses the `yt-dlp` in your `PATH`, with `deno`, `node`, `bun`, or `quickjs`. You update those yourself.
 
-**3. Add a JavaScript runtime.**
-`yt-dlp` needs one of `deno`, `node`, `bun`, or `quickjs` on the `PATH`.
-Use your preferred install method; it does not need to come from the system package manager.
+### Build it yourself
 
-**4. Install YTMusicFS:**
+You need Rust from [rustup](https://rustup.rs) and a C compiler (`build-essential` on Debian/Ubuntu, `gcc` on Fedora/RHEL, `base-devel` on Arch Linux).
 
 ```bash
 git clone https://github.com/astrovm/ytmusicfs
 cd ytmusicfs
-cargo install --locked --path .
+cargo install --locked --path .        # the command
+cargo install --locked --path gui      # the window
 ```
 
-This puts `ytmusicfs` in `~/.cargo/bin`. Check the setup with `ytmusicfs doctor`.
+This puts `ytmusicfs` and `ytmusicfs-gui` in `~/.cargo/bin`. The window also needs the development files of libxcb, libxkbcommon, Fontconfig and FreeType: `sudo apt install libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev libfreetype-dev` on Debian/Ubuntu.
 
-To upgrade after pulling new changes, unmount and install again:
-
-```bash
-git pull
-ytmusicfs unmount
-cargo install --locked --path .
-```
+To upgrade after pulling new changes, unmount and install again.
 
 ### Upgrade from the Python version
 
@@ -65,9 +69,9 @@ Your settings, saved library and downloaded songs are kept.
 ```bash
 ytmusicfs unmount
 pipx uninstall ytmusicfs
-cargo install --locked --path .
-ytmusicfs doctor
 ```
+
+Then install this version, and check it with `ytmusicfs doctor`.
 
 If you use the systemd service, run `ytmusicfs service install` again, because the program has moved.
 
@@ -75,8 +79,20 @@ If you use the systemd service, run `ytmusicfs service install` again, because t
 
 ### Log in
 
-YTMusicFS reads cookies from your browser when you mount with `--browser`.
+YTMusicFS reads cookies from your browser when you mount.
 Log in to YouTube Music in that browser before mounting.
+
+### The window
+
+- **Home** mounts and unmounts your music folder, and opens it in your file manager. Choose the browser and the folder there, and whether to mount at login.
+- **Cache** shows how much music is on your computer, deletes it, and repairs liked songs that no longer play.
+- **Logs** shows what YTMusicFS did.
+
+The mount goes on when you close the window.
+Everything works with the keyboard: `Tab` goes to the next control, and the arrow keys, `Page Up` and `Page Down` scroll.
+`Ctrl` with `+`, `-` and `0` changes the text size.
+
+Everything below is for the terminal. The window does the same with the same settings.
 
 ### Mount
 
@@ -145,9 +161,10 @@ Every command looks like `ytmusicfs <command> [options]`.
 
 | Command | What it does |
 | --- | --- |
+| `setup` | Download `yt-dlp` and Deno, or update them |
 | `mount` | Mount YouTube Music as a filesystem |
 | `unmount` | Unmount the active YouTube Music filesystem |
-| `status` | Show saved settings and active mount state |
+| `status` | Show saved settings and active mount state, with `--json` for other programs |
 | `doctor` | Check the local setup: the FUSE helper, `yt-dlp`, a JavaScript runtime, and cache directory permissions |
 | `config` | Show or update saved mount settings |
 | `cache` | Inspect or clear the persistent cache |
@@ -215,13 +232,15 @@ ytmusicfs logs --path    # print log file path
 
 Install and manage an optional user service.
 It uses the saved mount settings, so run one successful `ytmusicfs mount --mount-point ... --browser ...` first.
-It also keeps the `PATH` of the shell you install it from, so install it again if you move `yt-dlp` or the JavaScript runtime.
+It also keeps the `PATH` of the shell you install it from, so install it again if you move your own `yt-dlp` or JavaScript runtime.
+**Mount at login** in the window does the same.
 
 ```bash
 ytmusicfs service install
 ytmusicfs service start
 ytmusicfs service stop
 ytmusicfs service status
+ytmusicfs service uninstall
 ```
 
 <details>
@@ -237,6 +256,7 @@ Usage: ytmusicfs mount [OPTIONS]
 Options:
   -m, --mount-point <MOUNT_POINT>  Mount point directory
   -f, --foreground                 Run in foreground
+      --log                        Write the log file also when running in foreground
   -b, --browser <BROWSER>          Browser to use for cookies (e.g., 'chrome', 'firefox', 'brave')
   -c, --cache-dir <CACHE_DIR>      Cache directory
   -d, --debug                      Enable debug logging
@@ -262,14 +282,15 @@ Options:
 Every command has `--help`. All of them take `--debug`, and those that use the cache take `--cache-dir <CACHE_DIR>`.
 
 ```
-ytmusicfs status
+ytmusicfs setup
+ytmusicfs status [--json]
 ytmusicfs doctor
 ytmusicfs config show
 ytmusicfs config set {browser,mount-point} <VALUE>
 ytmusicfs cache {stats,clear,refresh}
 ytmusicfs repair
 ytmusicfs logs [--tail <N>] [--path]
-ytmusicfs service {install,start,stop,restart,status}
+ytmusicfs service {install,uninstall,start,stop,restart,status}
 ```
 
 </details>
@@ -312,7 +333,7 @@ ytmusicfs service {install,start,stop,restart,status}
 
 **Playback issues.**
 
-- Update `yt-dlp` first, for example with `pipx upgrade yt-dlp`. Most playback problems are changes on YouTube that a new version handles.
+- Update `yt-dlp` first with `ytmusicfs setup`. Most playback problems are changes on YouTube that a new version handles.
 - Run `ytmusicfs doctor`, and look at `ytmusicfs logs`.
 - Some players may not handle streaming URLs well; try different players.
 - If audio stops, the stream URL may have expired; simply restart playback.
@@ -336,18 +357,22 @@ The compiler is pinned in `rust-toolchain.toml`, and `rustup` installs it by its
 ```bash
 cargo fmt --all
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked
+cargo test --locked                           # the command
+cargo test --locked --package ytmusicfs-gui   # the window; needs Xvfb and xdotool
 ```
 
 Or run the checks in a container, which needs only `podman` and `/dev/fuse`:
 
 ```bash
 scripts/check-container.sh test
+scripts/check-container.sh test-window
 scripts/check-container.sh coverage
 scripts/check-container.sh check    # lint and coverage
 ```
 
 - **`src/`** has one file per part, and each has its tests at its end. Many of them mount a real filesystem.
+- **`gui/`** is the window. It runs the command for everything, and has no other way to the library.
+- **`gui/tests/window.rs`** uses the real window with the keyboard on a virtual screen.
 - **`tests/fake-youtube/`** is a local YouTube and a pretend `yt-dlp`. No test uses the network or an account.
 - **`tests/program.rs`** runs the installed program the way a user does.
 - **`tests/fixtures/python-cache.sql`** is a cache written by the Python version. It must keep working.
@@ -355,12 +380,16 @@ scripts/check-container.sh check    # lint and coverage
 Every line and both sides of every branch must be tested; `scripts/coverage.sh` fails otherwise.
 
 Mutation testing checks that the tests would notice a change to the code.
-CI runs it on every pull request that touches `src/`, on the changed lines only,
+CI runs it on every pull request that touches the code, on the changed lines only,
 and keeps one comment listing the changes no test caught.
 Every Saturday it also runs a quarter of all the code and lists what lived in the open
 "Missed mutants" issue.
 It never blocks a merge: a lived change is a lead, not a failure.
 It uses [cargo-mutants](https://mutants.rs), set up in `.cargo/mutants.toml` and driven by
 `scripts/mutants.sh`. Changes that no test can notice go into that file, each with the reason.
+
+`scripts/package.sh build` makes the programs in a container, and `archive`, `appimage` and `flatpak` pack them.
+CI does that for every pull request, for both kinds of processor, and `scripts/tests/packages.sh` tries the results.
+To release, set the version in `Cargo.toml`, `gui/Cargo.toml` and the metainfo file in `packaging/`, merge, and push a tag such as `v0.2.0`.
 
 </details>
