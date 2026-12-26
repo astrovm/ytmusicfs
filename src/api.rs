@@ -598,6 +598,17 @@ mod tests {
     }
 
     #[test]
+    fn errors_name_the_song() {
+        let youtube = YouTube::new();
+        let error = start(&youtube).song("aaaaaaaaaa1").unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.starts_with("Failed to look up aaaaaaaaaa1: HTTP 404"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn a_large_answer_is_read_completely() {
         let youtube = YouTube::new();
         let title = "x".repeat(2 * 1024 * 1024);

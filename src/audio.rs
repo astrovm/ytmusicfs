@@ -5,7 +5,7 @@
 //! `ranges/FORMAT/ID/START-END.part` holds pieces read before there was a download.
 
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -28,6 +28,8 @@ const BUFFER_SIZE: usize = 64 * 1024;
 const MIN_AUDIO_SIZE: usize = 100;
 /// Headers from `yt-dlp` that we set ourselves.
 const OWN_HEADERS: [&str; 4] = ["accept-encoding", "content-length", "host", "range"];
+/// How often to look whether another process has finished a download.
+const LOCK_POLL: Duration = Duration::from_millis(200);
 /// Best first. Pieces of a better format are preferred.
 const FORMATS: [&str; 3] = ["141", "140", "139"];
 
@@ -83,6 +85,13 @@ struct Download {
     number: u64,
     format: String,
     written: u64,
+}
+
+/// A whole track on disk. Other processes wait while its file is open.
+struct Finished {
+    _file: File,
+    format: String,
+    size: u64,
 }
 
 #[derive(Default)]
@@ -200,7 +209,7 @@ impl AudioCache {
 
     fn save_size(&self, id: &str, known: Option<u64>, size: u64) {
         if known != Some(size) {
-            self.store.set(&format!("filesize:{id}"), size);
+            self.store.set(&size_key(id), size);
         }
     }
 
@@ -461,9 +470,13 @@ impl AudioCache {
         }
         state.downloads.remove(id);
         state.pieces.remove(id);
-        let size = result?;
-        std::fs::write(self.status_file(id), format!("complete:{}", stream.format))?;
-        state.complete.insert(id.to_owned(), stream.format.clone());
+        let Finished {
+            _file,
+            format,
+            size,
+        } = result?;
+        std::fs::write(self.status_file(id), format!("complete:{format}"))?;
+        state.complete.insert(id.to_owned(), format);
         // Again, because a refresh can have forgotten it since the first answer.
         let known = state.sizes.insert(id.to_owned(), size);
         for format in FORMATS {
@@ -501,7 +514,7 @@ impl AudioCache {
         stream: &Stream,
         number: u64,
         pieces: &[Piece],
-    ) -> Result<u64, FetchError> {
+    ) -> Result<Finished, FetchError> {
         let path = self.audio_file(id);
         std::fs::create_dir_all(self.folder.join("audio"))?;
         let file = OpenOptions::new()
@@ -510,6 +523,14 @@ impl AudioCache {
             .write(true)
             .read(true)
             .open(&path)?;
+        self.wait_for_others(&file, id, number)?;
+        if let Some((format, size)) = self.finished(&file, id) {
+            return Ok(Finished {
+                _file: file,
+                format,
+                size,
+            });
+        }
         let status = format!("downloading:{}", stream.format);
         let ours =
             read_status(&self.status_file(id)).is_some_and(|(_, format)| format == stream.format);
@@ -541,8 +562,33 @@ impl AudioCache {
             }
             // On disk before the status says so.
             file.sync_all()?;
-            Ok(written)
+            Ok(())
+        })?;
+        Ok(Finished {
+            _file: file,
+            format: stream.format.clone(),
+            size: written,
         })
+    }
+
+    /// Waits while another process downloads this track, such as the mount when this is the
+    /// player. Some file systems know nothing about locks, and there nobody waits.
+    fn wait_for_others(&self, file: &File, id: &str, number: u64) -> Result<(), FetchError> {
+        while matches!(file.try_lock(), Err(TryLockError::WouldBlock)) {
+            self.record_progress(id, 0, number)?;
+            self.tasks.sleep(LOCK_POLL);
+        }
+        Ok(())
+    }
+
+    /// The format and size of a track that another process has finished.
+    fn finished(&self, file: &File, id: &str) -> Option<(String, u64)> {
+        let (status, format) = read_status(&self.status_file(id))?;
+        let size = file.metadata().ok()?.len();
+        let known = self.store.get(&size_key(id));
+        let known = known.and_then(|known| known.value.as_u64()).unwrap_or(0);
+        let is_whole = status == Status::Complete && size >= known && is_audio(file);
+        is_whole.then_some((format, size))
     }
 
     /// Returns the size of the whole track, if the server says it.
@@ -610,6 +656,10 @@ fn read_status(path: &Path) -> Option<(Status, String)> {
         _ => return None,
     };
     Some((status, format.to_owned()))
+}
+
+fn size_key(id: &str) -> String {
+    format!("filesize:{id}")
 }
 
 fn ended_early() -> FetchError {
@@ -1174,6 +1224,68 @@ mod tests {
         assert!(!setup.cache.is_complete("a"));
         assert!(!setup.path("audio").exists());
         assert!(!setup.path("ranges").exists());
+    }
+
+    /// Starts a download that waits after its first request.
+    fn start(setup: &Setup) -> (Vec<u8>, std::thread::JoinHandle<Result<(), FetchError>>) {
+        let step = usize::try_from(DOWNLOAD_STEP).unwrap();
+        let data = audio(step + 1000, 1);
+        setup.serve(vec![Answer::Audio(data.clone())]);
+        setup.youtube.hold_audio(Some(step));
+        let (cache, stream) = (Arc::clone(&setup.cache), setup.stream("141"));
+        let thread = std::thread::spawn(move || cache.download("a", &stream));
+        eventually("the second request", || setup.ranges().len() == 2);
+        (data, thread)
+    }
+
+    #[test]
+    fn processes_share_what_they_download() {
+        let setup = setup();
+        let (second, third) = (open(&setup.folder), open(&setup.folder));
+        let (data, first) = start(&setup);
+        let (cache, stream) = (Arc::clone(&second), setup.stream("140"));
+        let waiting = std::thread::spawn(move || cache.download("a", &stream));
+        eventually("the second download", || second.is_downloading("a"));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!waiting.is_finished());
+        setup.youtube.hold_audio(None);
+        first.join().unwrap().unwrap();
+        waiting.join().unwrap().unwrap();
+        third.download("a", &setup.stream("140")).unwrap();
+        setup.has(&data, "141");
+        for other in [second, third] {
+            assert_eq!(other.open("a").unwrap().1, "141");
+            assert_eq!(other.size("a"), Some(data.len() as u64));
+        }
+        assert_eq!(setup.ranges().len(), 2);
+    }
+
+    #[test]
+    fn nobody_has_to_wait_for_another_process() {
+        let setup = setup();
+        let second = open(&setup.folder);
+        let (_, first) = start(&setup);
+        let (cache, stream) = (Arc::clone(&second), setup.stream("141"));
+        let waiting = std::thread::spawn(move || cache.download("a", &stream));
+        eventually("the second download", || second.is_downloading("a"));
+        assert!(second.tasks.stop(LONG));
+        assert_eq!(waiting.join().unwrap(), Err(FetchError::Stopped));
+        setup.youtube.hold_audio(None);
+        first.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_finished_track_that_is_damaged_is_downloaded_again() {
+        let data = audio(5000, 1);
+        for (size, kept) in [(5000, &data[..3000]), (3, b"abc".as_slice())] {
+            let setup = setup();
+            setup.write("audio/a.m4a", kept);
+            setup.write("audio/a.status", b"complete:141");
+            setup.cache.store.set("filesize:a", size);
+            setup.serve(vec![Answer::Audio(data.clone())]);
+            setup.cache.download("a", &setup.stream("141")).unwrap();
+            assert!(!setup.ranges().is_empty());
+        }
     }
 
     #[test]

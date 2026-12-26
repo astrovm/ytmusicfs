@@ -501,6 +501,18 @@ impl Core {
         self.reader.precache(id, path)
     }
 
+    /// Looks whether the dead tracks of a folder play again, without waiting for the answers.
+    pub fn check_dead(&self, folder: &str) {
+        for (id, path) in self.library.unavailable_in(folder) {
+            let repairer = Arc::clone(&self.repairer);
+            self.tasks.spawn(Pool::Repair, move || {
+                if let Err(error) = repairer.check_again(&id, &path) {
+                    warn!("{error:#}");
+                }
+            });
+        }
+    }
+
     /// An open file goes on, even when its path is gone.
     pub fn open_attributes(&self, file: &OpenFile) -> Attributes {
         let (size, time) = match file {
@@ -920,6 +932,19 @@ pub mod tests {
 
         pub fn is_downloaded(&self, id: &str) -> bool {
             self.core.audio.is_complete(id)
+        }
+
+        /// Forgets everything that is saved.
+        pub fn clear(&self) {
+            self.trigger(Trigger::Clear);
+            assert!(self.core.apply_triggers());
+        }
+
+        /// Starts again some time later, with what is on disk.
+        pub fn restart_after(&mut self, seconds: f64) {
+            self.core.stop();
+            crate::store::tests::age(&self.folder, seconds);
+            self.core = open(&self.youtube, &self.folder, quick());
         }
     }
 

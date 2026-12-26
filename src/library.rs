@@ -188,7 +188,12 @@ impl Listing {
     }
 
     fn is_current(&self) -> bool {
-        is_within(unix_now() - self.time, MAX_AGE_SECONDS)
+        self.is_within(MAX_AGE_SECONDS)
+    }
+
+    /// Whether the tracks were fetched in the last seconds, as many as this.
+    pub fn is_within(&self, seconds: f64) -> bool {
+        is_within(unix_now() - self.time, seconds)
     }
 }
 
