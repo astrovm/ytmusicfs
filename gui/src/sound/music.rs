@@ -346,3 +346,182 @@ impl Drop for SongFile {
         let _reply = self.service.send(self.music.number(), request);
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::backend::tests::Fake;
+
+    fn music() -> (Fake, Music) {
+        let fake = Fake::default();
+        fake.set_player();
+        let music = Music::new(fake.backend());
+        (fake, music)
+    }
+
+    fn song() -> Song {
+        Song {
+            id: "song-id".into(),
+            title: "One".into(),
+            seconds: Some(3),
+            ..Song::default()
+        }
+    }
+
+    #[test]
+    fn songs_have_names_and_links() {
+        let mut song = song();
+        assert_eq!(song.name(), "One");
+        song.artist = Some("Ana".into());
+        assert_eq!(song.name(), "Ana - One");
+        assert_eq!(song.link(), "https://music.youtube.com/watch?v=song-id");
+    }
+
+    #[test]
+    fn links_are_not_words() {
+        for link in ["https://youtu.be/x", " music.youtube.com/playlist?list=1 "] {
+            assert!(is_link(link), "{link}");
+        }
+        for words in ["one two", "AC/DC", "a.b", "see youtu.be/x", ""] {
+            assert!(!is_link(words), "{words}");
+        }
+    }
+
+    #[test]
+    fn the_command_finds_music() {
+        let (fake, music) = music();
+        let found = json!([{"id": "a", "title": "One", "artist": null, "seconds": null}]);
+        std::fs::write(fake.path("search.json"), found.to_string()).unwrap();
+        std::fs::write(fake.path("link.json"), found.to_string()).unwrap();
+        std::fs::write(fake.path("songs.json"), "[]").unwrap();
+        let folders = json!([
+            {"path": "Liked songs", "name": "Liked songs", "kind": "liked"},
+            {"path": "Albums/A", "name": "A", "kind": "album"},
+        ]);
+        std::fs::write(fake.path("folders.json"), folders.to_string()).unwrap();
+        let songs = music.find("one two").unwrap();
+        assert_eq!((songs.len(), songs[0].name()), (1, "One".into()));
+        assert_eq!(music.find("https://youtu.be/a").unwrap(), songs);
+        assert_eq!(music.songs("Albums/A").unwrap(), []);
+        let folders = music.folders(true).unwrap();
+        assert_eq!(folders[1].kind, Kind::Album);
+        let song = Song {
+            path: "Albums/A/One.m4a".into(),
+            ..song()
+        };
+        music.prepare(&song);
+        // The answers come in order, so everything was heard after this one.
+        music.folders(false).unwrap();
+        assert_eq!(
+            fake.requests(),
+            [
+                json!({"do": "search", "text": "one two"}),
+                json!({"do": "link", "link": "https://youtu.be/a"}),
+                json!({"do": "songs", "folder": "Albums/A"}),
+                json!({"do": "folders", "new": true}),
+                json!({"do": "prepare", "song": "song-id", "path": "Albums/A/One.m4a"}),
+                json!({"do": "folders", "new": false}),
+            ]
+        );
+        assert_eq!(fake.calls(), ["player"]);
+    }
+
+    #[test]
+    fn errors_arrive() {
+        let (fake, music) = music();
+        std::fs::write(fake.path("songs.error"), "This folder is gone").unwrap();
+        assert_eq!(music.songs("x"), Err("This folder is gone".into()));
+        std::fs::write(fake.path("folders.json"), "5").unwrap();
+        let error = music.folders(false).unwrap_err();
+        assert!(error.starts_with("Unexpected answer: "), "{error}");
+        // The command ends without an answer, and the next request starts another one.
+        for _ in 0..2 {
+            let error = music.find("x").unwrap_err();
+            assert!(error.contains("The browser is missing"), "{error}");
+        }
+        assert_eq!(fake.calls(), ["player", "player"]);
+    }
+
+    #[test]
+    fn a_song_is_read_while_it_arrives() {
+        let (fake, music) = music();
+        let whole: Vec<_> = (0..300_000_u32).map(|number| (number / 7) as u8).collect();
+        std::fs::write(fake.path("song"), &whole).unwrap();
+        let mut file = music.open(&song()).unwrap();
+        assert!(file.is_seekable());
+        assert_eq!(file.byte_len(), Some(300_000));
+        let mut start = [0; 1000];
+        file.read_exact(&mut start).unwrap();
+        assert_eq!(start, whole[..1000]);
+        assert_eq!(file.seek(SeekFrom::Current(-500)).unwrap(), 500);
+        let mut rest = Vec::new();
+        file.read_to_end(&mut rest).unwrap();
+        assert!(rest == whole[500..]);
+        assert_eq!(file.seek(SeekFrom::End(-10)).unwrap(), 299_990);
+        let mut end = Vec::new();
+        file.read_to_end(&mut end).unwrap();
+        assert_eq!(end, whole[299_990..]);
+        assert_eq!(file.seek(SeekFrom::Start(5)).unwrap(), 5);
+        assert!(file.seek(SeekFrom::Current(-6)).is_err());
+        file.seek(SeekFrom::Start(400_000)).unwrap();
+        assert_eq!(file.read(&mut start).unwrap(), 0);
+
+        let requests = fake.requests();
+        let opened = json!({"do": "open", "song": "song-id", "path": "", "seconds": 3});
+        assert_eq!(requests[0], opened);
+        let offsets = requests[1..].iter().map(|request| {
+            assert_eq!(request["size"], json!(PIECE));
+            request["offset"].as_u64().unwrap()
+        });
+        // Only what is not there yet is asked for.
+        assert_eq!(offsets.collect::<Vec<_>>(), [0, 131_072, 262_144]);
+
+        // The song goes on with the old command after the settings have changed.
+        music.close();
+        std::fs::write(fake.path("folders.json"), "[]").unwrap();
+        music.folders(false).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.read_exact(&mut start).unwrap();
+        assert_eq!(start, whole[..1000]);
+        assert_eq!(fake.calls(), ["player", "player"]);
+        std::fs::write(fake.path("read.error"), "No network").unwrap();
+        file.seek(SeekFrom::Start(200_000)).unwrap();
+        let error = file.read(&mut start).unwrap_err();
+        assert_eq!(error.to_string(), "No network");
+        drop(file);
+        fake_youtube::eventually("the end of the song", || {
+            fake.requests()
+                .iter()
+                .any(|request| request["do"] == "close")
+        });
+    }
+
+    #[test]
+    fn a_song_that_does_not_open_says_why() {
+        let (fake, music) = music();
+        std::fs::write(fake.path("open.error"), "This is not a song").unwrap();
+        let error = |music: &Music| music.open(&song()).err();
+        assert_eq!(error(&music), Some("This is not a song".into()));
+        std::fs::remove_file(fake.path("open.error")).unwrap();
+        std::fs::write(fake.path("read.error"), "It is gone").unwrap();
+        assert_eq!(error(&music), Some("It is gone".into()));
+        std::fs::remove_file(fake.path("ytmusicfs")).unwrap();
+        music.close();
+        let error = error(&music).unwrap();
+        assert!(error.contains("ytmusicfs"), "{error}");
+        // Nobody waits for this one.
+        music.prepare(&song());
+    }
+
+    #[test]
+    fn a_long_log_does_not_stop_the_command() {
+        let (fake, music) = music();
+        let script = "i=0; while [ $i -lt 3000 ]; do echo \"line $i of the log\" >&2; \
+                      i=$((i + 1)); done; read line; echo \"The last words\" >&2; exit 1";
+        fake.answer("player", script);
+        let error = music.folders(false).unwrap_err();
+        assert!(error.contains("The last words"), "{error}");
+        assert!(!error.contains("line 2900 "), "{error}");
+    }
+}

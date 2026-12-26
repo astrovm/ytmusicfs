@@ -1229,6 +1229,27 @@ mod tests {
     }
 
     #[test]
+    fn the_player_answers_the_window() {
+        let computer = Computer::new();
+        let missing = "Missing browser setting. Run: ytmusicfs config set browser brave";
+        assert_eq!(computer.error("player"), missing);
+        // Without a choice it is the first one that someone has used.
+        let browser = || likely_browser(&computer.host, &computer.config()).unwrap();
+        computer.write(".config/BraveSoftware/Brave-Browser/Local State", "{}");
+        assert_eq!(browser(), "brave");
+        computer.write(".mozilla/firefox/profiles.ini", "");
+        assert_eq!(browser(), "firefox");
+        computer.print("config set browser brave");
+        assert_eq!(browser(), "brave");
+
+        let request = json!({"id": 7, "do": "read", "file": 1, "offset": 0, "size": 1});
+        let (code, output, _) = computer.answer("player", &format!("{request}\n"));
+        assert_eq!(code, Ok(0));
+        let answer: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(answer, json!({"id": 7, "error": "This song is not open"}));
+    }
+
+    #[test]
     fn mount_explains_what_is_missing() {
         let computer = Computer::new();
         let hint = "Missing mount settings. Run: ytmusicfs mount --mount-point ~/Music/ytmusic \

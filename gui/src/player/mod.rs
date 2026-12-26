@@ -135,6 +135,8 @@ pub struct Player {
     skin: Arc<Skin>,
     skins: Vec<Found>,
     status: Status,
+    /// The last song that ended by itself, and how.
+    ended: Option<(u64, End)>,
     /// The number of the next song in the deck, and its ID in the list.
     next: Option<(u64, u64)>,
     /// How many songs in a row did not play.
@@ -171,6 +173,7 @@ impl Player {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let saved = settings.clone();
         let mut list = List::default();
         list.add(std::mem::take(&mut settings.songs));
         let current = settings.current.take();
@@ -198,12 +201,13 @@ impl Player {
         });
         let mut this = Self {
             services,
-            saved: settings.clone(),
+            saved,
             settings,
             list,
             skin: skin.unwrap_or_else(Skin::usual),
             skins: Vec::new(),
             status: Status::default(),
+            ended: None,
             next: None,
             failures: 0,
             ticks: 0,
@@ -304,16 +308,19 @@ impl Player {
 
     /// Finds out what happened in the deck.
     fn follow(&mut self) {
-        let status = self.services.deck.status();
-        let old = std::mem::replace(&mut self.status, status);
+        self.status = self.services.deck.status();
         if let Some((_, id)) = self.next.filter(|next| next.0 == self.status.turn) {
             self.begin(id);
         }
         if self.status.seconds > 0. {
             self.failures = 0;
         }
-        let is_new = (old.turn, &old.end) != (self.status.turn, &self.status.end);
-        let Some(end) = self.status.end.clone().filter(|_| is_new) else {
+        let ended = self.status.end.clone().map(|end| (self.status.turn, end));
+        if ended == self.ended {
+            return;
+        }
+        self.ended.clone_from(&ended);
+        let Some((_, end)) = ended else {
             return;
         };
         match end {
@@ -711,17 +718,24 @@ impl Player {
         });
         cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
-            this.update(cx, |this, cx| match answer {
-                Ok(Ok(Some(paths))) => {
-                    for path in paths {
-                        this.open_path(&path, cx);
-                    }
+            this.update(cx, |this, cx| {
+                for path in this.chosen(answer).into_iter().flatten() {
+                    this.open_path(&path, cx);
                 }
-                Ok(Err(error)) => this.say(format!("Cannot ask for a file: {error}")),
-                _ => {}
             })
         })
         .detach();
+    }
+
+    /// What the user chose in a dialog of the desktop. There may be no dialogs at all.
+    fn chosen<T, E>(&mut self, answer: Result<anyhow::Result<Option<T>>, E>) -> Option<T> {
+        match answer.ok()? {
+            Ok(chosen) => chosen,
+            Err(error) => {
+                self.say(format!("Cannot ask for a file: {error}"));
+                None
+            }
+        }
     }
 
     fn save_list(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -729,16 +743,14 @@ impl Player {
         let answer = cx.prompt_for_new_path(&home, Some("playlist.m3u8"));
         cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
-            this.update(cx, |this, cx| {
-                match answer {
-                    Ok(Ok(Some(path))) => match std::fs::write(path, this.list.to_m3u()) {
-                        Ok(()) => this.say("The playlist is saved"),
-                        Err(error) => this.say(format!("Cannot save the playlist: {error}")),
-                    },
-                    Ok(Err(error)) => this.say(format!("Cannot ask for a file: {error}")),
-                    _ => {}
+            this.update(cx, |this, _| {
+                let Some(path) = this.chosen(answer) else {
+                    return;
+                };
+                match std::fs::write(path, this.list.to_m3u()) {
+                    Ok(()) => this.say("The playlist is saved"),
+                    Err(error) => this.say(format!("Cannot save the playlist: {error}")),
                 }
-                cx.notify();
             })
         })
         .detach();
@@ -795,10 +807,7 @@ impl Player {
             let finder = finder.await;
             this.update(cx, |this, _| {
                 this.finder.is_opening = false;
-                match finder {
-                    Ok(finder) => this.finder.window = Some(finder),
-                    Err(error) => this.say(format!("Cannot open the window: {error}")),
-                }
+                this.finder.window = this.opened(finder);
             })
         })
         .detach();
@@ -820,10 +829,7 @@ impl Player {
             let panel = panel.await;
             this.update(cx, |this, _| {
                 this.panel.is_opening = false;
-                match panel {
-                    Ok(panel) => this.panel.window = Some(panel),
-                    Err(error) => this.say(format!("Cannot open the window: {error}")),
-                }
+                this.panel.window = this.opened(panel);
             })
         })
         .detach();
@@ -855,21 +861,35 @@ impl Player {
         let number = self.menus;
         cx.spawn(async move |this, cx| {
             let window = opening.await;
-            this.update(cx, |this, cx| {
-                let is_wanted = this.menus == number && this.menu.is_some();
-                match (window, &mut this.menu) {
-                    (Ok(window), Some(menu)) if is_wanted => menu.window = Some(window),
-                    // The user was faster than the desktop.
-                    (Ok(window), _) => menu::close(window, cx),
-                    (Err(error), _) => {
-                        this.menu = None;
-                        this.say(format!("Cannot open the menu: {error}"));
-                    }
-                }
-            })
+            this.update(cx, |this, cx| this.menu_opened(number, window, cx))
         })
         .detach();
         cx.notify();
+    }
+
+    /// The desktop has opened the window of a menu, or not.
+    fn menu_opened(
+        &mut self,
+        number: u64,
+        window: anyhow::Result<WindowHandle<menu::View>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(window) = self.opened(window) else {
+            self.menu = None;
+            return;
+        };
+        match &mut self.menu {
+            Some(menu) if self.menus == number => menu.window = Some(window),
+            // The user was faster than the desktop.
+            _ => menu::close(window, cx),
+        }
+    }
+
+    /// Says why a window did not open.
+    fn opened<T>(&mut self, window: anyhow::Result<T>) -> Option<T> {
+        window
+            .map_err(|error| self.say(format!("Cannot open the window: {error}")))
+            .ok()
     }
 
     fn close_menu(&mut self, cx: &mut Context<Self>) {
@@ -912,6 +932,10 @@ impl Player {
 pub fn count(count: usize, name: &str) -> String {
     format!("{count} {name}{}", if count == 1 { "" } else { "s" })
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub mod tests;
 
 impl gpui::Focusable for Player {
     fn focus_handle(&self, _: &gpui::App) -> FocusHandle {

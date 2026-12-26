@@ -486,3 +486,312 @@ impl Render for Finder {
         frame::around(NAME, body, theme, window)
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::player::controls::Act;
+    use crate::player::tests::{Stage, nodes, settings};
+    use crate::sound::deck::State;
+    use gpui::{KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext};
+    use serde_json::{Value, json};
+
+    /// The finder on a page, and the player it belongs to.
+    struct Desk {
+        stage: Stage,
+        finder: Entity<Finder>,
+        cx: &'static mut VisualTestContext,
+    }
+
+    impl Desk {
+        fn new(page: Page, songs: &str, cx: &TestAppContext) -> Self {
+            Self::with(Stage::new(&settings(songs), cx), page)
+        }
+
+        fn with(mut stage: Stage, page: Page) -> Self {
+            stage.perform(Act::Find(page));
+            let cx = stage.other();
+            cx.simulate_accessibility_activation();
+            let window = stage.others()[0].downcast::<Finder>().unwrap();
+            let finder = window.update(cx, |_, _, cx| cx.entity()).unwrap();
+            Self { stage, finder, cx }
+        }
+
+        fn answer(&self, request: &str, answer: &Value) {
+            let path = self.stage.fake.path(&format!("{request}.json"));
+            std::fs::write(path, answer.to_string()).unwrap();
+        }
+
+        fn click(&mut self, name: &'static str) {
+            let bounds = self.cx.debug_bounds(name);
+            let bounds = bounds.unwrap_or_else(|| panic!("no {name}"));
+            self.cx.simulate_click(bounds.center(), Modifiers::none());
+            self.stage.settle();
+        }
+
+        /// Goes to the field and writes something.
+        fn write(&mut self, words: &str) {
+            let field = self
+                .finder
+                .read_with(self.cx, |finder, _| finder.field.clone());
+            self.cx
+                .update(|window, cx| window.focus(&field.focus_handle(cx), cx));
+            self.cx.simulate_input(words);
+        }
+
+        /// Whether the keyboard writes in the field.
+        fn is_writing(&mut self) -> bool {
+            let field = self
+                .finder
+                .read_with(self.cx, |finder, _| finder.field.clone());
+            self.cx
+                .update(|window, cx| field.focus_handle(cx).is_focused(window))
+        }
+
+        fn has(&mut self, name: &'static str) -> bool {
+            self.cx.debug_bounds(name).is_some()
+        }
+
+        fn keys(&mut self, keys: &'static str) {
+            for key in keys.split(' ') {
+                self.cx.simulate_keystrokes(key);
+                let keystroke = Keystroke::parse(key).unwrap();
+                if self.stage.others().len() == 1 {
+                    self.cx.simulate_event(KeyUpEvent { keystroke });
+                }
+            }
+            self.stage.settle();
+        }
+
+        fn message(&self) -> Option<(String, bool)> {
+            self.finder.read_with(self.cx, |finder, _| {
+                let message = finder.message.clone();
+                message.map(|(words, failed)| (words.to_string(), failed))
+            })
+        }
+
+        fn said(&self) -> String {
+            self.message().map(|message| message.0).unwrap_or_default()
+        }
+
+        fn requests(&self) -> Vec<Value> {
+            self.stage.fake.requests()
+        }
+    }
+
+    fn two() -> Value {
+        json!([
+            {"id": "tone", "title": "tone", "artist": "Ana", "seconds": 61},
+            {"id": "mono", "title": "mono"},
+        ])
+    }
+
+    #[gpui::test]
+    fn a_search_finds_songs(cx: &TestAppContext) {
+        let mut desk = Desk::new(Page::Search, "", cx);
+        // Without words there is nothing to look for.
+        desk.keys("space enter");
+        desk.click("Search");
+        assert_eq!((desk.requests(), desk.message()), (vec![], None));
+        desk.answer("search", &two());
+        desk.write("one two ");
+        desk.keys("enter");
+        let search = json!({"do": "search", "text": "one two"});
+        assert_eq!(desk.requests(), [search]);
+        assert_eq!(desk.message(), None);
+        assert_eq!(nodes(desk.cx, "Ana - tone").len(), 1);
+        assert_eq!(nodes(desk.cx, "mono").len(), 1);
+        assert!(!desk.has("Back"));
+
+        desk.click("Add: mono");
+        assert_eq!(desk.said(), "Added to the playlist: 1 song");
+        assert_eq!(desk.stage.state(), State::Stopped);
+        desk.click("Play: Ana - tone");
+        assert_eq!(
+            (desk.stage.state(), desk.stage.list()),
+            (State::Playing, "mono >tone".into())
+        );
+        desk.click("Add all");
+        assert_eq!(desk.stage.list(), "mono >tone tone mono");
+        desk.click("Play all");
+        assert_eq!(desk.stage.list(), "mono tone tone mono >tone mono");
+        assert_eq!(
+            desk.message(),
+            Some(("Added to the playlist: 2 songs".into(), false))
+        );
+
+        desk.answer("search", &json!([]));
+        desk.click("Search");
+        assert!(!desk.has("Play all") && !desk.has("Play: mono"));
+    }
+
+    #[gpui::test]
+    fn errors_lead_to_the_settings(cx: &TestAppContext) {
+        let mut desk = Desk::new(Page::Search, "", cx);
+        std::fs::write(desk.stage.fake.path("link.error"), "This link is wrong").unwrap();
+        desk.cx.simulate_input("https://youtu.be/1");
+        desk.keys("enter");
+        assert_eq!(desk.message(), Some(("This link is wrong".into(), true)));
+        assert_eq!(nodes(desk.cx, "This link is wrong")[0]["role"], "Status");
+        desk.click("Open the settings");
+        assert_eq!(desk.stage.others().len(), 2);
+        // Another page has another story.
+        desk.click("Playlist");
+        assert_eq!(desk.message(), None);
+        assert!(!desk.has("Open the settings"));
+    }
+
+    fn library(desk: &Desk) {
+        desk.answer(
+            "folders",
+            &json!([
+                {"path": "Liked songs", "name": "Liked songs", "kind": "liked"},
+                {"path": "Playlists/P", "name": "P", "kind": "playlist"},
+                {"path": "Albums/A", "name": "A", "kind": "album"},
+            ]),
+        );
+        desk.answer("songs", &two());
+    }
+
+    #[gpui::test]
+    fn the_library_has_folders(cx: &TestAppContext) {
+        let mut desk = Desk::new(Page::Search, "", cx);
+        library(&desk);
+        desk.click("Library");
+        assert_eq!(desk.requests(), [json!({"do": "folders", "new": false})]);
+        // It is there already.
+        desk.click("Search");
+        desk.click("Library");
+        assert_eq!(desk.requests(), Vec::<Value>::new());
+        desk.click("Look for changes");
+        assert_eq!(desk.requests(), [json!({"do": "folders", "new": true})]);
+
+        desk.click("Open: A");
+        assert_eq!(
+            desk.requests(),
+            [json!({"do": "songs", "folder": "Albums/A"})]
+        );
+        assert!(desk.has("Play: mono") && !desk.has("Open: A") && !desk.has("Look for changes"));
+        desk.click("Back");
+        assert!(desk.has("Open: A") && !desk.has("Back"));
+
+        desk.click("Add: P");
+        assert_eq!(
+            desk.requests(),
+            [json!({"do": "songs", "folder": "Playlists/P"})]
+        );
+        assert_eq!(
+            (desk.stage.state(), desk.stage.list()),
+            (State::Stopped, "tone mono".into())
+        );
+        desk.click("Play: Liked songs");
+        assert_eq!(desk.stage.list(), "tone mono >tone mono");
+        assert_eq!(desk.said(), "Added to the playlist: 2 songs");
+        desk.answer("songs", &json!([]));
+        desk.click("Add: A");
+        assert_eq!(desk.said(), "There are no songs here");
+        std::fs::write(desk.stage.fake.path("songs.error"), "This folder is gone").unwrap();
+        desk.click("Play: A");
+        assert_eq!(desk.message(), Some(("This folder is gone".into(), true)));
+
+        // Words lead from here to the search.
+        desk.answer("search", &two());
+        desk.write("x");
+        desk.keys("enter");
+        assert!(desk.has("Play all") && !desk.has("Back"));
+    }
+
+    #[gpui::test]
+    fn the_newest_request_counts(cx: &TestAppContext) {
+        let desk = Desk::new(Page::Search, "", cx);
+        library(&desk);
+        desk.cx.update(|window, cx| {
+            desk.finder.update(cx, |finder, cx| {
+                let liked = Folder {
+                    path: "Liked songs".into(),
+                    name: "Liked songs".into(),
+                    kind: Kind::Liked,
+                };
+                finder.open(liked.clone(), window, cx);
+                assert_eq!(finder.message, Some(("Opening Liked songs…".into(), false)));
+                finder.add_folder(liked, false, window, cx);
+                assert_eq!(finder.message, Some(("Adding Liked songs…".into(), false)));
+                finder.show(Page::Library, window, cx);
+                assert_eq!(finder.message, Some(("Opening the library…".into(), false)));
+            });
+        });
+        desk.cx.run_until_parked();
+        let (folders, opened) = desk.finder.read_with(desk.cx, |finder, _| {
+            (finder.folders.as_ref().map(Vec::len), finder.opened.clone())
+        });
+        assert_eq!((folders, opened, desk.message()), (Some(3), None, None));
+        assert_eq!(desk.stage.list(), "");
+        // The answer comes when nobody waits for it.
+        desk.cx.update(|window, cx| {
+            desk.finder
+                .update(cx, |finder, cx| finder.load(true, window, cx));
+            window.remove_window();
+        });
+        desk.cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn the_playlist_can_be_searched(cx: &TestAppContext) {
+        let mut desk = Desk::new(Page::Jump, "tone mono x y", cx);
+        assert!(desk.has("Play: x"));
+        desk.cx.simulate_input("ON O");
+        assert!(desk.has("Play: tone") && desk.has("Play: mono") && !desk.has("Play: x"));
+        assert_eq!(nodes(desk.cx, "2. mono").len(), 1);
+        desk.click("Play: mono");
+        assert_eq!(
+            (desk.stage.state(), desk.stage.list()),
+            (State::Playing, "tone >mono x y".into())
+        );
+        assert_eq!(desk.stage.others().len(), 1);
+        // The Enter key in the field plays the first one, and that is all.
+        desk.write("");
+        desk.keys("enter");
+        assert_eq!(desk.stage.list(), ">tone mono x y");
+        assert_eq!(desk.stage.others().len(), 0);
+        let mut desk = Desk::with(desk.stage, Page::Jump);
+        desk.cx.simulate_input("unknown");
+        desk.keys("enter");
+        assert_eq!((desk.stage.others().len(), desk.message()), (1, None));
+    }
+
+    #[gpui::test]
+    fn a_preset_gets_a_name(cx: &TestAppContext) {
+        let mut desk = Desk::new(Page::Preset, "tone", cx);
+        assert!(!desk.has("Library") && !desk.has("Play: tone"));
+        desk.keys("enter");
+        assert_eq!(desk.stage.others().len(), 1);
+        desk.stage.perform(Act::Level(12));
+        desk.cx.simulate_input(" Loud ");
+        desk.click("Save");
+        assert_eq!(desk.stage.others().len(), 0);
+        let presets = desk.stage.read(|player| player.settings.presets.clone());
+        assert_eq!(presets["Loud"].bands, [12.; 10]);
+    }
+
+    #[gpui::test]
+    fn the_keyboard_is_enough(cx: &TestAppContext) {
+        let mut desk = Desk::new(Page::Jump, "tone mono", cx);
+        // From the field to the button, and to the first song.
+        desk.keys("tab tab enter");
+        assert_eq!(desk.stage.list(), ">tone mono");
+        assert!(!desk.is_writing());
+        desk.keys("shift-tab shift-tab");
+        assert!(desk.is_writing());
+        desk.cx.simulate_input("mono");
+        desk.keys("enter");
+        assert_eq!(desk.stage.list(), "tone >mono");
+        for keys in ["escape", "ctrl-w"] {
+            desk = Desk::with(desk.stage, Page::Search);
+            desk.keys("ctrl-q");
+            assert_eq!(desk.stage.others().len(), 1);
+            desk.keys(keys);
+            assert_eq!(desk.stage.others().len(), 0);
+        }
+    }
+}

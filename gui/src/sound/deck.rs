@@ -516,7 +516,7 @@ pub mod tests {
     }
 
     /// Waits for sound and takes this many seconds of it.
-    fn hear(deck: &Deck, seconds: f64, rate: u32) -> Vec<Frame> {
+    pub fn hear(deck: &Deck, seconds: f64, rate: u32) -> Vec<Frame> {
         let mut heard = Vec::new();
         let count = (seconds * f64::from(rate)) as usize;
         while heard.len() < count {
@@ -527,6 +527,21 @@ pub mod tests {
             heard.extend(frames);
         }
         heard
+    }
+
+    /// Listens for this many seconds, to each song with its own rate.
+    pub fn listen(deck: &Deck, seconds: f64) {
+        for _ in 0..(seconds * 10.).round() as usize {
+            let mut action = Action::Rest;
+            eventually("sound", || {
+                let wanted = deck.wait_for_change(Wanted::default(), Duration::ZERO);
+                action = wanted.action;
+                action != Action::Rest || deck.status().state == State::Stopped
+            });
+            if let Action::Sound(rate) = action {
+                hear(deck, 0.1, rate);
+            }
+        }
     }
 
     impl Inner {

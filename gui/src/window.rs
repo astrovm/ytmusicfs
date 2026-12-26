@@ -108,25 +108,27 @@ pub fn open_finder(
 async fn open(cx: &mut AsyncApp, services: Services) -> anyhow::Result<WindowHandle<Player>> {
     let display = WindowingRequest::Windowed(GraphicalEnvironment::detect());
     cx.update(|cx| cx.request_windowing(display)).await?;
-    let window = cx.update(|cx| {
-        panel::setup(cx);
-        let screen = Bounds::maximized(None, cx);
-        let mut settings = Settings::load(&services.places.settings);
-        settings.fit(f32::from(screen.size.height));
-        let options = player_options(&settings, screen);
-        cx.open_window(options, move |window, cx| {
-            let player = cx.new(|cx| Player::new(services, settings, window, cx));
-            let closing = player.clone();
-            window.on_window_should_close(cx, move |_, cx| {
-                closing.update(cx, |player, _| player.save());
-                // The other windows are parts of the player.
-                cx.quit();
-                true
-            });
-            player
-        })
-    });
-    window.await
+    cx.update(|cx| open_player(services, cx)).await
+}
+
+/// Opens the player as it was left.
+pub fn open_player(services: Services, cx: &mut App) -> Task<anyhow::Result<WindowHandle<Player>>> {
+    panel::setup(cx);
+    let screen = Bounds::maximized(None, cx);
+    let mut settings = Settings::load(&services.places.settings);
+    settings.fit(f32::from(screen.size.height));
+    let options = player_options(&settings, screen);
+    cx.open_window(options, move |window, cx| {
+        let player = cx.new(|cx| Player::new(services, settings, window, cx));
+        let closing = player.clone();
+        window.on_window_should_close(cx, move |_, cx| {
+            closing.update(cx, |player, _| player.save());
+            // The other windows are parts of the player.
+            cx.quit();
+            true
+        });
+        player
+    })
 }
 
 /// Shows the player until it is closed, or `only_once` until it works.
@@ -194,7 +196,10 @@ async fn wait_until_ready(cx: &mut AsyncApp, window: WindowHandle<Player>) {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use gpui::{Size, point, px, size};
+    use crate::player::controls::Act;
+    use crate::player::tests::{Stage, settings};
+    use gpui::{Point, Size, TestAppContext, point, px, size};
+    use serde_json::json;
     use std::path::Path;
 
     #[test]
@@ -208,6 +213,61 @@ mod tests {
         assert_eq!(options.window_decorations, Some(WindowDecorations::Server));
         assert_eq!(options.icon.unwrap().dimensions(), (64, 64));
         assert_eq!(options.window_min_size, Some(panel::SMALLEST));
+    }
+
+    #[test]
+    fn the_player_has_no_frame() {
+        let screen = Bounds::new(Point::default(), size(px(1920.), px(1080.)));
+        let options = player_options(&settings(""), screen);
+        assert_eq!(options.window_decorations, Some(WindowDecorations::Client));
+        assert_eq!(
+            options.window_background,
+            WindowBackgroundAppearance::Transparent
+        );
+        assert_eq!(options.window_min_size, None);
+        let bounds = options.window_bounds.unwrap().get_bounds();
+        assert_eq!(bounds.size, size(px(275.), px(406.)));
+        assert_eq!(options.titlebar.unwrap().title.unwrap(), "YTMusicFS");
+    }
+
+    /// The command looks only at its start which browser to use.
+    #[gpui::test]
+    fn another_browser_starts_the_command_again(cx: &TestAppContext) {
+        let mut stage = Stage::new(&settings(""), cx);
+        std::fs::write(stage.fake.path("folders.json"), "[]").unwrap();
+        let music = stage.music();
+        let ask = || music.folders(false).unwrap();
+        let players = |stage: &Stage| {
+            let calls = stage.fake.calls().into_iter();
+            calls.filter(|call| call == "player").count()
+        };
+        ask();
+        stage.perform(Act::Preferences);
+        stage.cx.run_until_parked();
+        ask();
+        assert_eq!(players(&stage), 1);
+        stage
+            .fake
+            .set_report(|report| report["browser"] = json!("firefox"));
+        // The window looks for changes from time to time.
+        for _ in 0..20 {
+            stage.cx.executor().advance_clock(Duration::from_secs(1));
+            stage.settle();
+        }
+        ask();
+        assert_eq!(players(&stage), 1);
+        ask();
+        assert_eq!(players(&stage), 0);
+    }
+
+    #[gpui::test]
+    async fn the_player_is_ready_when_the_command_answers(cx: &TestAppContext) {
+        let stage = Stage::new(&settings(""), cx);
+        assert_eq!(stage.check().await, Ok(()));
+        stage
+            .fake
+            .answer("status", "echo 'It is broken.' >&2; exit 1");
+        assert_eq!(stage.check().await, Err("It is broken.".into()));
     }
 
     #[test]

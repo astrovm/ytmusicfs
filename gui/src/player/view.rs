@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
+use gpui::accesskit::ActionData;
 use gpui::{
-    AccessibleAction, Bounds, ClickEvent, Context, Corners, CursorStyle, ExternalPaths, Hsla,
+    AccessibleAction, App, Bounds, Context, Corners, CursorStyle, Entity, ExternalPaths, Hsla,
     KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     Point, RenderImage, Rgba, Role, ScrollEvent, SharedString, Stateful, Toggled, Window, canvas,
     div, point, prelude::*, px, size,
@@ -40,7 +41,7 @@ pub struct Held {
 #[derive(Default)]
 pub struct Shown {
     canvas: Option<Canvas>,
-    image: Option<Arc<RenderImage>>,
+    pub(super) image: Option<Arc<RenderImage>>,
 }
 
 impl Shown {
@@ -67,6 +68,17 @@ impl Shown {
         self.image = Some(Arc::clone(&image));
         image
     }
+}
+
+/// Text over the picture of a window, for which a skin has no letters.
+#[derive(Debug, PartialEq)]
+pub(super) struct Text {
+    pub pane: Pane,
+    pub place: Rect,
+    pub words: String,
+    pub color: Color,
+    /// Times are on the right.
+    pub is_time: bool,
 }
 
 fn hsla([blue, green, red, opacity]: Color) -> Hsla {
@@ -301,7 +313,7 @@ impl Player {
     }
 
     /// Where the knob of a slider is, from 0 to 1.
-    fn value(&self, slider: Slider) -> f64 {
+    pub(super) fn value(&self, slider: Slider) -> f64 {
         match slider {
             Slider::Position => match &self.held {
                 Some(held) if held.what.1 == Control::Slider(slider) => held.value,
@@ -324,7 +336,7 @@ impl Player {
     }
 
     /// What a slider says about its value.
-    fn say_value(&self, slider: Slider) -> String {
+    pub(super) fn say_value(&self, slider: Slider) -> String {
         match slider {
             Slider::Position => {
                 let length = self.length().unwrap_or(0.);
@@ -400,7 +412,7 @@ impl Player {
     }
 
     /// Moves a slider by one step, for the keyboard, the wheel and screen readers.
-    fn adjust(&mut self, slider: Slider, step: i32) {
+    pub(super) fn adjust(&mut self, slider: Slider, step: i32) {
         let step = f64::from(step);
         let value = self.value(slider);
         match slider {
@@ -604,40 +616,19 @@ impl Player {
         self.shown[pane as usize].update(canvas, scale, window)
     }
 
-    /// Text that the letters of the skin cannot write.
-    fn text(
-        &self,
-        pane: Pane,
-        place: Rect,
-        words: impl Into<SharedString>,
-        color: Color,
-    ) -> gpui::Div {
-        let area = self.area(pane, place);
-        let zoom = controls::zoom(&self.settings);
-        div()
-            .absolute()
-            .left(area.left())
-            .top(area.top())
-            .w(area.size.width)
-            .h(area.size.height)
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .font_family(SharedString::from(self.skin.list.font.clone()))
-            .text_size(px(9. * zoom))
-            .line_height(area.size.height)
-            .text_color(hsla(color))
-            .child(words.into())
-    }
-
-    /// The songs in the playlist, and the title when it needs other letters.
-    fn texts(&self) -> Vec<gpui::Div> {
+    /// The songs in the playlist, and the title when the skin has no letters for it.
+    pub(super) fn texts(&self) -> Vec<Text> {
         let settings = &self.settings;
         let mut texts = Vec::new();
         let words = self.words();
         if !can_write(&words) && !is_shaded(Pane::Main, settings) {
-            let words = draw::visible(&words, self.letter, 60);
-            let place = Rect::new(WORDS.x, WORDS.y - 3, WORDS.width, WORDS.height + 6);
-            texts.push(self.text(Pane::Main, place, words, self.skin.text_color()));
+            texts.push(Text {
+                pane: Pane::Main,
+                place: Rect::new(WORDS.x, WORDS.y - 3, WORDS.width, WORDS.height + 6),
+                words: draw::visible(&words, self.letter, 60),
+                color: self.skin.text_color(),
+                is_time: false,
+            });
         }
         if !settings.has_list || is_shaded(Pane::List, settings) {
             return texts;
@@ -654,16 +645,46 @@ impl Player {
             };
             let time = entry.song.seconds.map(draw::clock).unwrap_or_default();
             let mark = if entry.has_failed { "✗ " } else { "" };
-            let words = format!("{mark}{}. {}", row + 1, entry.song.name());
             let place = controls::row(settings, index);
             // The columns of the time have the same width in all rows.
             let wide = if time.len() > 5 { 34 } else { 24 };
-            let name = Rect::new(place.x + 2, place.y, place.width - wide - 4, place.height);
-            texts.push(self.text(Pane::List, name, words, color).text_ellipsis());
-            let time_place = Rect::new(place.right() - wide - 2, place.y, wide, place.height);
-            texts.push(self.text(Pane::List, time_place, time, color).text_right());
+            texts.push(Text {
+                pane: Pane::List,
+                place: Rect::new(place.x + 2, place.y, place.width - wide - 4, place.height),
+                words: format!("{mark}{}. {}", row + 1, entry.song.name()),
+                color,
+                is_time: false,
+            });
+            texts.push(Text {
+                pane: Pane::List,
+                place: Rect::new(place.right() - wide - 2, place.y, wide, place.height),
+                words: time,
+                color,
+                is_time: true,
+            });
         }
         texts
+    }
+
+    fn write(&self, text: Text) -> gpui::Div {
+        let area = self.area(text.pane, text.place);
+        let zoom = controls::zoom(&self.settings);
+        div()
+            .debug_selector(|| text.words.clone())
+            .absolute()
+            .left(area.left())
+            .top(area.top())
+            .w(area.size.width)
+            .h(area.size.height)
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .font_family(SharedString::from(self.skin.list.font.clone()))
+            .text_size(px(9. * zoom))
+            .line_height(area.size.height)
+            .text_color(hsla(text.color))
+            .when(!text.is_time, Styled::text_ellipsis)
+            .when(text.is_time, Styled::text_right)
+            .child(text.words)
     }
 
     /// What screen readers and the Tab key find at the place of a control.
@@ -704,42 +725,22 @@ impl Player {
                         .unwrap_or_default(),
                 )
                 .children(self.accessible_rows(cx)),
+            // The pointer never gets here, not even the one that a screen reader moves. This is for
+            // the keyboard.
             Control::Button(act) => {
                 let act = act.clone();
-                let element = element.on_click(cx.listener({
-                    let act = act.clone();
-                    move |this, event, window, cx| {
-                        // The pointer is handled for all windows at once.
-                        if matches!(event, ClickEvent::Keyboard(_)) {
-                            this.use_control(pane, place, act.clone(), window, cx);
-                        }
-                    }
-                }));
-                let entity = cx.entity();
-                element.on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                    entity.update(cx, |this, cx| {
-                        this.use_control(pane, place, act.clone(), window, cx)
-                    });
-                })
+                element.on_click(cx.listener(move |this, _, window, cx| {
+                    this.use_control(pane, place, act.clone(), window, cx);
+                }))
             }
             Control::Drawer(drawer) => {
                 let drawer = *drawer;
-                let element =
-                    element
-                        .aria_expanded(self.open == Some(drawer))
-                        .on_click(cx.listener(move |this, event, _, cx| {
-                            if matches!(event, ClickEvent::Keyboard(_)) {
-                                this.open = (this.open != Some(drawer)).then_some(drawer);
-                                cx.notify();
-                            }
-                        }));
-                let entity = cx.entity();
-                element.on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
-                    entity.update(cx, |this, cx| {
+                element
+                    .aria_expanded(self.open == Some(drawer))
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         this.open = (this.open != Some(drawer)).then_some(drawer);
                         cx.notify();
-                    });
-                })
+                    }))
             }
             Control::Title | Control::Resize => element,
         })
@@ -773,22 +774,16 @@ impl Player {
         } else {
             value
         };
-        let step = |step: i32| {
-            let entity = cx.entity();
-            move |_: Option<&gpui::accesskit::ActionData>, _: &mut Window, cx: &mut gpui::App| {
-                entity.update(cx, |this, cx| {
-                    this.adjust(slider, step);
-                    cx.notify();
-                });
-            }
-        };
+        let step = |action| (action, step_with(cx.entity(), slider, action));
+        let (up, more) = step(AccessibleAction::Increment);
+        let (down, less) = step(AccessibleAction::Decrement);
         element
             .aria_value(self.say_value(slider))
             .aria_numeric_value((value * 100.).round())
             .aria_min_numeric_value(0.)
             .aria_max_numeric_value(100.)
-            .on_a11y_action(AccessibleAction::Increment, step(1))
-            .on_a11y_action(AccessibleAction::Decrement, step(-1))
+            .on_a11y_action(up, more)
+            .on_a11y_action(down, less)
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
                 let step = match event.keystroke.key.as_str() {
                     "up" | "right" => 1,
@@ -807,8 +802,6 @@ impl Player {
         let rows = entries
             .take(controls::row_count(&self.settings))
             .map(|(row, entry)| {
-                let entity = cx.entity();
-                let id = entry.id;
                 div()
                     .id(row)
                     .role(Role::ListBoxOption)
@@ -816,14 +809,41 @@ impl Player {
                     .aria_selected(entry.is_selected)
                     .aria_position_in_set(row + 1)
                     .aria_size_of_set(count)
-                    .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
-                        entity.update(cx, |this, cx| {
-                            this.play(id);
-                            cx.notify();
-                        });
-                    })
+                    .on_a11y_action(AccessibleAction::Click, play_with(cx.entity(), entry.id))
             });
         rows.collect()
+    }
+}
+
+/// Moves a slider for a screen reader.
+pub(super) fn step_with(
+    player: Entity<Player>,
+    slider: Slider,
+    action: AccessibleAction,
+) -> impl Fn(Option<&ActionData>, &mut Window, &mut App) {
+    let step = if action == AccessibleAction::Increment {
+        1
+    } else {
+        -1
+    };
+    move |_, _, cx| {
+        player.update(cx, |player, cx| {
+            player.adjust(slider, step);
+            cx.notify();
+        });
+    }
+}
+
+/// Plays a song of the playlist for a screen reader.
+pub(super) fn play_with(
+    player: Entity<Player>,
+    id: u64,
+) -> impl Fn(Option<&ActionData>, &mut Window, &mut App) {
+    move |_, _, cx| {
+        player.update(cx, |player, cx| {
+            player.play(id);
+            cx.notify();
+        });
     }
 }
 
@@ -841,7 +861,7 @@ pub fn key_name(key: &Keystroke) -> String {
 }
 
 /// The keys that mean something only in one window.
-fn act_in(pane: Pane, name: &str) -> Option<Act> {
+pub(super) fn act_in(pane: Pane, name: &str) -> Option<Act> {
     Some(match (pane, name) {
         (Pane::List, "enter") => Act::PlaySelected,
         (Pane::List, "delete") => Act::RemoveSelected,
@@ -854,7 +874,7 @@ fn act_in(pane: Pane, name: &str) -> Option<Act> {
 }
 
 /// The keys of Winamp.
-fn act(name: &str, active: Pane) -> Option<Act> {
+pub(super) fn act(name: &str, active: Pane) -> Option<Act> {
     Some(match name {
         "z" | "4" => Act::Previous,
         "x" | "5" => Act::Play,
@@ -909,14 +929,7 @@ impl Render for Player {
         // The open buttons of the playlist are over the text.
         let drawer = self.open.map(|open| {
             let size = controls::size(Pane::List, &self.settings);
-            let (first, last) = (open.button(0, size), open.place(size));
-            let whole = Rect::new(
-                first.x - 3,
-                first.y,
-                first.width + 3,
-                last.bottom() - first.y,
-            );
-            self.area(Pane::List, whole)
+            self.area(Pane::List, open.whole(size))
         });
         let above = images.last().cloned().zip(drawer);
         let entity = cx.entity();
@@ -968,14 +981,14 @@ impl Render for Player {
                 }
             }))
             .child(pictures.absolute().size_full())
-            .children(self.texts())
+            .children(self.texts().into_iter().map(|text| self.write(text)))
             .child(over.absolute().size_full())
             .children(accessible)
     }
 }
 
 /// Listens to the pointer everywhere, because a slider goes on outside of its window.
-fn listen(entity: &gpui::Entity<Player>, window: &mut Window) {
+fn listen(entity: &Entity<Player>, window: &mut Window) {
     let player = entity.clone();
     window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
         if phase.capture() {

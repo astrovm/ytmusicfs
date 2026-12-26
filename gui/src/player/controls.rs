@@ -208,6 +208,18 @@ impl Drawer {
         Rect::new(place.x, place.y - above * 18, 22, 18)
     }
 
+    /// Where all its buttons are together, with the line on their left.
+    #[must_use]
+    pub const fn whole(self, size: (i32, i32)) -> Rect {
+        let (first, last) = (self.button(0, size), self.place(size));
+        Rect::new(
+            first.x - 3,
+            first.y,
+            first.width + 3,
+            last.bottom() - first.y,
+        )
+    }
+
     const fn name(self) -> &'static str {
         match self {
             Self::Add => "Add",

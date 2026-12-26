@@ -3,10 +3,10 @@
 use std::path::PathBuf;
 
 use gpui::{
-    App, AppContext as _, AsyncApp, Bounds, Context, Pixels, Point, Role, ScrollHandle,
-    SharedString, Task, Toggled, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowHandle, WindowKind, WindowOptions, div, point, popup, prelude::*, px,
-    size,
+    AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Context, Pixels, Point, Role,
+    ScrollHandle, SharedString, Size, Task, Toggled, WeakEntity, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowHandle, WindowKind,
+    WindowOptions, div, point, popup, prelude::*, px, size,
 };
 
 use super::Player;
@@ -175,6 +175,22 @@ pub fn close(window: WindowHandle<View>, cx: &mut App) {
     let _gone = window.update(cx, |_, window, _| window.remove_window());
 }
 
+/// The size of a menu with this many items, and its corner below a place on the screen. The corner
+/// is for X11, which leaves it to the program.
+fn area(
+    count: usize,
+    place: Bounds<Pixels>,
+    screen: Option<Bounds<Pixels>>,
+) -> (Size<Pixels>, Point<Pixels>) {
+    let wanted = size(px(WIDTH), px(count as f32 * ROW + 2. * EDGE));
+    let corner = place.bottom_left();
+    screen.map_or((wanted, corner), |screen| {
+        let wanted = wanted.min(&size(wanted.width, screen.size.height * 0.9));
+        let last = screen.bottom_right() - point(wanted.width, wanted.height);
+        (wanted, corner.min(&last).max(&screen.origin))
+    })
+}
+
 impl Open {
     /// Opens a small window at the place of the menu.
     pub fn show(
@@ -183,13 +199,13 @@ impl Open {
         parent: &Window,
         cx: &App,
     ) -> Task<anyhow::Result<WindowHandle<View>>> {
-        let Some(owner) = parent.window_handle().downcast() else {
-            return Task::ready(Err(anyhow::anyhow!("it does not belong to the player")));
-        };
-        let height = self.items.len() as f32 * ROW + 2. * EDGE;
+        let owner = parent.window_handle();
         let screen = parent.display(cx).map(|display| display.bounds());
-        let most = screen.map_or(px(height), |screen| screen.size.height * 0.9);
-        let wanted = size(px(WIDTH), px(height).min(most));
+        let (wanted, corner) = area(
+            self.items.len(),
+            self.place + parent.bounds().origin,
+            screen,
+        );
         let options = move |kind, corner| WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(corner, wanted))),
             kind,
@@ -203,7 +219,7 @@ impl Open {
             ..WindowOptions::default()
         };
         let anchored = WindowKind::AnchoredPopup(popup::PopupOptions {
-            parent: owner.into(),
+            parent: owner,
             anchor_rect: self.place,
             anchor: popup::PopupAnchor::BottomLeft,
             gravity: popup::PopupGravity::BottomRight,
@@ -213,12 +229,6 @@ impl Open {
             offset: Point::default(),
             // The keyboard stays with the player, which passes on what it says.
             grab: false,
-        });
-        // X11 leaves the place to the program.
-        let corner = parent.bounds().origin + self.place.bottom_left();
-        let corner = screen.map_or(corner, |screen| {
-            let last = screen.bottom_right() - point(wanted.width, wanted.height);
-            corner.min(&last).max(&screen.origin)
         });
         let view = View {
             player: player.clone(),
@@ -261,7 +271,7 @@ impl Open {
 #[derive(Clone)]
 pub struct View {
     player: WeakEntity<Player>,
-    window: WindowHandle<Player>,
+    window: AnyWindowHandle,
     scroll: ScrollHandle,
 }
 
@@ -274,7 +284,7 @@ impl Render for View {
         });
         let (items, chosen) = open.ok().flatten().unwrap_or_default();
         let rows = items.into_iter().enumerate().map(|(index, item)| {
-            let hovered = self.player.clone();
+            let (player, hovered) = (self.player.clone(), self.player.clone());
             let picked = self.window;
             let act = item.act.clone();
             div()
@@ -309,8 +319,9 @@ impl Render for View {
                     let _closed = hovered.update(cx, |player, cx| player.point_at_item(row, cx));
                 })
                 .on_click(move |_, _, cx| {
-                    let _closed = picked.update(cx, |player, window, cx| {
-                        player.pick(act.clone(), window, cx);
+                    let player = player.clone();
+                    let _closed = picked.update(cx, |_, window, cx| {
+                        player.update(cx, |player, cx| player.pick(act.clone(), window, cx))
                     });
                 })
         });
@@ -329,5 +340,138 @@ impl Render for View {
             .bg(theme.card)
             .text_color(theme.text)
             .children(rows)
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::super::tests::{Stage, nodes, settings};
+    use super::*;
+    use crate::sound::equalizer::Sliders;
+    use gpui::{Modifiers, TestAppContext};
+
+    fn names(menu: Menu, settings: &Settings, song: Option<&str>) -> Vec<String> {
+        let skins = [Found {
+            name: "Red".into(),
+            path: "/skins/Red".into(),
+        }];
+        let items = items(menu, settings, &skins, song).into_iter();
+        items.map(|item| item.name.to_string()).collect()
+    }
+
+    #[test]
+    fn menus_have_what_belongs_to_them() {
+        let settings = Settings::default();
+        for (menu, first, count) in [
+            (Menu::Main, "Play music…", 11),
+            (Menu::Playback, "Previous song", 9),
+            (Menu::Options, "Settings and mount…", 8),
+            (Menu::Pictures, "Spectrum", 11),
+            (Menu::Remove, "Remove repeated songs", 2),
+            (Menu::Sort, "Sort by title", 5),
+            (Menu::Misc, "Jump to a song…", 4),
+            (Menu::Song, "Play", 5),
+        ] {
+            let names = names(menu, &settings, None);
+            assert_eq!((names[0].as_str(), names.len()), (first, count));
+        }
+        let skins = names(Menu::Skins, &settings, None);
+        let usual = ["Open a skin file…", "Find skins on the web", "YTMusicFS"];
+        assert_eq!(skins, [&usual[..], &["Red"]].concat());
+    }
+
+    #[test]
+    fn presets_come_from_the_song_the_user_and_the_program() {
+        let mut settings = Settings::default();
+        let usual: Vec<_> = equalizer::presets().map(|preset| preset.0).collect();
+        let expect = |settings: &Settings, song, before: &[&str], after: &[&str]| {
+            let all = [&["Save as a preset…"], before, &usual, after].concat();
+            assert_eq!(names(Menu::Presets, settings, song), all);
+        };
+        expect(&settings, None, &[], &[]);
+        expect(&settings, Some("a"), &["Save for this song"], &[]);
+        let sliders = Sliders::default();
+        settings.songs_presets.insert("a".into(), sliders);
+        settings.presets.insert("Mine".into(), sliders);
+        let mine = ["Delete “Mine”"];
+        let both = ["Save for this song", "Forget for this song", "Mine"];
+        expect(&settings, Some("a"), &both, &mine);
+        expect(&settings, Some("b"), &["Save for this song", "Mine"], &mine);
+    }
+
+    #[test]
+    fn a_menu_stays_on_the_screen() {
+        let screen = Bounds::new(point(px(100.), px(0.)), size(px(1000.), px(600.)));
+        let place = |x: f32, y: f32| Bounds::new(point(px(x), px(y)), size(px(9.), px(9.)));
+        let two = size(px(340.), px(112.));
+        for (x, y, corner) in [
+            (200., 50., (200., 59.)),
+            (1000., 550., (760., 488.)),
+            (0., -90., (100., 0.)),
+        ] {
+            let corner = point(px(corner.0), px(corner.1));
+            assert_eq!(area(2, place(x, y), Some(screen)), (two, corner));
+        }
+        // A long one scrolls.
+        let (long, corner) = area(20, place(200., 50.), Some(screen));
+        assert_eq!((long.height, corner.y), (px(540.), px(59.)));
+        let usual = (size(px(340.), px(976.)), point(px(200.), px(59.)));
+        assert_eq!(area(20, place(200., 50.), None), usual);
+    }
+
+    #[gpui::test]
+    fn a_menu_shows_its_state(cx: &TestAppContext) {
+        let mut stage = Stage::new(&settings(""), cx);
+        stage.keys("alt-f");
+        let menu = stage.other();
+        menu.simulate_accessibility_activation();
+        let mut toggled = |name: &str| nodes(menu, name)[0]["toggled"].clone();
+        assert_eq!(toggled("Playlist"), "True");
+        assert!(toggled("Close").is_null());
+        stage.perform(Act::Show(Pane::List));
+        // An open menu does not change.
+        assert_eq!(toggled("Playlist"), "True");
+        stage.keys("escape alt-f");
+        let menu = stage.other();
+        menu.simulate_accessibility_activation();
+        assert_eq!(nodes(menu, "Playlist")[0]["toggled"], "False");
+        assert_eq!(nodes(menu, "Playlist")[0]["role"], "MenuItem");
+    }
+
+    #[gpui::test]
+    fn the_keyboard_scrolls_a_long_menu(cx: &TestAppContext) {
+        let mut before = settings("");
+        for name in ('a'..='z').map(String::from) {
+            before.presets.insert(name, Sliders::default());
+        }
+        let mut stage = Stage::new(&before, cx);
+        stage.keys("ctrl-tab s up");
+        let last = "Delete “z”";
+        let menu = stage.other();
+        let height = menu.update(|window, _| window.viewport_size().height);
+        let item = menu.debug_bounds(last).unwrap();
+        assert!(item.bottom() <= height, "{item:?} {height:?}");
+        stage.keys("down");
+        let first = menu.debug_bounds("Save as a preset…").unwrap();
+        assert!(first.top() >= px(0.) && menu.debug_bounds(last).unwrap().top() > height);
+    }
+
+    #[gpui::test]
+    fn a_menu_can_be_closed_by_the_desktop(cx: &TestAppContext) {
+        let mut stage = Stage::new(&settings(""), cx);
+        stage.keys("alt-f");
+        let menu = stage.other();
+        let item = menu.debug_bounds("Close").unwrap();
+        menu.update(|window, _| window.remove_window());
+        stage.keys("down escape");
+        assert_eq!(stage.others().len(), 0);
+
+        // The player is gone, but its menu is still there.
+        stage.keys("alt-f");
+        let menu = stage.other();
+        stage.cx.update(|window, _| window.remove_window());
+        menu.simulate_mouse_move(item.center(), None, Modifiers::none());
+        menu.simulate_click(item.center(), Modifiers::none());
     }
 }

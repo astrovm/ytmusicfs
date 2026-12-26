@@ -4,9 +4,9 @@ use std::ops::Range;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, EntityInputHandler,
-    FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
-    Point, Role, ShapedLine, SharedString, TextRun, UTF16Selection, UnderlineStyle, Window, canvas,
-    div, fill, point, prelude::*, px, rems, size,
+    FocusHandle, Focusable, Font, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    Pixels, Point, Role, ShapedLine, SharedString, TextRun, UTF16Selection, UnderlineStyle, Window,
+    canvas, div, fill, point, prelude::*, px, rems, size,
 };
 
 use crate::theme::Theme;
@@ -33,7 +33,7 @@ impl Field {
             start: 0,
             end: 0,
             marked: None,
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             line: None,
         }
     }
@@ -169,9 +169,8 @@ impl Field {
         self.to_utf16(range.start)..self.to_utf16(range.end)
     }
 
-    /// Prepares the line for drawing.
-    fn shape(&self, theme: Theme, window: &Window) -> ShapedLine {
-        let style = window.text_style();
+    /// The visible words, and what their parts look like.
+    fn parts(&self, theme: Theme, font: &Font) -> (SharedString, Vec<TextRun>) {
         let is_empty = self.text.is_empty();
         let text = if is_empty {
             self.name.clone()
@@ -181,7 +180,7 @@ impl Field {
         let color = if is_empty { theme.muted } else { theme.text };
         let run = |length: usize, is_marked: bool| TextRun {
             len: length,
-            font: style.font(),
+            font: font.clone(),
             color: color.into(),
             background_color: None,
             underline: is_marked.then(|| UnderlineStyle {
@@ -197,7 +196,14 @@ impl Field {
             run(marked.len(), true),
             run(text.len() - marked.end, false),
         ];
-        let runs: Vec<_> = runs.into_iter().filter(|run| run.len > 0).collect();
+        let runs = runs.into_iter().filter(|run| run.len > 0).collect();
+        (text, runs)
+    }
+
+    /// Prepares the line for drawing.
+    fn shape(&self, theme: Theme, window: &Window) -> ShapedLine {
+        let style = window.text_style();
+        let (text, runs) = self.parts(theme, &style.font());
         let size = style.font_size.to_pixels(window.rem_size());
         window.text_system().shape_line(text, size, &runs, None)
     }
@@ -364,7 +370,6 @@ impl Render for Field {
             .aria_label(self.name.clone())
             .aria_value(SharedString::from(self.text.clone()))
             .track_focus(&self.focus)
-            .tab_index(0)
             .flex_1()
             .min_w(rems(12.))
             .h(rems(3.))
@@ -406,5 +411,269 @@ impl Render for Field {
                     .overflow_hidden()
                     .child(line.size_full()),
             )
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
+
+    fn open(cx: &mut TestAppContext) -> (Entity<Field>, &mut VisualTestContext) {
+        let (field, cx) = cx.add_window_view(|window, cx| {
+            let field = Field::new("Words", cx);
+            window.focus(&field.focus, cx);
+            field
+        });
+        cx.simulate_resize(size(px(200.), px(48.)));
+        cx.run_until_parked();
+        (field, cx)
+    }
+
+    /// The text with the selection between brackets, or the cursor as a line.
+    fn shown(field: &Entity<Field>, cx: &VisualTestContext) -> String {
+        field.read_with(cx, |field, _| {
+            let mut text = field.text.clone();
+            if field.start == field.end {
+                text.insert(field.end, '|');
+            } else {
+                let (start, end) = (field.start, field.end);
+                let marks = if start < end { ('[', '>') } else { ('<', ']') };
+                text.insert(start.max(end), marks.1);
+                text.insert(start.min(end), marks.0);
+            }
+            text
+        })
+    }
+
+    #[gpui::test]
+    fn keys_write_and_move(cx: &mut TestAppContext) {
+        let (field, cx) = open(cx);
+        cx.simulate_input("añb cd");
+        assert_eq!(
+            field.read_with(cx, |field, _| field.text().to_owned()),
+            "añb cd"
+        );
+        for (keys, expected) in [
+            ("left", "añb c|d"),
+            ("backspace", "añb |d"),
+            ("home", "|añb d"),
+            ("left", "|añb d"),
+            ("backspace", "|añb d"),
+            ("right right", "añ|b d"),
+            ("backspace", "a|b d"),
+            ("delete", "a| d"),
+            ("end", "a d|"),
+            ("delete", "a d|"),
+            ("right", "a d|"),
+            ("shift-left shift-left", "a< d]"),
+            ("shift-right", "a <d]"),
+            ("left", "a |d"),
+            ("shift-end", "a [d>"),
+            ("right", "a d|"),
+            ("shift-home", "<a d]"),
+            ("right", "a d|"),
+            ("ctrl-a", "[a d>"),
+            ("left", "|a d"),
+            ("shift-end x", "x|"),
+            ("up", "x|"),
+        ] {
+            cx.simulate_keystrokes(keys);
+            assert_eq!(shown(&field, cx), expected, "{keys}");
+        }
+    }
+
+    #[gpui::test]
+    fn control_moves_by_words(cx: &mut TestAppContext) {
+        let (field, cx) = open(cx);
+        cx.simulate_input("one  two three");
+        for (keys, expected) in [
+            ("ctrl-left", "one  two |three"),
+            ("ctrl-left", "one  |two three"),
+            ("ctrl-left", "|one  two three"),
+            ("ctrl-left", "|one  two three"),
+            ("ctrl-right", "one|  two three"),
+            ("ctrl-right", "one  two| three"),
+            ("ctrl-right", "one  two three|"),
+            ("ctrl-right", "one  two three|"),
+            ("ctrl-backspace", "one  two |"),
+            ("home ctrl-delete", "|  two "),
+        ] {
+            cx.simulate_keystrokes(keys);
+            assert_eq!(shown(&field, cx), expected, "{keys}");
+        }
+    }
+
+    #[gpui::test]
+    fn the_clipboard_works(cx: &mut TestAppContext) {
+        let (field, cx) = open(cx);
+        cx.simulate_input("one two");
+        let copied = |cx: &VisualTestContext| {
+            let item = cx.read_from_clipboard();
+            item.and_then(|item| item.text())
+        };
+        cx.simulate_keystrokes("ctrl-c");
+        assert_eq!(copied(cx), None);
+        cx.simulate_keystrokes("ctrl-shift-left ctrl-c");
+        assert_eq!(copied(cx).as_deref(), Some("two"));
+        assert_eq!(shown(&field, cx), "one <two]");
+        cx.simulate_keystrokes("ctrl-x");
+        assert_eq!(shown(&field, cx), "one |");
+        cx.write_to_clipboard(ClipboardItem::new_string(" a\nb\r\nc\n".into()));
+        cx.simulate_keystrokes("ctrl-v");
+        assert_eq!(shown(&field, cx), "one a b  c|");
+        // Without Control, these are letters.
+        cx.simulate_input("acxv");
+        assert_eq!(shown(&field, cx), "one a b  cacxv|");
+    }
+
+    #[gpui::test]
+    fn the_pointer_moves_the_cursor(cx: &mut TestAppContext) {
+        let (field, cx) = open(cx);
+        cx.simulate_input("one two three");
+        let place = |cx: &VisualTestContext, index| {
+            field.read_with(cx, |field, _| {
+                let (line, bounds) = field.line.as_ref().unwrap();
+                point(bounds.left() + line.x_for_index(index), bounds.center().y)
+            })
+        };
+        let left = Some(MouseButton::Left);
+        let start = place(cx, 4);
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        assert_eq!(shown(&field, cx), "one |two three");
+        cx.simulate_mouse_move(place(cx, 7), left, Modifiers::none());
+        assert_eq!(shown(&field, cx), "one [two> three");
+        cx.simulate_mouse_up(place(cx, 7), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(place(cx, 1), None, Modifiers::none());
+        assert_eq!(shown(&field, cx), "one [two> three");
+        cx.simulate_click(place(cx, 0), Modifiers::shift());
+        assert_eq!(shown(&field, cx), "<one ]two three");
+        cx.simulate_click(point(px(190.), px(24.)), Modifiers::none());
+        assert_eq!(shown(&field, cx), "one two three|");
+    }
+
+    #[gpui::test]
+    fn the_end_of_a_long_text_is_visible(cx: &mut TestAppContext) {
+        let (field, cx) = open(cx);
+        cx.simulate_input("short");
+        let hidden = |cx: &VisualTestContext| {
+            field.read_with(cx, |field, _| {
+                let (line, bounds) = field.line.as_ref().unwrap();
+                let cursor = bounds.left() + line.x_for_index(field.end);
+                (bounds.left(), cursor, bounds.size.width)
+            })
+        };
+        let (left, ..) = hidden(cx);
+        assert!(left > px(0.));
+        cx.simulate_input(&" and long".repeat(9));
+        let (start, cursor, width) = hidden(cx);
+        assert!(start < px(0.));
+        assert_eq!(cursor, left + width - px(2.));
+        cx.simulate_keystrokes("home");
+        assert_eq!(hidden(cx).0, left);
+    }
+
+    #[gpui::test]
+    fn input_methods_change_letters_before_they_are_final(cx: &mut TestAppContext) {
+        let (field, cx) = open(cx);
+        cx.simulate_input("a😀b");
+        let input =
+            |cx: &mut VisualTestContext,
+             change: &mut dyn FnMut(&mut Field, &mut Window, &mut Context<Field>)| {
+                cx.update(|window, cx| field.update(cx, |field, cx| change(field, window, cx)));
+                cx.run_until_parked();
+            };
+        input(cx, &mut |field, window, cx| {
+            // The face counts twice.
+            let mut actual = None;
+            let text = field.text_for_range(1..3, &mut actual, window, cx);
+            assert_eq!((text.as_deref(), actual), (Some("😀"), Some(1..3)));
+            let text = field.text_for_range(2..99, &mut None, window, cx);
+            assert_eq!(text.as_deref(), Some("b"));
+            field.replace_and_mark_text_in_range(None, "にほ", Some(1..2), window, cx);
+        });
+        assert_eq!(shown(&field, cx), "a😀bに[ほ>");
+        input(cx, &mut |field, window, cx| {
+            assert_eq!(field.marked_text_range(window, cx), Some(4..6));
+            let selected = field.selected_text_range(false, window, cx).unwrap();
+            assert_eq!((selected.range, selected.reversed), (5..6, false));
+            // The next letters replace the ones that were not final.
+            field.replace_and_mark_text_in_range(None, "日本", None, window, cx);
+        });
+        assert_eq!(shown(&field, cx), "a😀b日本|");
+        input(cx, &mut |field, window, cx| {
+            field.replace_text_in_range(None, "日本語", window, cx);
+            assert_eq!(field.marked_text_range(window, cx), None);
+            field.replace_text_in_range(Some(0..1), "x", window, cx);
+        });
+        assert_eq!(shown(&field, cx), "x|😀b日本語");
+        input(cx, &mut |field, window, cx| {
+            field.replace_and_mark_text_in_range(None, "y", None, window, cx);
+            field.unmark_text(window, cx);
+            assert_eq!(field.marked_text_range(window, cx), None);
+            field.replace_and_mark_text_in_range(None, "", None, window, cx);
+            assert_eq!(field.marked_text_range(window, cx), None);
+        });
+        cx.simulate_keystrokes("shift-left");
+        input(cx, &mut |field, window, cx| {
+            let selected = field.selected_text_range(false, window, cx).unwrap();
+            assert_eq!((selected.range, selected.reversed), (1..2, true));
+            let (line, bounds) = field.line.clone().unwrap();
+            let place = field.bounds_for_range(1..2, bounds, window, cx).unwrap();
+            assert_eq!(place.left(), bounds.left() + line.x_for_index(1));
+            assert_eq!(place.right(), bounds.left() + line.x_for_index(2));
+            assert_eq!(
+                (place.top(), place.bottom()),
+                (bounds.top(), bounds.bottom())
+            );
+            let index = field.character_index_for_point(place.origin, window, cx);
+            assert_eq!(index, Some(1));
+            field.line = None;
+            assert_eq!(field.bounds_for_range(0..1, bounds, window, cx), None);
+            assert_eq!(
+                field.character_index_for_point(place.origin, window, cx),
+                Some(0)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn it_starts_again(cx: &mut TestAppContext) {
+        let (field, cx) = open(cx);
+        cx.simulate_input("one");
+        field.update(cx, |field, cx| field.reset("Other words", cx));
+        cx.run_until_parked();
+        assert_eq!(shown(&field, cx), "|");
+        field.read_with(cx, |field, _| {
+            let (line, _) = field.line.as_ref().unwrap();
+            assert_eq!(line.text.as_ref(), "Other words");
+        });
+    }
+
+    #[gpui::test]
+    fn letters_that_are_not_final_are_underlined(cx: &mut TestAppContext) {
+        let (field, cx) = open(cx);
+        let parts = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let theme = Theme::of(window.appearance());
+                let field = field.read(cx);
+                let (text, runs) = field.parts(theme, &window.text_style().font());
+                let color = |run: &TextRun| run.color == theme.muted.into();
+                let runs = runs
+                    .iter()
+                    .map(|run| (run.len, run.underline.is_some(), color(run)));
+                (text.to_string(), runs.collect::<Vec<_>>())
+            })
+        };
+        assert_eq!(parts(cx), ("Words".into(), vec![(5, false, true)]));
+        cx.simulate_input("abcd");
+        assert_eq!(parts(cx), ("abcd".into(), vec![(4, false, false)]));
+        field.update(cx, |field, _| field.marked = Some(1..3));
+        let expected = vec![(1, false, false), (2, true, false), (1, false, false)];
+        assert_eq!(parts(cx), ("abcd".into(), expected));
+        // The name is never underlined.
+        field.update(cx, |field, _| field.text.clear());
+        assert_eq!(parts(cx), ("Words".into(), vec![(5, false, true)]));
     }
 }

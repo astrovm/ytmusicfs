@@ -384,6 +384,25 @@ pub mod tests {
             self.answer("status", "cat \"$here/report\"");
         }
 
+        /// Makes `ytmusicfs player` answer with what is in the file `song` and in the files
+        /// `<request>.json` and `<request>.error`. It writes down what it was asked.
+        pub fn set_player(&self) {
+            std::fs::write(self.path("song"), include_bytes!("../tests/tone.m4a")).unwrap();
+            self.answer("player", include_str!("../tests/player.sh"));
+        }
+
+        /// What the player was asked, without the numbers of the requests.
+        pub fn requests(&self) -> Vec<Value> {
+            let requests = std::fs::read_to_string(self.path("requests")).unwrap_or_default();
+            let _missing = std::fs::remove_file(self.path("requests"));
+            let requests = requests.lines().map(|line| {
+                let mut request: Value = serde_json::from_str(line).unwrap();
+                request.as_object_mut().unwrap().remove("id");
+                request
+            });
+            requests.collect()
+        }
+
         pub fn backend(&self) -> Backend {
             Backend::find(&self.path("ytmusicfs-gui"), Path::new("/missing"))
         }
