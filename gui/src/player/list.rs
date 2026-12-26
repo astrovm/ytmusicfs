@@ -466,10 +466,12 @@ mod tests {
         // New songs are shuffled as well.
         let mut list = List::default();
         list.add((0..40).map(|number| song(&number.to_string())));
-        assert_ne!(
-            list.neighbor(true, true, false),
-            list.neighbor(true, false, false)
-        );
+        let mut order = Vec::new();
+        while let Some(next) = list.neighbor(true, true, false) {
+            list.set_current(Some(next));
+            order.push(next);
+        }
+        assert!(order.len() == 40 && !order.is_sorted());
     }
 
     #[test]

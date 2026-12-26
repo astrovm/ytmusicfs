@@ -100,9 +100,10 @@ pub fn visible(words: &str, letter: usize, width: usize) -> String {
     if count <= width {
         return words.to_owned();
     }
-    let around = words.chars().chain(BETWEEN.chars()).cycle();
-    let skipped = letter % (count + BETWEEN.chars().count());
-    around.skip(skipped).take(width).collect()
+    let mut around: Vec<_> = words.chars().chain(BETWEEN.chars()).collect();
+    let gone = letter % around.len();
+    around.rotate_left(gone);
+    around.into_iter().take(width).collect()
 }
 
 impl Scene<'_> {
@@ -925,6 +926,24 @@ mod tests {
             show.scene = look;
             assert_eq!(green(&show), [expected; 3]);
         }
+    }
+
+    #[test]
+    fn the_balance_moves_its_knob_in_a_title() {
+        let mut titles = Canvas::new(275, 82);
+        titles.fill(Rect::new(11, 30, 9, 7), [0, 200, 0, 255]);
+        let mut show = Show {
+            skin: skin_with("eq_ex", titles),
+            ..show()
+        };
+        show.settings.shades = [true; 3];
+        let places = [-100, -50, 0, 50, 100].map(|balance| {
+            show.settings.balance = balance;
+            let equalizer = show.draw_held(Pane::Equalizer, None, None);
+            let is_knob = |x: &i32| equalizer.get(*x, 7) == Some([0, 200, 0, 255]);
+            (0..275).find(is_knob).unwrap()
+        });
+        assert!(places.is_sorted_by(|a, b| a < b), "{places:?}");
     }
 
     #[test]

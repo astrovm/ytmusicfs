@@ -395,6 +395,30 @@ fn the_title_says_what_happens(cx: &TestAppContext) {
 }
 
 #[gpui::test]
+fn a_message_stays_for_its_whole_time(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("tone"), cx);
+    stage.update(|player, _, _| {
+        player.ticks = 0;
+        player.say("Hello");
+        player.ticks = MESSAGE;
+    });
+    stage.tick(1);
+    assert_eq!(stage.words(), "Hello");
+    stage.tick(1);
+    assert_ne!(stage.words(), "Hello");
+}
+
+#[gpui::test]
+fn a_song_without_a_length_has_none(cx: &TestAppContext) {
+    let mut before = settings("tone");
+    before.songs[0].seconds = Some(0);
+    let mut stage = Stage::new(&before, cx);
+    stage.press(Pane::Main, Act::Play);
+    assert!(stage.read(|player| player.list.playing().is_some()));
+    assert_eq!(stage.read(Player::length), None);
+}
+
+#[gpui::test]
 fn a_moving_player_looks_more_often(cx: &TestAppContext) {
     let mut stage = Stage::new(&settings("tone"), cx);
     let wait = |stage: &mut Stage| stage.update(|player, _, cx| player.tick(cx));
@@ -1336,6 +1360,20 @@ fn the_next_song_is_prepared_while_this_one_plays(cx: &TestAppContext) {
 }
 
 #[gpui::test]
+fn the_next_song_is_prepared_after_two_seconds(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("tone mono"), cx);
+    stage.press(Pane::Main, Act::Play);
+    let next = stage.read(|player| player.list.entries()[1].id);
+    for (seconds, expected) in [(1.99, None), (2., Some(next))] {
+        stage.update(|player, _, _| {
+            player.status.seconds = seconds;
+            player.prepare();
+            assert_eq!(player.prepared, expected);
+        });
+    }
+}
+
+#[gpui::test]
 fn a_change_does_not_stop_a_song_that_has_just_started(cx: &TestAppContext) {
     let mut stage = Stage::new(&settings("tone mono"), cx);
     stage.press(Pane::Main, Act::Play);
@@ -1921,6 +1959,11 @@ fn the_playlist_has_drawers(cx: &TestAppContext) {
     assert_eq!(open(&stage), None);
     stage.up();
     assert!(stage.read(|player| player.settings.repeats));
+    stage.click(Pane::List, select);
+    let play = stage.place(Pane::List, &Control::Button(Act::Play));
+    stage.down(Pane::List, play, |_| {});
+    assert_eq!(open(&stage), None);
+    stage.up();
     // A drawer can open a menu.
     stage.click(Pane::List, drawer(&stage, Drawer::Misc));
     stage.press(Pane::List, Act::Menu(Menu::Sort));

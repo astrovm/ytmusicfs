@@ -151,6 +151,13 @@ mod tests {
     }
 
     #[test]
+    fn many_bars_share_the_low_frequencies() {
+        let mut spectrum = Spectrum::default();
+        let bars = spectrum.update(&tone(60., 1.), 44_100, 75);
+        assert!(bars[..5].iter().all(|bar| bar.height > 10.), "{bars:?}");
+    }
+
+    #[test]
     fn quieter_sounds_are_lower() {
         let height = |volume| {
             let mut spectrum = Spectrum::default();

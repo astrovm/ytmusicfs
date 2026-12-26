@@ -505,6 +505,11 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_read_up_to_four_megabytes() {
+        assert_eq!(read(std::io::repeat(1)).unwrap().len(), 4_194_304);
+    }
+
+    #[test]
     fn other_files_are_not_skins() {
         let not_a_skin = "This is not a Winamp skin";
         let folder = write_folder(&[("main.bmp", b"BM nonsense"), ("notes.zip", b"nonsense")]);

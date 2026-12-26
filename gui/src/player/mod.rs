@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AppContext as _, Bounds, ClipboardItem, Context, FocusHandle, PathPromptOptions, Pixels, Size,
-    Task, Window, WindowHandle,
+    AppContext as _, Bounds, ClipboardItem, Context, FocusHandle, PathPromptOptions, Pixels, Point,
+    Size, Task, Window, WindowHandle,
 };
 
 use crate::backend::Backend;
@@ -178,6 +178,8 @@ pub struct Player {
     shown: [Shown; 3],
     /// The size that the window was asked to have.
     size: Size<Pixels>,
+    /// Where the visible windows are in it.
+    places: Vec<(Pane, Bounds<Pixels>)>,
     focus: FocusHandle,
     /// The controls that had the keyboard, or could have had it.
     focuses: Vec<(Key, FocusHandle)>,
@@ -255,6 +257,7 @@ impl Player {
             menus: 0,
             shown: Default::default(),
             size: window.viewport_size(),
+            places: Vec::new(),
             focus,
             focuses: Vec::new(),
             finder: Side::default(),
@@ -286,15 +289,23 @@ impl Player {
         if self.size != whole {
             self.size = whole;
             window.resize(whole);
-            self.accept_pointer(window);
         }
+        self.accept_pointer(window);
     }
 
-    /// Lets the pointer through where there is nothing.
-    fn accept_pointer(&self, window: &mut Window) {
-        let places = controls::places(&self.settings).map(|(_, place)| place);
-        let places: Vec<_> = places.collect();
+    /// Finds out where the pointer does something, and lets it through everywhere else. X11
+    /// does not do the second part.
+    fn accept_pointer(&mut self, window: &mut Window) {
+        self.places = controls::places(&self.settings).collect();
+        let places: Vec<_> = self.places.iter().map(|(_, place)| *place).collect();
         window.set_input_region(Some(&places));
+    }
+
+    /// The window below the pointer.
+    fn pane_at(&self, pointer: Point<Pixels>) -> Option<Pane> {
+        let mut places = self.places.iter();
+        let (pane, _) = places.find(|(_, place)| place.contains(&pointer))?;
+        Some(*pane)
     }
 
     /// Looks what the deck does, and moves the pictures. Returns when to do it again.

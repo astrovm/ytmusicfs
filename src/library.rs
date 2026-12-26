@@ -952,6 +952,28 @@ mod tests {
     }
 
     #[test]
+    fn every_list_has_its_own_age() {
+        let setup = setup();
+        let library = &setup.library;
+        setup
+            .youtube
+            .set_library(&[("PL1", "Mix"), ("PL2", "Two")], &[]);
+        library.refresh_folders().unwrap();
+        for id in ["PL1", "PL2"] {
+            setup.youtube.set_playlist(id, &[ONE]);
+        }
+        library.refresh(&mix()).unwrap();
+        age(&setup.folder, DAY);
+        let two = library.folder("/playlists/Two").unwrap();
+        library.refresh(&two).unwrap();
+        let ages = ["/playlists/Mix", "/playlists/Two"].map(|path| {
+            let (_, _, fetched) = library.saved(path).unwrap();
+            ((unix_now() - fetched) / DAY).round()
+        });
+        assert_eq!(ages, [1., 0.]);
+    }
+
+    #[test]
     fn a_change_keeps_what_another_process_saved() {
         let setup = setup();
         let another = open(&setup.youtube, &setup.folder, PAUSE);

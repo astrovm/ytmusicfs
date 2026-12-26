@@ -135,20 +135,14 @@ impl Player {
         // Otherwise the keyboard would press what the pointer pressed.
         self.focus.focus(window, cx);
         cx.notify();
-        let hit =
-            controls::places(&self.settings).find(|(_, place)| place.contains(&event.position));
-        let Some((pane, _)) = hit else {
+        let Some(pane) = self.pane_at(event.position) else {
             return;
         };
         self.active = pane;
         let spot = self.pixel(pane, event.position);
         let controls = controls(pane, &self.settings, drawer);
-        let found = controls
-            .into_iter()
-            .enumerate()
-            .find(|(_, (_, place))| place.contains(spot));
-        let nothing = (usize::MAX, (Control::Title, Rect::default()));
-        let (index, (control, place)) = found.unwrap_or(nothing);
+        let found = controls.into_iter().find(|(_, place)| place.contains(spot));
+        let (control, place) = found.unwrap_or((Control::Title, Rect::default()));
         let pointer = Bounds::new(event.position, size(px(1.), px(1.)));
         let row = (control == Control::Rows)
             .then(|| self.row_at(spot))
@@ -206,8 +200,8 @@ impl Player {
             }
             Control::Button(_) | Control::Resize => {
                 // The buttons that opened from another one stay until the end.
-                let count = drawer.map_or(0, |drawer| drawer.acts().len());
-                self.open = drawer.filter(|_| index < count);
+                let is_in = |act: &Act| control == Control::Button(act.clone());
+                self.open = drawer.filter(|drawer| drawer.acts().iter().any(is_in));
                 self.held = Some(held);
             }
         }
@@ -270,8 +264,10 @@ impl Player {
             Control::Rows => {
                 let height = controls::row(&self.settings, 0).height;
                 let row = self.first_row as i32 + (spot.1 - place.y).div_euclid(height);
-                while held.before.1 != row && self.list.shift(row > held.before.1) {
-                    held.before.1 += (row - held.before.1).signum();
+                while let step @ (-1 | 1) = (row - held.before.1).signum()
+                    && self.list.shift(step == 1)
+                {
+                    held.before.1 += step;
                     held.has_moved = true;
                 }
             }
@@ -303,9 +299,7 @@ impl Player {
     }
 
     fn wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let hit =
-            controls::places(&self.settings).find(|(_, place)| place.contains(&event.position));
-        let Some((pane, _)) = hit else {
+        let Some(pane) = self.pane_at(event.position) else {
             return;
         };
         // A touchpad sends many small movements.
@@ -365,7 +359,7 @@ impl Player {
             Slider::Volume => format!("Volume: {}%", self.settings.volume),
             Slider::Balance => match self.settings.balance {
                 0 => "Balance: center".into(),
-                left if left < 0 => format!("Balance: {}% left", -left),
+                left @ ..=-1 => format!("Balance: {}% left", -left),
                 right => format!("Balance: {right}% right"),
             },
             Slider::Band(index) => {

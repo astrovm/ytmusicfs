@@ -333,6 +333,9 @@ fn a_person_plays_music() {
     assert_eq!(window.wait().unwrap().code(), Some(0));
     let saved = fs::read_to_string(user.path(".config/ytmusicfs/player.json")).unwrap();
     assert!(saved.contains(r#""title": "One""#), "{saved}");
+    // One click on a title only moves the window.
+    let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(saved["shades"], serde_json::json!([false, false, false]));
 
     // The other window can end the program too.
     let mut window = user.open_and_wait(&screen);
