@@ -5,7 +5,7 @@
 - **The player** looks and works like Winamp 2, with its skins. It plays directly from YouTube Music.
 - **The folder** is a FUSE filesystem with your library, so any other audio player can play it too.
 
-![Audacious with Winamp skin](https://github.com/user-attachments/assets/f148ef9e-90b1-4eca-86fd-02973209ff88)
+![The player with its equalizer and playlist](https://github.com/user-attachments/assets/11a52f8a-a6e4-43ba-92f3-0109e8d57db8)
 
 A command for the terminal does everything except the player.
 
@@ -199,6 +199,10 @@ mpv ~/Music/ytmusic/liked_songs/Artist\ -\ Song.m4a
 | `/liked_songs/` | Your liked songs |
 | `/albums/` | Albums in your library |
 | `/.ytmusicfs/status.json` | Lightweight mount status for debugging, including current refresh state |
+
+For example Audacious, here with a Winamp skin:
+
+![Audacious plays from the folder](https://github.com/user-attachments/assets/f148ef9e-90b1-4eca-86fd-02973209ff88)
 
 ### Unmount
 
