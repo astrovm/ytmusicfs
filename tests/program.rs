@@ -176,6 +176,15 @@ fn the_installed_program_works() {
     assert_eq!(code, Some(0));
     assert!(status.contains("Active mount: none"));
     assert_eq!(run(&["nonsense"], home.path()), (Some(2), String::new()));
+    // A warning must not end up in what another program reads.
+    let config = home.path().join(".config/ytmusicfs/config.json");
+    fs::write(&config, "{").unwrap();
+    let (_, text) = run(&["config", "show"], home.path());
+    assert!(text.contains("WARNING - Ignoring invalid config file"));
+    let (code, report) = run(&["status", "--json"], home.path());
+    assert_eq!(code, Some(0));
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["version"], env!("CARGO_PKG_VERSION"));
     let mut command = Command::new(env!("CARGO_BIN_EXE_ytmusicfs"));
     let output = command.arg("status").env("HOME", "").output().unwrap();
     assert_eq!(output.status.code(), Some(1));

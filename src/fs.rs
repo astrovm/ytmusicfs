@@ -20,6 +20,7 @@ use crate::stats::{Operation, Stats};
 use crate::store::Store;
 use crate::streams::Streams;
 use crate::tasks::{Pool, Tasks};
+use crate::tools::Tools;
 use crate::util::{is_within, lock, unix_now};
 use crate::ytdlp::YtDlp;
 
@@ -57,6 +58,9 @@ pub struct Timing {
     /// How long the kernel may remember names and attributes, and names that do not exist.
     pub kernel_memory: Duration,
     pub kernel_missing_memory: Duration,
+    /// Between looking whether our copy of `yt-dlp` is old, and when it is.
+    pub tools_poll: Duration,
+    pub tools_age: Duration,
 }
 
 impl Default for Timing {
@@ -75,6 +79,8 @@ impl Default for Timing {
             shutdown: Duration::from_secs(10),
             kernel_memory: Duration::from_secs(5),
             kernel_missing_memory: Duration::from_secs(1),
+            tools_poll: Duration::from_secs(60 * 60),
+            tools_age: Duration::from_secs(24 * 60 * 60),
         }
     }
 }
@@ -86,6 +92,7 @@ pub struct Settings {
     pub browser: String,
     pub origin: String,
     pub ytdlp: PathBuf,
+    pub tools: Tools,
     pub timing: Timing,
 }
 
@@ -184,7 +191,8 @@ impl Core {
         let store = Arc::new(store);
         let tasks = Arc::new(Tasks::default());
         let stats = Arc::new(Stats::default());
-        let ytdlp = Arc::new(YtDlp::new(settings.ytdlp.clone(), &settings.browser)?);
+        let ytdlp = YtDlp::new(settings.ytdlp.clone(), &settings.browser)?;
+        let ytdlp = Arc::new(ytdlp.with_path(settings.tools.path()));
         let api = Api::new(&settings.origin, Arc::clone(&ytdlp), timing.retry_delay);
         let api = Arc::new(api);
         let library = Arc::new(Library::new(
@@ -266,6 +274,28 @@ impl Core {
                 }
             }
         });
+        // Whoever installed another `yt-dlp` also updates it.
+        if self.settings.ytdlp.starts_with(&self.settings.tools.folder) {
+            let core = Arc::clone(self);
+            self.tasks
+                .spawn(Pool::Service, move || core.keep_tools_new());
+        }
+    }
+
+    /// YouTube changes often, and an old `yt-dlp` stops working.
+    fn keep_tools_new(&self) {
+        let tools = &self.settings.tools;
+        loop {
+            if tools.is_outdated(self.timing().tools_age) {
+                let wanted = || !self.tasks.stopping();
+                if let Err(error) = tools.update(&wanted, &mut |line| info!("{line}")) {
+                    warn!("{error:#}");
+                }
+            }
+            if !self.tasks.sleep(self.timing().tools_poll) {
+                return;
+            }
+        }
     }
 
     /// Ends the background work and deletes the browser's cookies.
@@ -765,6 +795,7 @@ pub mod tests {
     use crate::library::LIKED_SONGS;
     use crate::logging::tests::logged;
     use crate::store::tests::{DAY, age};
+    use crate::tools;
     use fake_youtube::{Answer, YouTube, audio, eventually, search};
     use tempfile::TempDir;
 
@@ -789,6 +820,8 @@ pub mod tests {
             shutdown: LONG,
             kernel_memory: Duration::ZERO,
             kernel_missing_memory: LONG,
+            tools_poll: Duration::from_millis(5),
+            tools_age: NEVER,
         }
     }
 
@@ -811,6 +844,7 @@ pub mod tests {
             browser: "brave".into(),
             origin: youtube.origin.clone(),
             ytdlp: youtube.ytdlp(),
+            tools: Tools::new(folder.path(), &youtube.origin),
             timing,
         })
         .unwrap()
@@ -1024,6 +1058,49 @@ pub mod tests {
         assert_eq!(estimated_size(&track(Some(1))), MIN_ESTIMATE);
         assert_eq!(estimated_size(&track(Some(200))), 200 * 34 * 1024);
         assert_eq!(estimated_size(&track(Some(u64::MAX))), u64::MAX);
+    }
+
+    #[test]
+    fn a_mount_updates_our_copy_of_yt_dlp_only() {
+        let youtube = YouTube::new();
+        tools::tests::publish_both(&youtube);
+        let folder = tempfile::tempdir().unwrap();
+        let ours = Tools::new(folder.path(), &youtube.origin).folder;
+        // The user's own one.
+        let core = open(&youtube, &folder, quick());
+        core.start(false);
+        assert!(core.tasks.sleep(Duration::from_millis(50)));
+        core.stop();
+        assert!(!ours.exists());
+
+        let start = || {
+            let core = Core::new(Settings {
+                ytdlp: ours.join("yt-dlp"),
+                ..open(&youtube, &folder, quick()).settings.clone()
+            });
+            let core = core.unwrap();
+            core.start(false);
+            core
+        };
+        let core = start();
+        eventually("the update", || ours.join("checked").exists());
+        core.stop();
+        assert!(ours.join("yt-dlp").exists() && ours.join("deno").exists());
+        // It is new, so nobody asks again.
+        let list = "/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
+        assert_eq!(youtube.requests(list).len(), 1);
+        let core = start();
+        assert!(core.tasks.sleep(Duration::from_millis(50)));
+        core.stop();
+        assert_eq!(youtube.requests(list).len(), 1);
+
+        // Without a network it tries again later.
+        std::fs::remove_file(ours.join("checked")).unwrap();
+        youtube.set_answers(list, Vec::new());
+        let core = start();
+        eventually("another try", || youtube.requests(list).len() > 2);
+        core.stop();
+        assert!(!ours.join("checked").exists());
     }
 
     #[test]
