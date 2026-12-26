@@ -22,6 +22,9 @@ const MAX_KEY_LENGTH: usize = 200;
 /// The time of this row is when all others were deleted.
 const CLEARED: &str = "cleared";
 
+const SET: &str = "INSERT OR REPLACE INTO cache_entries (key, entry) VALUES (?1, ?2)";
+const DELETE: &str = "DELETE FROM cache_entries WHERE key = ?1";
+
 /// Rows the Python version derived from others. It rebuilds them when they are missing, but
 /// would trust them after this version changed what they describe. It also saved sizes by file
 /// name, which can come to mean another track; this version saves them by video ID.
@@ -128,11 +131,23 @@ impl Store {
     }
 
     pub fn set_owned(&self, key: &str, value: impl Serialize, owner: Option<&str>) -> bool {
-        let written = entry(key, value, owner).and_then(|entry| {
-            lock(&self.connection).execute(
-                "INSERT OR REPLACE INTO cache_entries (key, entry) VALUES (?1, ?2)",
-                [short_key(key), entry],
-            )
+        let written = entry(key, value, owner)
+            .and_then(|entry| lock(&self.connection).execute(SET, [short_key(key), entry]));
+        let is_written = written.is_ok();
+        or_warn(written, "write");
+        is_written
+    }
+
+    /// Saves a value and deletes others at the same time, and returns whether that worked.
+    pub fn replace(&self, key: &str, value: impl Serialize, others: &[String]) -> bool {
+        let mut connection = lock(&self.connection);
+        let written = entry(key, value, None).and_then(|entry| {
+            let change = connection.transaction()?;
+            for other in others {
+                change.execute(DELETE, [short_key(other)])?;
+            }
+            change.execute(SET, [short_key(key), entry])?;
+            change.commit()
         });
         let is_written = written.is_ok();
         or_warn(written, "write");
@@ -152,8 +167,7 @@ impl Store {
     }
 
     pub fn delete(&self, key: &str) {
-        let deleted = lock(&self.connection)
-            .execute("DELETE FROM cache_entries WHERE key = ?1", [short_key(key)]);
+        let deleted = lock(&self.connection).execute(DELETE, [short_key(key)]);
         or_warn(deleted, "write");
     }
 
