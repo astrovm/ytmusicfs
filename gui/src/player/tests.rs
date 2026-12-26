@@ -9,6 +9,7 @@ use crate::backend::tests::Fake;
 use crate::skin::canvas::tests::{RED, encoded};
 use crate::skin::canvas::{Canvas, Rect};
 use crate::sound::deck::tests::{Shelf, hear, listen, song};
+use crate::visual::show::tests::Easel;
 use fake_youtube::eventually;
 use futures::FutureExt as _;
 use gpui::{
@@ -26,6 +27,7 @@ pub struct Stage {
     pub fake: Fake,
     pub shelf: Arc<Shelf>,
     pub deck: Arc<Deck>,
+    pub easel: Arc<Easel>,
     pub player: Entity<Player>,
     pub cx: &'static mut VisualTestContext,
 }
@@ -84,11 +86,13 @@ impl Stage {
         settings.save(&places.settings).unwrap();
         let shelf = Arc::new(Shelf::default());
         let deck = Deck::new(Arc::clone(&shelf) as Arc<_>);
+        let easel = Arc::new(Easel::default());
         let services = Services {
             backend: fake.backend(),
             music: Music::new(fake.backend()),
             deck: Arc::clone(&deck),
             places,
+            artist: Arc::clone(&easel).start(),
         };
         let window = cx.update(|cx| crate::window::open_player(services, cx));
         cx.run_until_parked();
@@ -99,6 +103,7 @@ impl Stage {
             fake,
             shelf,
             deck,
+            easel,
             player: player.unwrap(),
             cx,
         };
@@ -154,7 +159,7 @@ impl Stage {
     }
 
     /// Someone listens for this many seconds, and then the player looks at the deck.
-    fn listen(&mut self, seconds: f64) {
+    pub fn listen(&mut self, seconds: f64) {
         listen(&self.deck, seconds);
         self.tick(1);
     }
@@ -1599,6 +1604,20 @@ fn other_windows_open_once(cx: &TestAppContext) {
     stage.keys("ctrl-p");
     assert_eq!(stage.others().len(), 1);
 
+    // The same keys close this one.
+    stage.other().update(|window, _| window.remove_window());
+    let count = |stage: &mut Stage, times| {
+        stage.update(|player, window, cx| {
+            for _ in 0..times {
+                player.perform(Act::Milkdrop, window, cx);
+            }
+        });
+        stage.others().len()
+    };
+    assert_eq!([2, 1, 1].map(|times| count(&mut stage, times)), [1, 0, 1]);
+    stage.other().update(|window, _| window.remove_window());
+    assert_eq!(count(&mut stage, 1), 1);
+
     let mut result = stage.update(|player, _, _| player.opened::<()>(Err(anyhow::anyhow!("no"))));
     assert_eq!(result.take(), None);
     assert_eq!(stage.words(), "Cannot open the window: no");
@@ -1683,7 +1702,7 @@ fn menus_open_below_their_button(cx: &TestAppContext) {
     assert_eq!(place, Some(expected));
     let menu = stage.other();
     let bounds = menu.update(|window, _| window.bounds());
-    assert_eq!(bounds.size, size(px(340.), px(11. * 48. + 16.)));
+    assert_eq!(bounds.size, size(px(340.), px(12. * 48. + 16.)));
     // The same button closes it.
     stage.press(Pane::Main, Act::Menu(Menu::Main));
     assert_eq!((kind(&stage), stage.others().len()), (None, 0));
@@ -1719,13 +1738,13 @@ fn menus_follow_the_pointer_and_the_keyboard(cx: &TestAppContext) {
     stage.keys("enter");
     assert_eq!(stage.others().len(), 1);
     stage.keys("up");
-    assert_eq!(row(&stage), Some(10));
+    assert_eq!(row(&stage), Some(11));
     stage.keys("down down");
     assert_eq!(row(&stage), Some(1));
     stage.keys("up");
     assert_eq!(row(&stage), Some(0));
     stage.keys("up");
-    assert_eq!(row(&stage), Some(10));
+    assert_eq!(row(&stage), Some(11));
     let menu = stage.other();
     let item = menu.debug_bounds("Playback…").unwrap();
     menu.simulate_mouse_move(item.center(), None, Modifiers::none());
@@ -2202,6 +2221,7 @@ fn keys_are_those_of_winamp() {
         ("ctrl-d", Act::DoubleSize),
         ("ctrl-w", Act::Shade(Pane::Main)),
         ("ctrl-t", Act::CountDown),
+        ("ctrl-shift-k", Act::Milkdrop),
         ("ctrl-p", Act::Preferences),
         ("ctrl-f1", Act::About),
         ("ctrl-v", Act::Paste),

@@ -56,6 +56,7 @@ pub fn items(menu: Menu, settings: &Settings, skins: &[Found], song: Option<&str
             item("Playlist", Act::Show(Pane::List), "Alt+E"),
             item("Skins…", Act::Menu(Menu::Skins), "Alt+S"),
             item("Visualization…", Act::Menu(Menu::Pictures), ""),
+            item("MilkDrop", Act::Milkdrop, "Ctrl+Shift+K"),
             item("Options…", Act::Menu(Menu::Options), ""),
             item("Settings and mount…", Act::Preferences, "Ctrl+P"),
             item("About YTMusicFS", Act::About, "Ctrl+F1"),
@@ -371,7 +372,7 @@ mod tests {
     fn menus_have_what_belongs_to_them() {
         let settings = Settings::default();
         for (menu, first, count) in [
-            (Menu::Main, "Play music…", 11),
+            (Menu::Main, "Play music…", 12),
             (Menu::Playback, "Previous song", 9),
             (Menu::Options, "Settings and mount…", 8),
             (Menu::Pictures, "Spectrum", 11),

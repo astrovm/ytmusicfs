@@ -9,7 +9,7 @@
     <name>astrovm</name>
   </developer>
   <description>
-    <p>YTMusicFS plays YouTube Music in a small player that looks and works like Winamp 2: with an equalizer, a playlist, a spectrum and classic skins. Search for songs, paste a link, or open your playlists, liked songs and albums.</p>
+    <p>YTMusicFS plays YouTube Music in a small player that looks and works like Winamp 2: with an equalizer, a playlist, a spectrum, MilkDrop and classic skins. Search for songs, paste a link, or open your playlists, liked songs and albums.</p>
     <p>It also shows your playlists, liked songs and albums from YouTube Music as a normal folder. Browse it with your file manager and play it with any other music player.</p>
     <p>You need a YouTube Music account and a browser where you are logged in to it. The folder also needs FUSE 3 from your distribution.</p>
   </description>
@@ -23,6 +23,7 @@
         <p>A player like Winamp 2, which plays directly from YouTube Music.</p>
         <ul>
           <li>Equalizer with presets, playlist, spectrum, and classic skins</li>
+          <li>MilkDrop, with 150 presets that move with the music</li>
           <li>Search, links, playlists, liked songs and albums, without a mount</li>
           <li>The mount, the cache and the log are now in the settings of the player</li>
         </ul>

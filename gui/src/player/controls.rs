@@ -101,6 +101,8 @@ pub enum Act {
     Skin(Option<PathBuf>),
     OpenSkin,
     MoreSkins,
+    /// Opens or closes its window.
+    Milkdrop,
     NextPicture,
     Picture(Picture),
     Bars(BarStyle),

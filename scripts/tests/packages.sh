@@ -87,7 +87,7 @@ case "${1:-}" in
             --volume "$image:/ytmusicfs.AppImage:ro" "$oldest" sh -euc '
                 apt-get update >/dev/null
                 apt-get install -y --no-install-recommends libegl1 libfontconfig1 libfreetype6 \
-                    libgl1-mesa-dri libxcb1 mesa-vulkan-drivers xvfb xauth fonts-dejavu-core >/dev/null
+                    libgl1 libgl1-mesa-dri libxcb1 mesa-vulkan-drivers xvfb xauth fonts-dejavu-core >/dev/null
                 xvfb-run --auto-servernum /ytmusicfs.AppImage --smoke-test
             ' >"$scratch/log" 2>&1 || true
         is_ready "$scratch/log"

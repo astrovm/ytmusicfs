@@ -27,6 +27,8 @@ use crate::sound::deck::{Deck, End, State, Status};
 use crate::sound::equalizer::{self, Sliders};
 use crate::sound::music::{Music, Song};
 use crate::sound::spectrum::{self, Bar, Spectrum};
+use crate::visual::show::Start;
+use crate::visual::view::Visual;
 use controls::{Act, Key, Menu, Page, Pane, is_shown};
 use list::List;
 use menu::Found;
@@ -117,6 +119,8 @@ pub struct Services {
     pub music: Music,
     pub deck: Arc<Deck>,
     pub places: Places,
+    /// Starts MilkDrop.
+    pub artist: Arc<Start>,
 }
 
 /// Another window of the program.
@@ -185,6 +189,7 @@ pub struct Player {
     focuses: Vec<(Key, FocusHandle)>,
     finder: Side<Finder>,
     panel: Side<Panel>,
+    visual: Side<Visual>,
     _ticks: Task<anyhow::Result<()>>,
 }
 
@@ -262,6 +267,7 @@ impl Player {
             focuses: Vec::new(),
             finder: Side::default(),
             panel: Side::default(),
+            visual: Side::default(),
             _ticks: ticks,
         };
         this.set_volume();
@@ -277,10 +283,15 @@ impl Player {
         self.shown[0].is_drawn()
     }
 
-    /// Asks the command for its status.
+    /// Asks the command for its status, and starts MilkDrop once.
     pub fn check(&self, cx: &gpui::App) -> Task<Result<(), String>> {
         let backend = self.services.backend.clone();
-        cx.background_spawn(async move { backend.report().map(|_| ()) })
+        let start = Arc::clone(&self.services.artist);
+        cx.background_spawn(async move {
+            backend.report()?;
+            let started = start().map(drop);
+            started.map_err(|error| format!("MilkDrop does not start: {error:#}"))
+        })
     }
 
     /// Makes the real window as large as those in it.
@@ -637,6 +648,7 @@ impl Player {
             }
             Act::Find(page) => self.find(page, cx),
             Act::Preferences => self.show_panel(cx),
+            Act::Milkdrop => self.show_visual(window, cx),
             Act::About => cx.open_url(HOME),
             Act::MoreSkins => cx.open_url(SKINS),
             Act::Information => {
@@ -928,6 +940,31 @@ impl Player {
             this.update(cx, |this, _| {
                 this.panel.is_opening = false;
                 this.panel.window = this.opened(panel);
+            })
+        })
+        .detach();
+    }
+
+    /// Opens the window with MilkDrop, or closes it.
+    fn show_visual(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let is_open = self.visual.window.take().is_some_and(|visual| {
+            let closed = visual.update(cx, |_, window, _| window.remove_window());
+            closed.is_ok()
+        });
+        let main = window.window_handle().downcast::<Self>();
+        let Some(main) = main.filter(|_| !is_open) else {
+            return;
+        };
+        if std::mem::replace(&mut self.visual.is_opening, true) {
+            return;
+        }
+        let (services, player) = (self.services.clone(), cx.entity());
+        cx.spawn(async move |this, cx| {
+            let visual = cx.update(|cx| crate::window::open_visual(player, main, services, cx));
+            let visual = visual.await;
+            this.update(cx, |this, _| {
+                this.visual.is_opening = false;
+                this.visual.window = this.opened(visual);
             })
         })
         .detach();

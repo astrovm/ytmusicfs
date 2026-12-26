@@ -14,20 +14,21 @@ async-channel = "2.5.0"
 futures = "0.3.32"
 gpui = { version = "0.3.0", default-features = false }
 gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
+include_dir = "0.7.4"
 image = { version = "0.25.10", default-features = false, features = ["bmp", "png"] }
+milkdrop = { path = "../milkdrop" }
 pulseaudio = "0.3.2"
 rustfft = "6.4.1"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 symphonia = { version = "0.6.1", default-features = false, features = ["aac", "isomp4", "opt-simd"] }
+tempfile = "3.27.0"
 zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2"] }
-
 
 [dev-dependencies]
 gpui = { version = "0.3.0", default-features = false, features = ["test-support"] }
 gpui_platform = { version = "0.3.0", default-features = false, features = ["test-support"] }
 fake-youtube = { path = "../tests/fake-youtube" }
-tempfile = "3.27.0"
 ytmusicfs = { path = ".." }
 
 [[bin]]
