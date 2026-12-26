@@ -1424,11 +1424,16 @@ fn skins_are_kept(cx: &TestAppContext) {
         assert!(!stage.read(|player| Arc::ptr_eq(&player.skin, &Skin::usual())));
         assert!(copy.exists());
     }
+    assert_eq!(stage.words(), "Skin: Blue");
+    // Nothing else is left there.
+    let kept = stage.fake.path("skins").read_dir().unwrap().count();
+    assert_eq!(kept, 1);
     // A folder stays where it is.
-    let folder = stage.fake.path("Red");
+    let folder = stage.fake.path("Red 5.5");
     write_skin(&folder);
     stage.update(|player, _, cx| player.open_path(&folder, cx));
     assert_eq!(skin(&stage), Some(folder));
+    assert_eq!(stage.words(), "Skin: Red 5.5");
 
     let song = stage.fake.path("song");
     stage.update(|player, _, cx| player.open_path(&song, cx));
@@ -1586,7 +1591,7 @@ fn dialogs_can_be_closed_or_missing(cx: &TestAppContext) {
     assert_eq!(stage.words(), "YTMusicFS 0.3.0");
     stage.update(|player, _, _| {
         assert_eq!(player.chosen::<u8, _>(Err("the dialog is gone")), None);
-        assert_eq!(player.message, None);
+        assert!(player.message.is_none());
         let missing = Ok::<_, ()>(Err(anyhow::anyhow!("no portal")));
         assert_eq!(player.chosen::<u8, _>(missing), None);
     });
@@ -2481,6 +2486,18 @@ impl Stage {
     }
 }
 
+fn slider(name: &str, words: &str, value: f64, ends: [f64; 2]) -> Value {
+    json!({
+        "role": "Slider",
+        "on_action": ["Focus", "Decrement", "Increment"],
+        "label": name,
+        "value": words,
+        "numeric_value": value,
+        "min_numeric_value": ends[0],
+        "max_numeric_value": ends[1],
+    })
+}
+
 #[gpui::test]
 fn a_screen_reader_finds_everything(cx: &TestAppContext) {
     let mut stage = Stage::new(
@@ -2496,21 +2513,13 @@ fn a_screen_reader_finds_everything(cx: &TestAppContext) {
     let mut check = |name: &str, expected: &[Value]| {
         assert_eq!(stage.nodes(name), expected, "{name}");
     };
-    let slider = |name: &str, words: &str, value: f64| {
-        json!({
-            "role": "Slider",
-            "on_action": ["Focus", "Decrement", "Increment"],
-            "label": name,
-            "value": words,
-            "numeric_value": value,
-            "min_numeric_value": 0.,
-            "max_numeric_value": 100.,
-        })
-    };
-    check("Volume", &[slider("Volume", "Volume: 80%", 80.)]);
+    check(
+        "Volume",
+        &[slider("Volume", "Volume: 80%", 80., [0., 100.])],
+    );
     check(
         "Preamplifier",
-        &[slider("Preamplifier", "Preamp: +0.0 dB", 50.)],
+        &[slider("Preamplifier", "Preamp: +0.0 dB", 0., [-12., 12.])],
     );
     let switch = |name: &str, is_on: &str| {
         json!({
@@ -2556,28 +2565,6 @@ fn a_screen_reader_finds_everything(cx: &TestAppContext) {
         stage.nodes("Hello"),
         [json!({"role": "Status", "label": "Hello"})]
     );
-    // Except what the slider with the keyboard says itself.
-    let volume = |stage: &mut Stage, step: i32, words: &str| {
-        stage.update(|player, window, cx| player.perform(Act::Louder(step), window, cx));
-        stage.nodes(words).len()
-    };
-    assert_eq!(volume(&mut stage, 2, "Volume: 82%"), 1);
-    let slider = Key {
-        pane: Pane::Main,
-        control: Control::Slider(Slider::Volume),
-        is_in_drawer: false,
-    };
-    stage.update(|player, window, cx| {
-        let focuses = &mut player.focuses.iter();
-        let focus = &focuses.find(|(key, _)| *key == slider).unwrap().1;
-        focus.focus(window, cx);
-    });
-    assert_eq!(volume(&mut stage, -2, "Volume: 80%"), 0);
-    stage.update(|player, _, cx| {
-        player.say("Hello");
-        cx.notify();
-    });
-    assert_eq!(stage.nodes("Hello").len(), 1);
     // Only the visible rows are there.
     stage.update(|player, _, cx| player.add(tunes("d e f g h i"), false, cx));
     assert_eq!((stage.nodes("h").len(), stage.nodes("i").len()), (1, 0));
@@ -2596,6 +2583,55 @@ fn a_screen_reader_finds_everything(cx: &TestAppContext) {
     assert_eq!(settings.volume, 85);
     assert!((settings.sliders.preamp + 1.).abs() < 0.001);
     assert_eq!(stage.state(), State::Playing);
+}
+
+#[gpui::test]
+fn a_slider_says_its_value_itself(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    stage.cx.simulate_accessibility_activation();
+    stage.settle();
+    let messages = |stage: &mut Stage, words: &str| {
+        let nodes = stage.nodes(words).into_iter();
+        nodes.filter(|node| node["role"] == "Status").count()
+    };
+    stage.keys("up");
+    assert_eq!(messages(&mut stage, "Volume: 82%"), 1);
+
+    let focus = |stage: &mut Stage, pane, slider| {
+        let control = Control::Slider(slider);
+        stage.update(|player, window, cx| {
+            let focuses = &mut player.focuses.iter();
+            let is_it = |key: &Key| key.pane == pane && key.control == control;
+            let focus = &focuses.find(|(key, _)| is_it(key)).unwrap().1;
+            focus.focus(window, cx);
+        });
+    };
+    focus(&mut stage, Pane::Main, Slider::Volume);
+    stage.keys("up");
+    assert_eq!(stage.words(), "Volume: 87%");
+    assert_eq!(messages(&mut stage, "Volume: 87%"), 0);
+    // Not when the keyboard goes away either.
+    stage.keys("tab");
+    assert_eq!(stage.words(), "Volume: 87%");
+    assert_eq!(messages(&mut stage, "Volume: 87%"), 0);
+
+    // On Linux it only has the number.
+    focus(&mut stage, Pane::Main, Slider::Balance);
+    stage.keys("down");
+    let words = "Balance: 10% left";
+    let expected = slider("Balance", words, -10., [-100., 100.]);
+    assert_eq!(stage.nodes("Balance"), [expected]);
+    focus(&mut stage, Pane::Equalizer, Slider::Band(1));
+    stage.keys("up");
+    let expected = slider("60 Hz", "60 Hz: +1.0 dB", 1., [-12., 12.]);
+    assert_eq!(stage.nodes("60 Hz"), [expected]);
+
+    // Other messages come back.
+    stage.update(|player, _, cx| {
+        player.say("Hello");
+        cx.notify();
+    });
+    assert_eq!(messages(&mut stage, "Hello"), 1);
 }
 
 #[gpui::test]
