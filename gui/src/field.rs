@@ -9,6 +9,7 @@ use gpui::{
     canvas, div, fill, point, prelude::*, px, rems, size,
 };
 
+use crate::desktop;
 use crate::theme::Theme;
 
 pub struct Field {
@@ -91,8 +92,7 @@ impl Field {
 
     /// Does what a key means in a text. Returns whether it means something.
     fn type_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
-        let modifiers = event.keystroke.modifiers;
-        let key = event.keystroke.key.as_str();
+        let (key, modifiers) = desktop::edit(&event.keystroke);
         let by_word = modifiers.control;
         match key {
             "left" | "right" => {

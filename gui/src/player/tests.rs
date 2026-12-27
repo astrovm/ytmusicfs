@@ -19,7 +19,6 @@ use gpui::{
     VisualContext as _, VisualTestContext, point, px, size,
 };
 use serde_json::{Value, json};
-use std::os::unix::ffi::OsStrExt as _;
 use std::sync::atomic::Ordering;
 
 /// A player with songs that it can play: `tone` lasts three seconds and `mono` one second. Others
@@ -1100,6 +1099,9 @@ fn a_picture_shows_what_is_held_and_which_window_has_the_keyboard(cx: &TestAppCo
             images.map(|image| image.unwrap().as_bytes(0).unwrap().to_vec())
         })
     };
+    // A window of a Mac has it from its start.
+    stage.cx.deactivate_window();
+    stage.settle();
     let still = images(&stage);
     stage.cx.update(|window, _| window.activate_window());
     stage.settle();
@@ -1226,13 +1228,16 @@ fn whoever_quits_the_player_saves_it(cx: &TestAppContext) {
     let mut stage = Stage::new(&settings("tone"), cx);
     stage.drag_slider(Slider::Volume, 0.);
     assert_eq!(stage.saved().volume, 80);
-    // For example in the window that finds music.
-    stage.cx.quit();
+    // For example in the window that finds music. This frees `stage.cx`.
+    cx.quit();
     assert_eq!(stage.saved().volume, 0);
 }
 
+/// A Mac has no such names.
 #[gpui::test]
+#[cfg(target_os = "linux")]
 fn a_skin_with_a_strange_name_is_only_worn(cx: &TestAppContext) {
+    use std::os::unix::ffi::OsStrExt as _;
     let mut stage = Stage::new(&settings("tone"), cx);
     let name = std::ffi::OsStr::from_bytes(b"R\xffd.wsz");
     let path = stage.fake.path("skins").join(name);
@@ -1858,6 +1863,35 @@ fn menus_follow_the_pointer_and_the_keyboard(cx: &TestAppContext) {
 }
 
 #[gpui::test]
+fn a_menu_gives_the_keyboard_back(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    let activate = |cx: &mut VisualTestContext| {
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+    };
+    let is_active = |cx: &mut VisualTestContext| cx.update(|window, _| window.is_window_active());
+    activate(stage.cx);
+    stage.keys("alt-f");
+    // On a Mac, a click makes the menu the active window.
+    let menu = stage.other();
+    let item = menu.debug_bounds("Options…").unwrap();
+    activate(menu);
+    assert!(!is_active(menu));
+    menu.simulate_click(item.center(), Modifiers::none());
+    stage.settle();
+    assert!(is_active(stage.cx));
+    let kind = stage.read(|player| player.menu.as_ref().map(|menu| menu.kind));
+    assert_eq!(kind, Some(Menu::Options));
+
+    // The user can go to another program before the player has it back.
+    let menu = stage.other();
+    menu.update(|window, _| window.activate_window());
+    menu.deactivate_window();
+    stage.settle();
+    assert_eq!(stage.others().len(), 0);
+}
+
+#[gpui::test]
 fn a_menu_can_be_too_late(cx: &TestAppContext) {
     let mut stage = Stage::new(&settings("a"), cx);
     let place = Bounds::default();
@@ -2334,9 +2368,12 @@ fn keys_are_those_of_winamp() {
     ] {
         assert_eq!(find(Pane::Main, key), Some(expected), "{key}");
     }
-    for key in ["k", "enter", "delete", "n", "super-r"] {
+    for key in ["k", "enter", "delete", "n"] {
         assert_eq!(find(Pane::Main, key), None, "{key}");
     }
+    // This is Command on a Mac.
+    let expected = cfg!(target_os = "macos").then_some(Act::Sort(Order::Reverse));
+    assert_eq!(find(Pane::Main, "super-r"), expected);
     for (pane, key, expected) in [
         (Pane::List, "enter", Act::PlaySelected),
         (Pane::List, "delete", Act::RemoveSelected),

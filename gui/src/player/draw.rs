@@ -227,7 +227,7 @@ impl Scene<'_> {
         let pane = Pane::Main;
         let acts = [
             Act::Menu(Menu::Options),
-            Act::DesktopMenu,
+            Act::KeepAbove,
             Act::Information,
             Act::DoubleSize,
             Act::Menu(Menu::Pictures),
@@ -238,7 +238,11 @@ impl Scene<'_> {
             .zip(sprite::LETTER)
             .zip([25, 33, 40, 47, 55])
         {
-            let is_on = act == Act::DoubleSize && is_double;
+            let is_on = match act {
+                Act::KeepAbove => self.settings.is_above,
+                Act::DoubleSize => is_double,
+                _ => false,
+            };
             if is_on || self.is_held(pane, &Control::Button(act)) {
                 self.draw(canvas, sprite, 10, y);
             }
@@ -868,6 +872,17 @@ mod tests {
         let [paused, equalizer] = pictures;
         let picture = below_each_other(&[waiting, paused, equalizer]);
         assert_picture("waiting", &picture);
+    }
+
+    #[test]
+    fn a_letter_is_lit_when_the_player_stays_above_other_windows() {
+        let mut show = show();
+        let usual = show.draw_held(Pane::Main, None, None);
+        show.settings.is_above = true;
+        let above = show.draw_held(Pane::Main, None, None);
+        let button = (Pane::Main, Control::Button(Act::KeepAbove));
+        assert!(above != usual);
+        assert!(above == show.draw_held(Pane::Main, Some(&button), None));
     }
 
     #[test]

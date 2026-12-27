@@ -5,17 +5,39 @@
 - **The player** looks and works like Winamp 2, with its skins. It plays directly from YouTube Music.
 - **The folder** is a FUSE filesystem with your library, so any other audio player can play it too.
 
+It runs on Linux and macOS.
+
 ![The player with its equalizer and playlist](https://github.com/user-attachments/assets/11a52f8a-a6e4-43ba-92f3-0109e8d57db8)
 
 A command for the terminal does everything except the player.
 
 ## Requirements
 
-- Linux on a 64-bit Intel, AMD or ARM processor, with FUSE 3 for the folder
-- PipeWire or PulseAudio for the player. Desktops have one of them.
+- One of these systems:
+  - **Linux** on a 64-bit Intel, AMD or ARM processor, with FUSE 3 for the folder, and with PipeWire or PulseAudio for the player. Desktops have one of them.
+  - **macOS** 26 or later for the player, and 27 or later for the folder. Macs with an Intel processor only get the player, because macOS 26 is their last version.
 - A YouTube Music account, logged in with Firefox, Chrome, Brave, Chromium, Edge, Vivaldi or Opera
 
 ## ⬇️ Install
+
+### On a Mac
+
+```bash
+brew tap astrovm/ytmusicfs https://github.com/astrovm/ytmusicfs
+brew trust astrovm/ytmusicfs
+brew install --cask astrovm/ytmusicfs/ytmusicfs
+```
+
+[Homebrew](https://brew.sh) installs the player and the command `ytmusicfs`. Trusting the tap lets `brew upgrade` update them.
+Then open **YTMusicFS**, press `Command+P`, and **Download** the two programs that it needs. They are the ones of step 3 below.
+
+macOS asks you before YTMusicFS can read the cookies of your browser:
+
+- **Chrome, Brave, Edge and others like them.** It asks for the password of your Mac, to use the browser's key in your keychain. **Allow** asks again when YTMusicFS reads the cookies again, about every 20 minutes while you use it. **Always Allow** asks only once, but it allows the program `security` of macOS, so other programs that you run can read this key too.
+- **Firefox** needs nothing.
+- **Safari** is not offered, because it needs more. Give **YTMusicFS** access in **System Settings** > **Privacy & Security** > **Full Disk Access**, and run `ytmusicfs config set browser safari`.
+
+### On Linux
 
 **1. Install FUSE 3.** Most desktops already have it. The player works without it, and the settings tell you when it is missing.
 
@@ -59,7 +81,7 @@ ytmusicfs setup
 
 ### Build it yourself
 
-You need Rust from [rustup](https://rustup.rs) and a C compiler (`build-essential` on Debian/Ubuntu, `gcc` on Fedora/RHEL, `base-devel` on Arch Linux).
+You need Rust from [rustup](https://rustup.rs) and a C compiler (`build-essential` on Debian/Ubuntu, `gcc` on Fedora/RHEL, `base-devel` on Arch Linux, `xcode-select --install` on a Mac).
 
 ```bash
 git clone --recurse-submodules https://github.com/astrovm/ytmusicfs
@@ -68,7 +90,7 @@ cargo install --locked --path .        # the command
 cargo install --locked --path gui      # the player
 ```
 
-This puts `ytmusicfs` and `ytmusicfs-gui` in `~/.cargo/bin`. The player also needs CMake, a C++ compiler and the development files of libxcb, libxkbcommon, Fontconfig, FreeType, OpenGL and EGL: `sudo apt install cmake libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev libfreetype-dev libgl-dev libegl-dev` on Debian/Ubuntu.
+This puts `ytmusicfs` and `ytmusicfs-gui` in `~/.cargo/bin`. On a Mac, `scripts/package.sh build` and then `scripts/package.sh mac` make the app. The player also needs CMake (`brew install cmake` on a Mac). On Linux, it needs a C++ compiler and the development files of libxcb, libxkbcommon, Fontconfig, FreeType, OpenGL and EGL as well: `sudo apt install cmake libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev libfreetype-dev libgl-dev libegl-dev` on Debian/Ubuntu.
 
 To upgrade, unmount, run `git pull` and `git submodule update --init --recursive`, and install again.
 
@@ -126,6 +148,8 @@ The keys are those of Winamp:
 
 In the playlist, `Enter` plays, `Delete` removes, and `Alt+Up` and `Alt+Down` move the selected songs. In the equalizer, `1` to `0` raise a band and `Q` to `P` lower it.
 `Tab` goes through all buttons, and screen readers know their names.
+
+On a Mac, `Command` does the same as `Ctrl`, and `Option` is `Alt`. `Command+Q` closes the player, and `Command+H` hides it. The player remembers whether it stays above other windows.
 
 **What is different from Winamp**
 
@@ -246,7 +270,7 @@ Every command looks like `ytmusicfs <command> [options]`.
 | `cache` | Inspect or clear the persistent cache |
 | `repair` | Replace unavailable liked-song IDs with playable matches |
 | `logs` | Show recent log lines (default last 50) |
-| `service` | Manage an optional systemd user service |
+| `service` | Manage an optional user service, which mounts at login |
 
 ### Status and config
 
@@ -304,17 +328,19 @@ ytmusicfs logs --tail 20 # last 20 lines
 ytmusicfs logs --path    # print log file path
 ```
 
-### Systemd user service
+### Mount at login
 
-Install and manage an optional user service.
+Install and manage an optional user service, of systemd on Linux and of launchd on a Mac.
 It uses the saved mount settings, so run one successful `ytmusicfs mount --mount-point ... --browser ...` first.
 It also keeps the `PATH` of the shell you install it from, so install it again if you move your own `yt-dlp` or JavaScript runtime.
 **Mount at login** in the settings of the player does the same.
+On a Mac, run `ytmusicfs service stop` and `ytmusicfs service uninstall` before you uninstall YTMusicFS. If it does not start at login, look for it in **System Settings** > **General** > **Login Items & Extensions**.
 
 ```bash
 ytmusicfs service install
 ytmusicfs service start
 ytmusicfs service stop
+ytmusicfs service restart
 ytmusicfs service status
 ytmusicfs service uninstall
 ```
@@ -396,6 +422,7 @@ ytmusicfs service {install,uninstall,start,stop,restart,status}
 
 ## Limitations
 
+- **Folders on a Mac.** A folder waits while a song in it opens for the first time, because macOS must know the real size of the song. Other folders do not wait.
 - **Links expire.** Stream URLs from YouTube Music expire after some time.
 - **Estimated sizes.** File sizes are estimated from track duration until a song is first streamed or cached; reads still end at the real end of the audio.
 - **Seeking.** May not be perfectly smooth in all players.
@@ -439,6 +466,8 @@ cargo test --locked --package ytmusicfs-gui   # the player; needs Xvfb, xdotool 
 cargo test --locked --package milkdrop
 ```
 
+On a Mac, run `export TMPDIR=$(realpath "$TMPDIR")` before the tests, because they compare paths and the usual folder is behind a link.
+
 Or run the checks in a container, which needs only `podman` and `/dev/fuse`:
 
 ```bash
@@ -460,7 +489,7 @@ scripts/check-container.sh check    # lint and coverage
 - **`tests/program.rs`** runs the installed program the way a user does.
 - **`tests/fixtures/python-cache.sql`** is a cache written by the Python version. It must keep working.
 
-Every line and both sides of every branch must be tested; `scripts/coverage.sh` fails otherwise.
+Every line and both sides of every branch must be tested; `scripts/coverage.sh` fails otherwise. On a Mac, it looks only at the files with something for a Mac alone, such as those named `*_mac.rs`.
 
 Mutation testing checks that the tests would notice a change to the code.
 CI runs it on every pull request that touches the code, on the changed lines only, in up to 32 parts,
@@ -471,8 +500,8 @@ It never blocks a merge: a lived change is a lead, not a failure.
 It uses [cargo-mutants](https://mutants.rs), set up in `.cargo/mutants.toml` and driven by
 `scripts/mutants.sh`. Changes that no test can notice go into that file, each with the reason.
 
-`scripts/package.sh build` makes the programs in a container, and `archive`, `appimage` and `flatpak` pack them.
-CI does that for every pull request, for both kinds of processor, and `scripts/tests/packages.sh` tries the results.
+`scripts/package.sh build` makes the programs, on Linux in a container. Then `archive`, `appimage` and `flatpak` pack them, or `mac` on a Mac.
+CI does that for every pull request, for both kinds of processor, and `scripts/tests/packages.sh` and `scripts/tests/mac-package.sh` try the results.
 To release, set the version in `Cargo.toml`, `gui/Cargo.toml` and the metainfo file in `packaging/`, merge, and push a tag such as `v0.2.0`.
 
 </details>

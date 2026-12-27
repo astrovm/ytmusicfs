@@ -1447,6 +1447,22 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn open_files() -> Vec<PathBuf> {
+        let open = files(Path::new("/proc/self/fd")).into_iter();
+        open.filter_map(|file| std::fs::read_link(file).ok())
+            .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_files() -> Vec<PathBuf> {
+        let mut lsof = std::process::Command::new("/usr/sbin/lsof");
+        let output = lsof.args(["-Fn", "-p", &std::process::id().to_string()]);
+        let output = String::from_utf8(output.output().unwrap().stdout).unwrap();
+        let names = output.lines().filter_map(|line| line.strip_prefix('n'));
+        names.map(PathBuf::from).collect()
+    }
+
     #[test]
     fn a_download_into_a_deleted_file_is_not_a_finished_track() {
         let setup = setup();
@@ -1456,10 +1472,8 @@ mod tests {
         let waiting = std::thread::spawn(move || cache.download("a", &stream));
         let path = setup.path("audio/a.m4a").canonicalize().unwrap();
         eventually("the second download", || {
-            let open = files(Path::new("/proc/self/fd")).into_iter();
-            open.filter(|file| std::fs::read_link(file).is_ok_and(|file| file == path))
-                .count()
-                == 2
+            let open = open_files().into_iter();
+            open.filter(|file| *file == path).count() == 2
         });
         // Another process clears the cache, and starts with this track again.
         open(&setup.folder).clear();

@@ -16,6 +16,7 @@ pub mod mount;
 pub mod player;
 pub mod reader;
 pub mod repair;
+pub mod service;
 pub mod skins;
 pub mod stats;
 pub mod store;

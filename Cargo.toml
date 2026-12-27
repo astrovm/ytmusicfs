@@ -35,6 +35,10 @@ unicode-normalization = "0.1.26"
 ureq = "3.6.0"
 zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2"] }
 
+# Mounts without macFUSE, from macOS 27 on.
+[target.'cfg(target_os = "macos")'.dependencies]
+fuser = { version = "0.23.0", features = ["experimental-macos-nfs"] }
+
 [dev-dependencies]
 fake-youtube = { path = "tests/fake-youtube" }
 nix = { version = "0.32.0", features = ["dir"] }

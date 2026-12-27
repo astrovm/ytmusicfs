@@ -27,6 +27,9 @@ const PLAYLIST_LIMIT: usize = 10_000;
 const PLAYLIST_ATTEMPTS: usize = 4;
 const STREAM_ATTEMPTS: usize = 3;
 const COOKIE_MAX_AGE: Duration = Duration::from_secs(20 * 60);
+/// How often to try to end the programs that still run, and how long to wait in between.
+const KILLS: usize = 200;
+const KILL_PAUSE: Duration = Duration::from_millis(10);
 /// Without Premium the best format never comes, so asking twice only adds delay.
 const MAX_WASTED_RETRIES: u32 = 3;
 
@@ -136,17 +139,27 @@ impl YtDlp {
 
     /// Ends running `yt-dlp` processes, refuses new ones, and deletes the cookies.
     pub fn close(&self) {
-        let mut children = lock(&self.children);
-        children.closed = true;
-        for &group in &children.groups {
-            // Fails when it just ended by itself.
-            let _killed = killpg(Pid::from_raw(group), Signal::SIGKILL);
-        }
-        drop(children);
+        // A Mac misses a program that another one is just starting.
+        let _all = (0..KILLS).any(|_| {
+            self.kill() == 0 || {
+                std::thread::sleep(KILL_PAUSE);
+                false
+            }
+        });
         let _jar = lock(&self.jar);
         if let Err(error) = std::fs::remove_dir_all(self.folder.path()) {
             debug!("Failed to delete the cookie files: {error}");
         }
+    }
+
+    /// Returns how many groups of programs were still there.
+    fn kill(&self) -> usize {
+        let mut children = lock(&self.children);
+        children.closed = true;
+        let groups = children.groups.iter();
+        // Fails when it ended by itself.
+        let kill = |group: &&i32| killpg(Pid::from_raw(**group), Signal::SIGKILL).is_ok();
+        groups.filter(kill).count()
     }
 
     /// The browser's current YouTube session, read again every 20 minutes.
@@ -848,6 +861,14 @@ mod tests {
             complaint(&output("")),
             "yt-dlp gave no result (exit status: 0)"
         );
+    }
+
+    #[test]
+    fn close_does_not_wait_for_nothing() {
+        let ytdlp = start(&YouTube::new());
+        let start = Instant::now();
+        ytdlp.close();
+        assert!(start.elapsed() < KILL_PAUSE * 100);
     }
 
     #[test]

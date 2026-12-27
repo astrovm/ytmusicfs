@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::desktop;
+
 /// What `ytmusicfs repair` ends its question with.
 const QUESTION: &str = "[y/N] ";
 /// Leaves the sandbox of a Flatpak. A mount from inside it would not be visible outside.
@@ -172,7 +174,7 @@ impl Backend {
     /// closes that, so it has this long to fail.
     pub fn open(&self, folder: &Path, patience: Duration) -> Result<(), String> {
         let failed = || format!("Could not open {}", folder.display());
-        let mut command = self.command(OsStr::new("xdg-open"), &[folder.into()]);
+        let mut command = self.command(OsStr::new(desktop::OPEN), &[folder.into()]);
         command.stdout(Stdio::null()).stderr(Stdio::null());
         let mut child = command.spawn().map_err(|_| failed())?;
         let (ended, end) = mpsc::channel();
@@ -464,10 +466,10 @@ pub mod tests {
             command.get_args().collect::<Vec<_>>(),
             ["--host", "/flatpak/active/files/bin/ytmusicfs", "status"]
         );
-        let command = backend.command(OsStr::new("xdg-open"), &["/music".into()]);
+        let command = backend.command(OsStr::new(desktop::OPEN), &["/music".into()]);
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
-            ["--host", "xdg-open", "/music"]
+            ["--host", desktop::OPEN, "/music"]
         );
     }
 
@@ -557,7 +559,7 @@ pub mod tests {
 
     #[test]
     fn a_folder_opens_in_the_file_manager() {
-        // Runs the given script in place of xdg-open.
+        // Runs the given script in place of the file manager.
         struct Case(&'static [&'static str], u64, Result<(), String>);
         let failed = || Err("Could not open /music".to_owned());
         for Case(prefix, patience, result) in [

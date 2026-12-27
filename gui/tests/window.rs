@@ -15,6 +15,7 @@ use std::time::Duration;
 use fake_youtube::sound::SoundServer;
 use fake_youtube::{Answer, YouTube, audio, eventually, search};
 use tempfile::TempDir;
+use ytmusicfs::system::{self, Platform};
 
 const ORIGIN: &str = "YTMUSICFS_TEST_ORIGIN";
 const WINDOW: &str = env!("CARGO_BIN_EXE_ytmusicfs-gui");
@@ -23,15 +24,21 @@ fn main() -> ExitCode {
     if let Ok(origin) = std::env::var(ORIGIN) {
         return ytmusicfs::cli::main(&origin, &origin);
     }
-    let tests: [(&str, fn()); 4] = [
-        ("a_window_needs_a_display", a_window_needs_a_display),
-        (
-            "a_package_test_ends_by_itself",
-            a_package_test_ends_by_itself,
-        ),
-        ("a_person_mounts_and_unmounts", a_person_mounts_and_unmounts),
-        ("a_person_plays_music", a_person_plays_music),
-    ];
+    let mut tests: Vec<(&str, fn())> = vec![(
+        "a_package_test_ends_by_itself",
+        a_package_test_ends_by_itself,
+    )];
+    // These need a virtual screen.
+    if cfg!(not(target_os = "macos")) {
+        tests.extend([
+            ("a_window_needs_a_display", a_window_needs_a_display as fn()),
+            ("a_person_mounts_and_unmounts", a_person_mounts_and_unmounts),
+            ("a_person_plays_music", a_person_plays_music),
+        ]);
+    } else {
+        let stay_above = the_windows_stay_above_others;
+        tests.push(("the_windows_stay_above_others", stay_above));
+    }
     let filters: Vec<_> = std::env::args()
         .skip(1)
         .filter(|argument| !argument.starts_with('-'))
@@ -46,14 +53,20 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// An X server without a screen.
+/// An X server without a screen. On a Mac, it is the real screen.
 struct Screen {
-    server: Child,
+    server: Option<Child>,
     display: String,
 }
 
 impl Screen {
     fn new() -> Self {
+        if cfg!(target_os = "macos") {
+            return Self {
+                server: None,
+                display: String::new(),
+            };
+        }
         let (output, end) = pipe().unwrap();
         let server = Command::new("Xvfb")
             .args(["-displayfd", "1", "-screen", "0", "800x800x24"])
@@ -66,7 +79,7 @@ impl Screen {
         let mut number = String::new();
         BufReader::new(output).read_line(&mut number).unwrap();
         Self {
-            server,
+            server: Some(server),
             display: format!(":{}", number.trim()),
         }
     }
@@ -112,8 +125,10 @@ fn settle() {
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        self.server.kill().unwrap();
-        self.server.wait().unwrap();
+        if let Some(server) = &mut self.server {
+            server.kill().unwrap();
+            server.wait().unwrap();
+        }
     }
 }
 
@@ -210,8 +225,8 @@ impl User {
     }
 
     fn is_mounted(&self) -> bool {
-        let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
-        mounts.contains(&format!(" {} ", self.path("Music/ytmusic").display()))
+        let mounts = system::active_mounts(Platform::HERE, Platform::HERE.mounts().as_ref());
+        mounts.contains(&self.path("Music/ytmusic"))
     }
 }
 
@@ -262,6 +277,115 @@ fn a_package_test_ends_by_itself() {
         output.contains(&"ytmusicfs-gui: It is broken.".to_owned()),
         "{output:?}"
     );
+}
+
+/// A window that does not stay open when its test fails.
+struct Closed(Child);
+
+impl Drop for Closed {
+    fn drop(&mut self) {
+        // It can have ended already.
+        let _ended = self.0.kill();
+    }
+}
+
+/// Only the desktop knows this, and only on a Mac anyone can ask it. The settings must not open
+/// behind the player, and it must not cover them when they fill the screen, or move.
+fn the_windows_stay_above_others() {
+    // The level, the width and the top of each window that can be seen.
+    const LOOK: &str = "
+        ObjC.import('CoreGraphics');
+        function run([program]) {
+            const all = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0);
+            return ObjC.deepUnwrap(ObjC.castRefToObject(all))
+                .filter(window => window.kCGWindowOwnerPID == program)
+                .map(({kCGWindowLayer, kCGWindowBounds: {Width, Y}}) => [kCGWindowLayer, Width, Y])
+                .map(numbers => numbers.map(Math.round).join(' '))
+                .join('\\n');
+        }";
+    // Holds Command, and presses the key with this number.
+    const PRESS: &str = "
+        ObjC.import('CoreGraphics');
+        function run([program, key]) {
+            const programs = Application('System Events').processes;
+            programs.whose({unixId: Number(program)})[0].frontmost = true;
+            for (const isDown of [true, false]) {
+                const event = $.CGEventCreateKeyboardEvent(null, Number(key), isDown);
+                $.CGEventSetFlags(event, $.kCGEventFlagMaskCommand);
+                $.CGEventPostToPid(program, event);
+            }
+        }";
+    const COMMA: &str = "43";
+    const Q: &str = "12";
+    const FILL_SCREEN: &str = "
+        function run([program, isFull]) {
+            const programs = Application('System Events').processes;
+            const {windows} = programs.whose({unixId: Number(program)})[0];
+            const settings = windows.byName('YTMusicFS settings');
+            settings.attributes.byName('AXFullScreen').value = isFull == 'yes';
+        }";
+    let user = User::new();
+    fs::create_dir_all(user.path(".config/ytmusicfs")).unwrap();
+    for (is_above, level) in [(false, 0), (true, 3)] {
+        let saved = format!(r#"{{"is_double": false, "is_above": {is_above}}}"#);
+        fs::write(user.path(".config/ytmusicfs/player.json"), saved).unwrap();
+        let (window, _output) = user.open("", &[]);
+        let mut window = Closed(window);
+        let program = window.0.id().to_string();
+        let ask = |script: &str, key: &str| {
+            let mut ask = Command::new("osascript");
+            ask.args(["-l", "JavaScript", "-e", script, &program, key]);
+            let output = ask.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let look = || -> Vec<[i32; 3]> {
+            let seen = ask(LOOK, "");
+            let numbers = seen
+                .split_whitespace()
+                .map(|number| number.parse().unwrap());
+            let numbers: Vec<_> = numbers.collect();
+            numbers.as_chunks().0.to_vec()
+        };
+        let is_full = |window: &[i32; 3]| window[1] > 1000;
+        eventually("the player", || !look().is_empty());
+        settle();
+        let alone = look();
+        ask(PRESS, COMMA);
+        eventually("the settings, if this test may press keys", || {
+            look().len() == 2
+        });
+        settle();
+        let both = look();
+        ask(FILL_SCREEN, "yes");
+        eventually("the large settings", || look().iter().any(is_full));
+        settle();
+        let full = look();
+        ask(FILL_SCREEN, "no");
+        eventually("the usual windows", || {
+            let windows = look();
+            windows.len() == 2 && !windows.iter().any(is_full)
+        });
+        settle();
+        let after = look();
+        ask(PRESS, Q);
+        assert_eq!(window.0.wait().unwrap().code(), Some(0));
+        let levels = |windows: &[[i32; 3]]| -> Vec<i32> {
+            windows.iter().map(|[level, ..]| *level).collect()
+        };
+        assert_eq!(
+            (levels(&alone), levels(&both)),
+            (vec![level], vec![level; 2])
+        );
+        let is_player = |[_, width, _]: &[i32; 3]| (270..280).contains(width);
+        assert!(alone.iter().all(is_player), "{alone:?}");
+        assert!(!full.iter().any(is_player), "{full:?}");
+        let top = |windows: &[[i32; 3]]| {
+            let player = windows.iter().find(|window| is_player(window));
+            player.map(|[_, _, top]| *top)
+        };
+        assert_eq!(top(&after), top(&both));
+    }
 }
 
 fn a_person_mounts_and_unmounts() {

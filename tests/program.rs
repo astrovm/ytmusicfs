@@ -8,13 +8,16 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output, Stdio};
+use std::time::Duration;
 
 use fake_youtube::{Answer, YouTube, audio, eventually, search};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::json;
 use tempfile::TempDir;
+use ytmusicfs::config::Config;
 use ytmusicfs::store::Store;
+use ytmusicfs::system::{Platform, active_mounts};
 
 const ORIGIN: &str = "YTMUSICFS_TEST_ORIGIN";
 
@@ -22,7 +25,7 @@ fn main() -> ExitCode {
     if let Ok(origin) = std::env::var(ORIGIN) {
         return ytmusicfs::cli::main(&origin, &origin);
     }
-    let tests: [(&str, fn()); 11] = [
+    let tests: [(&str, fn()); 14] = [
         ("the_installed_program_works", the_installed_program_works),
         ("a_background_mount", a_background_mount),
         ("a_mount_that_fails", a_mount_that_fails),
@@ -36,6 +39,9 @@ fn main() -> ExitCode {
             a_mount_outlives_its_first_reader,
         ),
         ("a_signal_unmounts", a_signal_unmounts),
+        ("a_mount_after_a_crash", a_mount_after_a_crash),
+        ("two_mounts_at_once", two_mounts_at_once),
+        ("a_mount_waits_for_its_turn", a_mount_waits_for_its_turn),
         ("an_ignored_signal", an_ignored_signal),
         ("a_signal_while_repair_asks", a_signal_while_repair_asks),
         ("a_signal_before_the_mount", a_signal_before_the_mount),
@@ -195,6 +201,7 @@ fn the_installed_program_works() {
 /// Our copies of programs count too, and a service refers to an AppImage, not to its mount.
 fn a_service_starts_what_stays(home: &Path) {
     let program = Path::new(env!("CARGO_BIN_EXE_ytmusicfs"));
+    let is_mac = cfg!(target_os = "macos");
     let ours = home.join(".local/share/ytmusicfs/bin");
     fs::create_dir_all(&ours).unwrap();
     for name in ["deno", "systemctl"] {
@@ -212,12 +219,27 @@ fn a_service_starts_what_stays(home: &Path) {
     };
     let report: serde_json::Value = serde_json::from_str(&run(&["status", "--json"])).unwrap();
     assert_eq!(report["checks"]["js_runtime"], true);
-    assert_eq!(report["checks"]["yt_dlp"], false);
+    // A Mac may have the one of Homebrew, which is not in `PATH` for apps.
+    let homebrew = ["/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp"];
+    let is_there = is_mac && homebrew.iter().any(|program| Path::new(program).exists());
+    assert_eq!(report["checks"]["yt_dlp"], is_there);
     let config = r#"{"last_mount_point": "/music", "last_browser": "brave"}"#;
     fs::write(home.join(".config/ytmusicfs/config.json"), config).unwrap();
-    assert!(run(&["service", "install"]).contains("systemctl enable: ok"));
-    let service = fs::read_to_string(home.join(".config/systemd/user/ytmusicfs.service")).unwrap();
-    let start = "ExecStart=\"/apps/YTMusicFS.AppImage\" mount --foreground --log\n";
+    let (done, file, start) = if is_mac {
+        (
+            "Installed ",
+            "Library/LaunchAgents/io.github.astrovm.YTMusicFS.mount.plist",
+            "<string>/apps/YTMusicFS.AppImage</string>",
+        )
+    } else {
+        (
+            "systemctl enable: ok",
+            ".config/systemd/user/ytmusicfs.service",
+            "ExecStart=\"/apps/YTMusicFS.AppImage\" mount --foreground --log\n",
+        )
+    };
+    assert!(run(&["service", "install"]).contains(done));
+    let service = fs::read_to_string(home.join(file)).unwrap();
     assert!(service.contains(start), "{service}");
 }
 
@@ -272,7 +294,9 @@ fn a_mount_that_fails() {
 fn a_mount_without_settings_file() {
     let user = User::new();
     // Nothing can be saved there.
-    fs::create_dir_all(user.path(".config/ytmusicfs/config.json/folder")).unwrap();
+    for file in ["config.json", "mount.lock"] {
+        fs::create_dir_all(user.path(".config/ytmusicfs").join(file).join("folder")).unwrap();
+    }
     let text = user.mount();
     assert!(text.contains("Failed to save the settings: "), "{text}");
     assert!(user.is_mounted());
@@ -325,6 +349,102 @@ fn a_signal_unmounts() {
         assert_eq!(user.cookie_folders(), 0);
         assert_eq!(user.log().contains("Mounting at"), writes_log);
     }
+}
+
+/// launchd starts a mount that crashed again, while the old one is still in the mount table.
+fn a_mount_after_a_crash() {
+    let user = User::new();
+    let is_mac = Platform::HERE == Platform::Mac;
+    // Looking into the folder would wait for the program that is gone.
+    let is_mounted =
+        || !active_mounts(Platform::HERE, Path::new(Platform::HERE.mounts())).is_empty();
+    let end = |pid: u32| kill(Pid::from_raw(pid.cast_signed()), Signal::SIGKILL).unwrap();
+    let start = || {
+        let mut command = user.command(&["mount", "-f", "-m", "music", "-b", "brave"]);
+        command.stdout(Stdio::null()).spawn().unwrap()
+    };
+    let mut child = start();
+    eventually("the mount", || user.is_mounted());
+    end(child.id());
+    child.wait().unwrap();
+    if !is_mac {
+        // Nothing unmounts it there.
+        user.succeed(&["unmount"]);
+    }
+    let mut child = start();
+    let track = user.path("music/playlists/Mix/Artist - One.m4a");
+    eventually("the next mount", || {
+        fs::read(&track).is_ok_and(|bytes| bytes == audio(700_000, 1))
+    });
+    if is_mac {
+        // The part of the program that unmounts when the rest is gone.
+        let pid = child.id().to_string();
+        let parts = Command::new("/usr/bin/pgrep").args(["-P", &pid]).output();
+        let parts = String::from_utf8(parts.unwrap().stdout).unwrap();
+        assert_eq!(parts.lines().count(), 1, "{parts}");
+        end(parts.trim().parse().unwrap());
+    }
+    end(child.id());
+    child.wait().unwrap();
+    assert!(is_mounted());
+    user.succeed(&["unmount", "-m", "music"]);
+    assert!(!is_mounted());
+}
+
+/// The service and a person can start one at the same time.
+fn two_mounts_at_once() {
+    let user = User::new();
+    // Both would make the file of the cache.
+    user.succeed(&["mount", "-m", "music", "-b", "brave"]);
+    user.succeed(&["unmount"]);
+    let mut children = [(); 2].map(|()| {
+        let mut command = user.command(&["mount", "-f", "-m", "music", "-b", "brave"]);
+        command.stdout(Stdio::piped()).spawn().unwrap()
+    });
+    eventually("the end of one", || {
+        children
+            .iter_mut()
+            .any(|child| child.try_wait().unwrap().is_some())
+    });
+    let mounts = || active_mounts(Platform::HERE, Path::new(Platform::HERE.mounts()));
+    eventually("the mount", || !mounts().is_empty());
+    assert_eq!(mounts().len(), 1);
+    user.succeed(&["unmount"]);
+    assert_eq!(mounts().len(), 0);
+    let mut results = children.map(|child| {
+        let output = child.wait_with_output().unwrap();
+        let words = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.status.success() || words.contains("is already mounted"),
+            "{words}"
+        );
+        output.status.code()
+    });
+    results.sort_unstable();
+    assert_eq!(results, [Some(0), Some(1)]);
+}
+
+/// Another one looks whether it can mount, and has not mounted yet.
+fn a_mount_waits_for_its_turn() {
+    let user = User::new();
+    let config = Config::new(user.home.path(), None).unwrap();
+    let turn = config.take_turn("mount").unwrap();
+    let start = || {
+        let mut command = user.command(&["mount", "-f", "-m", "music", "-b", "brave"]);
+        let mut child = command.stdout(Stdio::null()).spawn().unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(!user.is_mounted());
+        child
+    };
+    let mut child = start();
+    kill(Pid::from_raw(child.id().cast_signed()), Signal::SIGTERM).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(128 + 15));
+    let mut child = start();
+    drop(turn);
+    eventually("the mount", || user.is_mounted());
+    user.succeed(&["unmount"]);
+    assert!(child.wait().unwrap().success());
 }
 
 /// For example `ytmusicfs mount | head -1`.

@@ -510,6 +510,14 @@ impl Core {
         self.wait_for(path, || self.peek_open(path))
     }
 
+    /// Whether the size of an open file is more than a guess.
+    pub fn knows_size(&self, file: &OpenFile) -> bool {
+        match file {
+            OpenFile::Status(_) => true,
+            OpenFile::Track(handle) => self.reader.knows_size(handle),
+        }
+    }
+
     /// Opens a song that does not have to be in the library. `path` is where the library has it,
     /// so that another video can replace a dead one.
     pub fn open_song(&self, id: &str, path: &str, seconds: Option<u64>) -> OpenFile {
@@ -899,6 +907,7 @@ pub mod tests {
     use crate::store::tests::{DAY, age};
     use crate::tools;
     use fake_youtube::{Answer, YouTube, audio, eventually, search};
+    use std::sync::mpsc::channel;
     use tempfile::TempDir;
 
     const LONG: Duration = Duration::from_secs(20);
@@ -1437,12 +1446,17 @@ pub mod tests {
     fn stopping_does_not_wait_forever() {
         let mut timing = quick();
         timing.shutdown = Duration::ZERO;
-        timing.refresh_delay = NEVER;
         let setup = setup(timing);
-        setup.core.start(false);
-        let start = Instant::now();
-        setup.core.stop();
-        assert!(start.elapsed() < LONG);
+        let (started, start) = channel();
+        let (_end, ended) = channel::<()>();
+        setup.core.tasks.spawn(Pool::Download, move || {
+            started.send(()).unwrap();
+            let _ended = ended.recv();
+        });
+        start.recv().unwrap();
+        let lines = logged(|| setup.core.stop());
+        let late = "Some background work did not end in time";
+        assert_eq!(lines, ["Shutting down", late]);
     }
 
     #[test]

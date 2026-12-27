@@ -12,6 +12,7 @@ use gpui::{
 };
 
 use crate::backend::{Backend, Change, Question, Repair, Report};
+use crate::desktop;
 use crate::frame;
 use crate::theme::Theme;
 use crate::widgets::{
@@ -93,23 +94,23 @@ pub struct Panel {
 }
 
 /// The keys mean something else in the other windows.
-const CONTEXT: Option<&str> = Some("Panel");
+pub const CONTEXT: Option<&str> = Some("Panel");
 
 /// Makes the keyboard shortcuts work.
 pub fn setup(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("tab", FocusNext, CONTEXT),
         KeyBinding::new("shift-tab", FocusPrevious, CONTEXT),
-        KeyBinding::new("ctrl-=", LargerText, CONTEXT),
-        KeyBinding::new("ctrl-+", LargerText, CONTEXT),
-        KeyBinding::new("ctrl--", SmallerText, CONTEXT),
-        KeyBinding::new("ctrl-0", UsualText, CONTEXT),
         KeyBinding::new("up", Scroll(-0.1), CONTEXT),
         KeyBinding::new("down", Scroll(0.1), CONTEXT),
         KeyBinding::new("pageup", Scroll(-0.9), CONTEXT),
         KeyBinding::new("pagedown", Scroll(0.9), CONTEXT),
         KeyBinding::new("home", Scroll(f32::NEG_INFINITY), CONTEXT),
         KeyBinding::new("end", Scroll(f32::INFINITY), CONTEXT),
+        KeyBinding::new("ctrl-=", LargerText, CONTEXT),
+        KeyBinding::new("ctrl-+", LargerText, CONTEXT),
+        KeyBinding::new("ctrl--", SmallerText, CONTEXT),
+        KeyBinding::new("ctrl-0", UsualText, CONTEXT),
         KeyBinding::new("ctrl-q", Quit, CONTEXT),
         KeyBinding::new("ctrl-w", Close, CONTEXT),
     ]);
@@ -218,6 +219,9 @@ impl Panel {
             .detach();
         // The desktop can switch between light and dark.
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+            .detach();
+        // The dialog that asks for a folder takes the keyboard.
+        cx.observe_window_activation(window, |_, _, _| desktop::follow())
             .detach();
         let poll = cx.spawn(async move |this, cx| Self::poll(this, cx).await);
         Self {
@@ -716,7 +720,7 @@ impl Panel {
             );
         }
         if !report.checks.fusermount {
-            let missing = problem("FUSE 3 is missing. It makes the music folder possible.");
+            let missing = problem(desktop::NO_FOLDER);
             problems.push(match &report.fuse_install_command {
                 Some(command) => {
                     let copied = command.clone();
@@ -735,7 +739,7 @@ impl Panel {
                             button("copy", "Copy command", false, theme, copy).into_any_element()
                         ]))
                 }
-                None => missing.child(text("run", "Install the package fuse3.")),
+                None => missing.child(text("run", desktop::GET_FOLDER)),
             });
         }
         if report.browser().is_none() {
@@ -1186,7 +1190,7 @@ mod tests {
         )]);
         panel.update(cx, |panel, _| panel.backend = fake.backend().with(prefix));
         click(cx, "Open folder");
-        assert_eq!(fake.calls()[0], "xdg-open /music");
+        assert_eq!(fake.calls()[0], format!("{} /music", desktop::OPEN));
         assert_shown(cx, &["Alert: Could not open /music"]);
     }
 
@@ -1270,7 +1274,7 @@ mod tests {
         assert_shown(
             cx,
             &[
-                "Label: FUSE 3 is missing. It makes the music folder possible.",
+                &format!("Label: {}", desktop::NO_FOLDER),
                 "Label: sudo apt install fuse3",
                 "Button: Mount (off)",
                 "Switch: Mount at login (off)",
@@ -1285,7 +1289,7 @@ mod tests {
             report["fuse_install_command"] = Value::Null;
         });
         wait_for_poll(cx);
-        assert_shown(cx, &["Label: Install the package fuse3."]);
+        assert_shown(cx, &[&format!("Label: {}", desktop::GET_FOLDER)]);
         assert_not_shown(cx, "Copy command");
     }
 

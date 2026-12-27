@@ -64,6 +64,8 @@ pub struct Settings {
     pub counts_down: bool,
     /// Nothing until someone chose: then it depends on the screen.
     pub is_double: Option<bool>,
+    /// Whether it stays above other windows. On Linux, only the desktop knows that.
+    pub is_above: bool,
     pub has_equalizer: bool,
     pub has_list: bool,
     /// The main window, the equalizer and the playlist show only their title.
@@ -101,6 +103,7 @@ impl Default for Settings {
             repeats: false,
             counts_down: false,
             is_double: None,
+            is_above: false,
             has_equalizer: true,
             has_list: true,
             shades: [false; 3],
