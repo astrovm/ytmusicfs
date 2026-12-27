@@ -523,6 +523,14 @@ impl Core {
         }
     }
 
+    /// Why an open file cannot be read, when something on this computer has to change first.
+    pub fn problem<'a>(&self, file: &'a OpenFile) -> Option<&'a str> {
+        match file {
+            OpenFile::Status(_) => None,
+            OpenFile::Track(handle) => handle.problem(),
+        }
+    }
+
     /// Opens a song that does not have to be in the library. `path` is where the library has it,
     /// so that another video can replace a dead one.
     pub fn open_song(&self, id: &str, path: &str, seconds: Option<u64>) -> OpenFile {
@@ -1278,6 +1286,7 @@ pub mod tests {
         assert_eq!(final_size, None);
         // It was written for this reader, so nothing has to load.
         assert!(core.knows_size(&file));
+        assert_eq!(core.problem(&file), None);
         let text = core.read(&file, 0, 1 << 20).unwrap();
         assert_eq!(text.last(), Some(&b'\n'));
         assert_eq!(core.read(&file, 5, 10).unwrap(), text[5..15]);

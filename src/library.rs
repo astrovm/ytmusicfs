@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::api::{Api, LibraryItem, Song, join_artists, without_topic};
 use crate::store::{MAX_AGE_SECONDS, Saved, Source, Store};
 use crate::util::{is_within, lock, system_time, unix_now};
-use crate::ytdlp::{self, Playlist, YtDlp, is_partial};
+use crate::ytdlp::{self, Playlist, Refused, YtDlp, is_partial};
 
 pub const PLAYLISTS: &str = "/playlists";
 pub const ALBUMS: &str = "/albums";
@@ -482,7 +482,10 @@ impl Library {
             Ok(playlist) => playlist,
             Err(error) => {
                 warn!("Failed to fetch {}: {error:#}", folder.path);
-                self.hold(folder, Err(format!("{error:#}")));
+                // Nothing was sent for this one, and the next try can work.
+                if !error.is::<Refused>() {
+                    self.hold(folder, Err(format!("{error:#}")));
+                }
                 return Err(error);
             }
         };
@@ -965,7 +968,9 @@ fn sanitize(title: &str) -> String {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::browsers::Guard;
     use crate::store::tests::{DAY, age};
+    use crate::system::{Platform, Privacy};
     use fake_youtube::{Answer, YouTube, eventually, playlist};
     use proptest::prelude::*;
     use tempfile::TempDir;
@@ -1021,6 +1026,31 @@ mod tests {
             artists: vec!["Artist".into()],
             duration: Some(61),
         }
+    }
+
+    #[test]
+    fn a_folder_loads_as_soon_as_macos_allows_it() {
+        let setup = setup();
+        setup.youtube.set_playlist("PL1", &[ONE]);
+        let home = tempfile::tempdir().unwrap();
+        let profiles = "Library/Application Support/BraveSoftware/Brave-Browser";
+        let refused = home.path().join(profiles).join("refused");
+        std::fs::create_dir_all(&refused).unwrap();
+        let privacy = Privacy {
+            has_app: |_| true,
+            refuses: |folder| folder.join("refused").exists(),
+            in_terminal: false,
+        };
+        let guard = Guard::new(Platform::Mac, home.path(), privacy, "brave");
+        let ytdlp = YtDlp::new(setup.youtube.ytdlp(), "brave").unwrap();
+        let library = Library {
+            ytdlp: Arc::new(ytdlp.with_guard(guard)),
+            ..setup.library
+        };
+        let error = library.listing(&mix()).unwrap_err().to_string();
+        assert!(error.starts_with("macOS does not let YTMusicFS read"));
+        std::fs::remove_dir(refused).unwrap();
+        assert_eq!(library.listing(&mix()).unwrap().tracks.len(), 1);
     }
 
     #[test]

@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+use nix::errno::Errno;
 
 /// The first version that can mount a folder without a kernel extension.
 const FIRST_MAC: u32 = 27;
@@ -74,8 +75,12 @@ impl Privacy {
 }
 
 pub fn refuses(folder: &Path) -> bool {
-    let error = std::fs::read_dir(folder).err();
-    error.is_some_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+    std::fs::read_dir(folder).is_err_and(|error| is_refusal(&error))
+}
+
+/// Whether macOS refused it. Files that belong to someone else give another error.
+fn is_refusal(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(Errno::EPERM as i32)
 }
 
 #[cfg(target_os = "macos")]
@@ -333,6 +338,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         assert!(!refuses(folder.path()));
         assert!(!refuses(&folder.path().join("missing")));
+        // No setting of macOS opens what belongs to someone else.
         let closed = folder.path().join("closed");
         std::fs::create_dir(&closed).unwrap();
         std::fs::set_permissions(&closed, PermissionsExt::from_mode(0o000)).unwrap();
@@ -340,9 +346,12 @@ mod tests {
             // In a container, tests have all rights. This thread gives them up.
             #[cfg(target_os = "linux")]
             nix::unistd::setfsuid(nix::unistd::Uid::from_raw(65_534));
-            refuses(&closed)
+            let error = std::fs::read_dir(&closed).unwrap_err();
+            (refuses(&closed), error.kind(), is_refusal(&error))
         });
-        assert!(answer.join().unwrap());
+        let denied = (false, io::ErrorKind::PermissionDenied, false);
+        assert_eq!(answer.join().unwrap(), denied);
+        assert!(is_refusal(&Errno::EPERM.into()));
     }
 
     #[test]

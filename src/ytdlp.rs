@@ -78,15 +78,31 @@ pub enum StreamError {
     /// YouTube says the track is gone.
     Unavailable(String),
     Failed(String),
+    /// Something on this computer has to change first. YouTube was not even asked.
+    Here(String),
 }
 
 impl std::fmt::Display for StreamError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unavailable(reason) | Self::Failed(reason) => f.write_str(reason),
+            Self::Unavailable(reason) | Self::Failed(reason) | Self::Here(reason) => {
+                f.write_str(reason)
+            }
         }
     }
 }
+
+/// macOS keeps the browser from this program. Someone can allow it at any moment.
+#[derive(Debug)]
+pub struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
 
 struct Jar {
     session: Session,
@@ -210,7 +226,7 @@ impl YtDlp {
     fn export_cookies(&self, is_first: bool) -> Result<Session> {
         let guard = self.guard.as_ref();
         if let Some(problem) = guard.and_then(Guard::problem) {
-            bail!(problem);
+            bail!(Refused(problem));
         }
         // The window shows this while macOS asks.
         let hint = guard.filter(|_| is_first).map_or("", Guard::hint);
@@ -396,7 +412,7 @@ impl YtDlp {
         }
         let output = self
             .fetch(&options, &format!("https://music.youtube.com/watch?v={id}"))
-            .map_err(|error| StreamError::Failed(format!("{error:#}")))?;
+            .map_err(|error| StreamError::Here(format!("{error:#}")))?;
         parse_stream(&output.stdout).ok_or_else(|| {
             let reason = complaint(&output);
             let says = |texts: &[&str]| texts.iter().any(|text| reason.contains(text));
@@ -985,6 +1001,6 @@ mod tests {
         let error = ytdlp.playlist("PL1").unwrap_err();
         assert_eq!(error.to_string(), "Shutting down");
         let error = ytdlp.stream("a").unwrap_err();
-        assert!(matches!(error, StreamError::Failed(text) if text == "Shutting down"));
+        assert!(matches!(error, StreamError::Here(text) if text == "Shutting down"));
     }
 }

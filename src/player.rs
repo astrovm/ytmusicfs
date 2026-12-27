@@ -249,7 +249,10 @@ impl Player<'_> {
         let bytes = self.core.read(&file, offset, size.min(MAX_READ));
         let bytes = bytes.map_err(|error| match error {
             Errno::ENOENT => anyhow::anyhow!("This song is not available anymore"),
-            _ => anyhow::anyhow!("YouTube did not send this song"),
+            _ => {
+                let problem = self.core.problem(&file);
+                anyhow::anyhow!("{}", problem.unwrap_or("YouTube did not send this song"))
+            }
         })?;
         // The first read finds out how large the song really is.
         let total = self.core.open_attributes(&file).size;
@@ -867,6 +870,20 @@ mod tests {
         }
         let error = window.error(json!({"do": "open", "song": "../file"}));
         assert_eq!(error, "This is not a song");
+        window.close();
+    }
+
+    #[test]
+    fn what_is_wrong_here_is_not_the_fault_of_youtube() {
+        let first = window();
+        first.setup.youtube.set_cookies(None);
+        let mut window = first.reopen_after(0.);
+        let file = window.ask(json!({"do": "open", "song": "a1"}))["id"].clone();
+        let read = json!({"do": "read", "file": file, "offset": 0, "size": 1});
+        for _ in 0..2 {
+            let expected = "Failed to read cookies from brave: You must provide at least one URL.";
+            assert_eq!(window.error(read.clone()), expected);
+        }
         window.close();
     }
 

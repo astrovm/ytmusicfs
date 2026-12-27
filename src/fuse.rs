@@ -117,8 +117,8 @@ struct Shared {
     files: Mutex<Opened<Open>>,
     /// The last size of each file that the kernel was told.
     sizes: Mutex<HashMap<INodeNo, u64>>,
-    /// How many questions about each file come from a Mac that opens it.
-    opening: Mutex<HashMap<INodeNo, usize>>,
+    /// How many of the next questions about each file come from a Mac that opens or closes it.
+    passing: Mutex<HashMap<INodeNo, usize>>,
     folders: Mutex<Opened<Vec<Listed>>>,
 }
 
@@ -164,23 +164,23 @@ impl Shared {
         handle.and_then(|handle| files.get(handle)).or_else(same)
     }
 
-    /// Opens a file for the kernel.
-    fn add(&self, number: INodeNo, file: OpenFile) -> FileHandle {
+    /// A Mac asks about a file as a part of opening and closing it. It lets nobody use the folder
+    /// until the first answer, and nobody wants to know the second one.
+    fn expect_question(&self, number: INodeNo) {
         if self.platform == Platform::Mac {
-            *lock(&self.opening).entry(number).or_default() += 1;
+            *lock(&self.passing).entry(number).or_default() += 1;
         }
-        lock(&self.files).add(Open { number, file })
     }
 
-    /// Whether a Mac asks this to open the file. It lets nobody use the folder until the answer.
-    fn is_opening(&self, number: INodeNo) -> bool {
-        let mut opening = lock(&self.opening);
-        let Some(count) = opening.get_mut(&number) else {
+    /// Whether this question about a file is one of those.
+    fn is_passing(&self, number: INodeNo) -> bool {
+        let mut passing = lock(&self.passing);
+        let Some(count) = passing.get_mut(&number) else {
             return false;
         };
         *count -= 1;
         if *count == 0 {
-            opening.remove(&number);
+            passing.remove(&number);
         }
         true
     }
@@ -189,7 +189,7 @@ impl Shared {
     /// end off or add zeros to it.
     fn would_guess(&self, number: INodeNo, open: &Open) -> bool {
         let is_mac = self.platform == Platform::Mac;
-        is_mac && !self.is_opening(number) && !self.core.knows_size(&open.file)
+        is_mac && !self.is_passing(number) && !self.core.knows_size(&open.file)
     }
 
     fn path(&self, number: INodeNo) -> Result<Arc<str>, Errno> {
@@ -240,7 +240,7 @@ impl Fuse {
                 inodes: Mutex::new(Inodes::new()),
                 files: Opened::new(),
                 sizes: Mutex::default(),
-                opening: Mutex::default(),
+                passing: Mutex::default(),
                 folders: Opened::new(),
             }),
         }
@@ -343,11 +343,14 @@ impl Filesystem for Fuse {
                 is_right.then(|| Ok(shared.core.open_attributes(&open.file)))
             },
             move |shared, path| {
-                let Some(open) = shared.open_file(number, handle) else {
+                let open = shared.open_file(number, handle);
+                let Some(open) = open.filter(|_| shared.platform == Platform::Mac) else {
                     return shared.core.attributes(path);
                 };
-                // The answer tells the size, and stays for the next read.
-                shared.core.read(&open.file, 0, 1)?;
+                // The answer tells the size, and stays for the next read. Without one, a guess is
+                // better than an error: after that, a Mac does not close the file anymore, and
+                // whoever reads it gets the error.
+                let _failed = shared.core.read(&open.file, 0, 1);
                 Ok(shared.core.open_attributes(&open.file))
             },
             move |shared, reply, result| {
@@ -443,7 +446,9 @@ impl Filesystem for Fuse {
                     } else {
                         FopenFlags::FOPEN_DIRECT_IO
                     };
-                    reply.opened(shared.add(number, file), flags);
+                    let handle = lock(&shared.files).add(Open { number, file });
+                    shared.expect_question(number);
+                    reply.opened(handle, flags);
                 }
                 Err(error) => reply.error(error),
             },
@@ -475,10 +480,23 @@ impl Filesystem for Fuse {
         );
     }
 
+    /// Someone closes the file.
+    fn flush(
+        &self,
+        _request: &Request,
+        number: INodeNo,
+        _handle: FileHandle,
+        _lock_owner: LockOwner,
+        reply: ReplyEmpty,
+    ) {
+        self.shared.expect_question(number);
+        reply.ok();
+    }
+
     fn release(
         &self,
         _request: &Request,
-        _number: INodeNo,
+        number: INodeNo,
         handle: FileHandle,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
@@ -487,6 +505,10 @@ impl Filesystem for Fuse {
     ) {
         let file = lock(&self.shared.files).remove(handle);
         let _closed = file.inspect(|open| self.shared.core.close(&open.file));
+        if self.shared.open_file(number, None).is_none() {
+            // Not every way to open or close a file comes with a question.
+            lock(&self.shared.passing).remove(&number);
+        }
         reply.ok();
     }
 }
@@ -557,9 +579,62 @@ mod tests {
         assert_eq!(names(&path("playlists/Mix")).len(), 2);
         assert!(fs::read(&track).unwrap() == data);
         assert!(!slow.is_finished());
+        // An error would make a Mac forget to close the file.
         setup.core.stop();
-        assert!(slow.join().unwrap().is_err());
+        assert_eq!(slow.join().unwrap().unwrap().len(), 100 * 34 * 1024);
         drop((file, files, mounted));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_mac_closes_a_file_without_waiting() {
+        let setup = setup(quick());
+        let folder = tempfile::tempdir().unwrap();
+        let fuse = Fuse::new(Arc::clone(&setup.core), Platform::Mac);
+        let shared = Arc::clone(&fuse.shared);
+        let config = crate::mount::config();
+        let mounted = fuser::spawn_mount(fuse, folder.path(), &config).unwrap();
+        let open = || File::open(folder.path().join("playlists/Mix/Artist - Two.m4a")).unwrap();
+        let size = |file: &File| file.metadata().unwrap().len();
+        let (one, other) = (open(), open());
+        assert_eq!([size(&one), size(&other)], [100 * 34 * 1024; 2]);
+        assert!(lock(&shared.passing).is_empty());
+        // This kernel does not ask at the end, so the question comes from the other one.
+        drop(one);
+        assert_eq!(size(&other), 100 * 34 * 1024);
+        assert_eq!(setup.youtube.calls_about("a2"), 0);
+        assert_eq!(size(&other), 5000);
+        // What nobody asked is forgotten with the file.
+        drop(other);
+        eventually("the end", || lock(&shared.files).items.is_empty());
+        eventually("the questions", || lock(&shared.passing).is_empty());
+        drop(mounted);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_mac_can_try_a_song_again() {
+        let setup = setup(quick());
+        let folder = tempfile::tempdir().unwrap();
+        let fuse = Fuse::new(Arc::clone(&setup.core), Platform::Mac);
+        let config = crate::mount::config();
+        let mounted = fuser::spawn_mount(fuse, folder.path(), &config).unwrap();
+        let track = folder.path().join("playlists/Mix/Artist - One.m4a");
+        let guess = 61 * 34 * 1024;
+        let size = |file: &File| file.metadata().unwrap().len();
+        setup.youtube.set_ytdlp("a1", &["ERROR: Offline".into()]);
+        let failed = File::open(&track).unwrap();
+        assert_eq!([size(&failed); 2], [guess; 2]);
+        assert_eq!(size(&failed), guess);
+        assert!(failed.read_at(&mut [0; 10], 0).is_err());
+        // Nobody closed the first one yet.
+        let data = audio(700_000, 1);
+        setup.youtube.set_track("a1", "141", &data);
+        assert_eq!(fs::metadata(&track).unwrap().len(), guess);
+        assert!(fs::read(&track).unwrap() == data);
+        drop(failed);
+        assert_eq!(fs::metadata(&track).unwrap().len(), 700_000);
+        drop(mounted);
     }
 
     #[test]

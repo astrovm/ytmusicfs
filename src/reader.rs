@@ -80,6 +80,8 @@ pub struct Handle {
     /// The size in the format that this handle reads, once it is known. Another handle can
     /// read the track in another format.
     size: OnceLock<u64>,
+    /// What has to change on this computer before the track can be read.
+    problem: OnceLock<String>,
     /// When its folder was fetched.
     pub time: SystemTime,
     opened: Instant,
@@ -106,6 +108,7 @@ impl Handle {
             replacement: OnceLock::new(),
             estimated_size,
             size: OnceLock::new(),
+            problem: OnceLock::new(),
             time,
             opened: Instant::now(),
             state: Mutex::new(State {
@@ -133,6 +136,10 @@ impl Handle {
 
     fn id(&self) -> &str {
         self.replacement.get().unwrap_or(&self.id)
+    }
+
+    pub fn problem(&self) -> Option<&str> {
+        self.problem.get().map(String::as_str)
     }
 }
 
@@ -334,7 +341,13 @@ impl Reader {
             info!("Playing {id} instead of {} for {path}", handle.id());
             stream = self.streams.get(handle.replacement.get_or_init(|| id));
         }
-        let stream = stream.map_err(|_| Errno::EIO)?;
+        let stream = stream.map_err(|error| {
+            if let StreamError::Here(problem) = error {
+                // The first one stays, and there is only one.
+                let _known = handle.problem.set(problem);
+            }
+            Errno::EIO
+        })?;
         match &state.format {
             Some(format) if *format != stream.format => {
                 warn!(
@@ -386,7 +399,7 @@ impl Reader {
                 self.repairer.repair_track(id, path);
                 false
             }
-            Err(StreamError::Failed(_)) => false,
+            Err(_) => false,
         }
     }
 

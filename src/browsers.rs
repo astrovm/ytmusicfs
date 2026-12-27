@@ -155,12 +155,15 @@ pub struct Guard {
 }
 
 impl Guard {
-    /// `browser` is what `yt-dlp` takes: `NAME`, `NAME:PROFILE` or `NAME:/its/folder`.
+    /// `browser` is what `yt-dlp` takes: `NAME`, `NAME:PROFILE` or `NAME:/its/folder`. After
+    /// those can come `::CONTAINER`, and after the name `+KEYRING`.
     pub fn new(platform: Platform, home: &Path, privacy: Privacy, browser: &str) -> Option<Self> {
         if platform == Platform::Linux {
             return None;
         }
+        let (browser, _) = browser.split_once("::").unwrap_or((browser, ""));
         let (name, profile) = browser.split_once(':').unwrap_or((browser, ""));
+        let (name, _) = name.split_once('+').unwrap_or((name, ""));
         let is_it = |other: &str| name.eq_ignore_ascii_case(other);
         let known = BROWSERS.iter().find(|browser| is_it(browser.name));
         let (label, folder, app, has_key) = match known {
@@ -175,10 +178,10 @@ impl Guard {
         };
         Some(Self {
             label,
-            folder: if profile.contains('/') {
-                profile.into()
-            } else {
-                folder
+            folder: match profile.strip_prefix("~/") {
+                Some(inside) => home.join(inside),
+                None if profile.contains('/') => profile.into(),
+                None => folder,
             },
             app,
             has_key,
@@ -373,6 +376,16 @@ mod tests {
                 own_brave.as_str(),
                 own,
                 format!(" of Brave. Turn on Brave for YTMusicFS {files}"),
+            ),
+            (
+                "chrome+keychain:~/mine",
+                home.path().join("mine"),
+                format!(" of Chrome. Turn on Chrome for YTMusicFS {files}"),
+            ),
+            (
+                "vivaldi::Work",
+                support.join("Vivaldi"),
+                format!(" of Vivaldi. Turn on Vivaldi for YTMusicFS {files}"),
             ),
             (
                 "firefox",
