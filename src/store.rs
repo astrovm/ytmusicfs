@@ -52,11 +52,12 @@ struct Row<T> {
     source: Option<Source>,
 }
 
-/// The playlist or album that a saved list is about, because another one can get the same key.
+/// What a saved value is about, because another one can get the same key: the playlist or album of
+/// a list, or the format of an audio file with this size.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Source {
     pub id: String,
-    /// When YouTube sent the list. Later changes do not count.
+    /// When YouTube sent it. Later changes do not count.
     pub fetched: f64,
 }
 
@@ -173,6 +174,15 @@ impl Store {
 
     pub fn delete(&self, key: &str) {
         let deleted = lock(&self.connection).execute(DELETE, [short_key(key)]);
+        or_warn(deleted, "write");
+    }
+
+    /// Deletes a number, unless someone has saved another one.
+    pub fn delete_number(&self, key: &str, number: u64) {
+        let deleted = lock(&self.connection).execute(
+            &format!("{DELETE} AND json_extract(entry, '$.data') = ?2"),
+            (short_key(key), number.cast_signed()),
+        );
         or_warn(deleted, "write");
     }
 
@@ -444,6 +454,18 @@ pub mod tests {
             found,
             [(None, json!(12)), (Some("abc".to_owned()), json!(10))]
         );
+    }
+
+    #[test]
+    fn only_the_known_number_is_deleted() {
+        let (_folder, store) = open();
+        store.set("filesize:a b", 10);
+        store.set("filesize:c", 10);
+        store.delete_number("filesize:a b", 9);
+        assert_eq!(store.get("filesize:a b").unwrap().value, 10);
+        store.delete_number("filesize:a b", 10);
+        assert_eq!(store.get("filesize:a b"), None);
+        assert!(store.get("filesize:c").is_some());
     }
 
     #[test]

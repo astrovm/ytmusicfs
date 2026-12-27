@@ -420,7 +420,7 @@ impl Core {
     }
 
     fn track_size(&self, track: &Track) -> u64 {
-        let known = self.audio.size(&track.id);
+        let known = self.audio.size(&track.id, None);
         known.unwrap_or_else(|| estimated_size(track.duration_seconds))
     }
 
@@ -541,7 +541,7 @@ impl Core {
     /// Opens a song that does not have to be in the library. `path` is where the library has it,
     /// so that another video can replace a dead one.
     pub fn open_song(&self, id: &str, path: &str, seconds: Option<u64>) -> OpenFile {
-        let size = self.audio.size(id);
+        let size = self.audio.size(id, None);
         let size = size.unwrap_or_else(|| estimated_size(seconds));
         let handle = Handle::new(path, id, size, SystemTime::now());
         OpenFile::Track(Box::new(handle))
@@ -1775,7 +1775,7 @@ pub mod tests {
         };
         let left = || {
             let listing = core.library.peek("/playlists/Mix").is_some();
-            let sizes = ["a1", "other"].map(|id| core.audio.size(id));
+            let sizes = ["a1", "other"].map(|id| core.audio.size(id, None));
             (listing, core.audio.is_complete("a1"), sizes)
         };
         download();
