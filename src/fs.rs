@@ -523,6 +523,13 @@ impl Core {
         }
     }
 
+    /// Waits for the size of an open file.
+    pub fn learn_size(&self, file: &OpenFile) {
+        if let OpenFile::Track(handle) = file {
+            self.reader.learn_size(handle);
+        }
+    }
+
     /// Why an open file cannot be read, when something on this computer has to change first.
     pub fn problem<'a>(&self, file: &'a OpenFile) -> Option<&'a str> {
         match file {
@@ -623,6 +630,14 @@ impl Core {
         }
         self.peek_read(file, offset, size)
             .unwrap_or(Err(Errno::EIO))
+    }
+
+    /// Closes a file without waiting. Returns whether it could.
+    pub fn try_close(&self, file: &OpenFile) -> bool {
+        match file {
+            OpenFile::Status(_) => true,
+            OpenFile::Track(handle) => self.reader.try_close(handle),
+        }
     }
 
     pub fn close(&self, file: &OpenFile) {

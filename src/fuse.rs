@@ -325,10 +325,9 @@ impl Filesystem for Fuse {
                 let Some(open) = open.filter(|_| shared.platform == Platform::Mac) else {
                     return shared.core.attributes(path);
                 };
-                // The answer tells the size, and stays for the next read. Without one, a guess is
-                // better than an error: after that, a Mac does not close the file anymore, and
-                // whoever reads it gets the error.
-                let _failed = shared.core.read(&open.file, 0, 1);
+                // Without an answer, a guess is better than an error: after that, a Mac does not
+                // close the file anymore. Whoever reads it then gets the error.
+                shared.core.learn_size(&open.file);
                 Ok(shared.core.open_attributes(&open.file))
             },
             move |shared, reply, result| {
@@ -468,7 +467,13 @@ impl Filesystem for Fuse {
         reply: ReplyEmpty,
     ) {
         let file = lock(&self.shared.files).remove(handle);
-        let _closed = file.inspect(|open| self.shared.core.close(&open.file));
+        if let Some(open) = file
+            && !self.shared.core.try_close(&open.file)
+        {
+            // Someone else still waits for the size, and everyone else must not.
+            let shared = Arc::clone(&self.shared);
+            let _started = spawn("release", move || shared.core.close(&open.file));
+        }
         reply.ok();
     }
 }
@@ -535,6 +540,30 @@ mod tests {
         setup.core.stop();
         assert_eq!(slow.join().unwrap().unwrap().len(), 100 * 34 * 1024);
         drop((file, files, mounted));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_song_can_be_closed_while_someone_waits_for_its_size() {
+        let setup = setup(quick());
+        setup.youtube.set_ytdlp("a2", &["HANG".into()]);
+        let folder = tempfile::tempdir().unwrap();
+        let fuse = Fuse::new(Arc::clone(&setup.core), Platform::Mac);
+        let config = crate::mount::config();
+        let mounted = fuser::spawn_mount(fuse, folder.path(), &config).unwrap();
+        let track = folder.path().join("playlists/Mix/Artist - Two.m4a");
+        let open = File::open(&track).unwrap();
+        let slow = std::thread::spawn(move || fs::metadata(track).unwrap().len());
+        eventually("the slow track", || setup.youtube.calls_about("a2") == 1);
+        drop(open);
+        // Everyone else can go on.
+        assert_eq!(names(&folder.path().join("playlists/Mix")).len(), 2);
+        assert_eq!(setup.core.closed_songs(), 0);
+        assert!(!slow.is_finished());
+        setup.core.stop();
+        slow.join().unwrap();
+        eventually("the end of the file", || setup.core.closed_songs() == 1);
+        drop(mounted);
     }
 
     /// Finder does this with every song that it shows.

@@ -11,6 +11,9 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use nix::errno::Errno;
 
+/// The name by which macOS knows the app.
+pub const APP: &str = "io.github.astrovm.YTMusicFS";
+
 /// The first version that can mount a folder without a kernel extension.
 const FIRST_MAC: u32 = 27;
 
@@ -61,6 +64,12 @@ pub struct Privacy {
     pub refuses: fn(&Path) -> bool,
     /// macOS then has the switches under the name of the terminal.
     pub in_terminal: bool,
+}
+
+/// Whether a terminal started this program. An app that a terminal opens gets the variables of
+/// the terminal too, but this one has its own name.
+pub fn in_terminal(variable: impl Fn(&str) -> Option<OsString>) -> bool {
+    variable("TERM").is_some() && variable("__CFBundleIdentifier").is_none_or(|name| name != APP)
 }
 
 impl Privacy {
@@ -375,6 +384,25 @@ mod tests {
             .env(REFUSED, &path)
             .status();
         assert!(status.unwrap().success());
+    }
+
+    #[test]
+    fn an_app_that_a_terminal_opens_is_not_the_terminal() {
+        let terminal = ("TERM", "xterm-256color");
+        let name = |name| ("__CFBundleIdentifier", name);
+        for (variables, expected) in [
+            (vec![], false),
+            (vec![name(APP)], false),
+            (vec![terminal], true),
+            (vec![terminal, name("com.apple.Terminal")], true),
+            (vec![terminal, name(APP)], false),
+        ] {
+            let find = |wanted: &str| {
+                let found = variables.iter().find(|(name, _)| *name == wanted);
+                found.map(|(_, value)| (*value).into())
+            };
+            assert_eq!(in_terminal(find), expected, "{variables:?}");
+        }
     }
 
     #[test]

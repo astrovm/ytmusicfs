@@ -371,6 +371,9 @@ impl AudioCache {
         if state.downloads.contains_key(id) || state.complete.contains_key(id) {
             return;
         }
+        // It was the size in the other format.
+        state.sizes.remove(id);
+        self.store.delete(&size_key(id));
         // The lock ends with the file.
         let file = OpenOptions::new()
             .write(true)
@@ -1637,8 +1640,13 @@ mod tests {
         setup.write("audio/a.m4a", b"abc");
         setup.write("audio/a.status", b"partial:140");
         assert!(setup.cache.read("a", None, 0, 3).is_some());
+        setup.cache.set_size("a", 3);
         setup.cache.drop_pieces("a");
         assert_eq!(setup.cache.read("a", None, 0, 3), None);
+        // The other format has another size.
+        assert_eq!(setup.cache.size("a"), None);
+        setup.cache.reload();
+        assert_eq!(setup.cache.size("a"), None);
         assert!(!setup.path("ranges/140/a").exists());
         assert!(!setup.path("audio/a.status").exists());
         assert_eq!(std::fs::read(setup.path("audio/a.m4a")).unwrap(), b"");
@@ -1648,6 +1656,7 @@ mod tests {
         setup.write("audio/b.status", b"complete:140");
         setup.cache.reload();
         setup.cache.drop_pieces("b");
+        assert_eq!(setup.cache.size("b"), Some(3));
         assert!(setup.cache.open("b").is_some());
         assert_eq!(std::fs::read(setup.path("audio/b.m4a")).unwrap(), b"abc");
         // Nothing to keep for a finished track.

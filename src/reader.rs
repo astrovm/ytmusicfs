@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use log::{info, warn};
@@ -29,6 +29,9 @@ const DOWNLOAD_AFTER: u64 = 512 * 1024;
 /// File managers and players look for tags at the end of a file.
 const TAIL: u64 = 512 * 1024;
 const MIN_TAIL_START: u64 = 1024 * 1024;
+/// How long a track that failed is not tried again. A program that got a guess instead of the size
+/// reads the track at once, and must not get it then.
+const FAILURE: Duration = Duration::from_secs(10);
 const RECENT_HANDLES: usize = 100;
 const RECORDED_RANGES: usize = 12;
 
@@ -59,8 +62,8 @@ struct State {
     format: Option<String>,
     file: Option<File>,
     stream: Option<Arc<Stream>>,
-    /// Finding the stream failed, and will not be tried again for this handle.
-    error: Option<Errno>,
+    /// Why this handle does not read, and since when.
+    failure: Option<(Errno, Instant)>,
     buffers: VecDeque<Buffer>,
     window: u64,
     streamed: u64,
@@ -115,7 +118,7 @@ impl Handle {
                 format: None,
                 file: None,
                 stream: None,
-                error: None,
+                failure: None,
                 buffers: VecDeque::new(),
                 window: 0,
                 streamed: 0,
@@ -150,6 +153,13 @@ impl State {
         if self.read_ranges.len() < RECORDED_RANGES {
             self.read_ranges.push((offset, size));
         }
+    }
+
+    /// The failure that whoever has the track open gets, too. On a Mac, all programs share one
+    /// handle, so a track that failed has to work again without being closed.
+    fn recent_failure(&self) -> Option<Errno> {
+        let recent = self.failure.filter(|(_, time)| time.elapsed() < FAILURE);
+        recent.map(|(error, _)| error)
     }
 
     /// How much to ask for: more while the player reads on, less after it jumps.
@@ -200,6 +210,21 @@ impl Reader {
         known.or_else(|| self.audio.size(handle.id()))
     }
 
+    /// Finds out the size of an open track. When nobody can, the handle does not read for some
+    /// time: whoever believes a guess would cut the end of the track off, or add zeros to it.
+    pub fn learn_size(&self, handle: &Handle) {
+        let mut state = lock(&handle.state);
+        if self.knows_size(handle) || state.recent_failure().is_some() {
+            return;
+        }
+        // The start can be on disk while nobody knows the size, so this asks for it again.
+        let result = self.read_remote(handle, &mut state, 0, 1);
+        if !self.knows_size(handle) {
+            let error = result.err().unwrap_or(Errno::EIO);
+            state.failure = Some((error, Instant::now()));
+        }
+    }
+
     /// Reads without waiting for the network. `None` means that [`Self::read`] has to.
     pub fn try_read(
         &self,
@@ -227,7 +252,7 @@ impl Reader {
         offset: u64,
         size: usize,
     ) -> Option<Result<Vec<u8>, Errno>> {
-        if let Some(error) = state.error {
+        if let Some(error) = state.recent_failure() {
             return Some(Err(error));
         }
         let known_size = if state.format.is_some() {
@@ -308,13 +333,14 @@ impl Reader {
         Ok(answer)
     }
 
-    /// The stream of a handle. A failure is final for the handle.
+    /// The stream of a handle. A failure stays for some time.
     fn stream(&self, handle: &Handle, state: &mut State) -> Result<Arc<Stream>, Errno> {
         if let Some(stream) = &state.stream {
             return Ok(Arc::clone(stream));
         }
         let found = self.find_stream(handle, state);
-        state.error = found.as_ref().err().copied();
+        let error = found.as_ref().err().copied();
+        state.failure = error.map(|error| (error, Instant::now()));
         state.stream = found.as_ref().ok().cloned();
         found
     }
@@ -403,9 +429,19 @@ impl Reader {
         }
     }
 
-    /// Records how a handle was used, for `status.json`.
+    /// Closes a handle without waiting. Returns whether it could: someone else can still ask for
+    /// the size of the track.
+    pub fn try_close(&self, handle: &Handle) -> bool {
+        let state = handle.state.try_lock();
+        state.map(|state| self.report(handle, &state)).is_ok()
+    }
+
     pub fn close(&self, handle: &Handle) {
-        let state: MutexGuard<State> = lock(&handle.state);
+        self.report(handle, &lock(&handle.state));
+    }
+
+    /// Records how a handle was used, for `status.json`.
+    fn report(&self, handle: &Handle, state: &State) {
         let mut recent = lock(&self.recent);
         recent.truncate(RECENT_HANDLES - 1);
         recent.push_front(json!({
@@ -847,15 +883,76 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_search_ends_the_handle_and_not_the_track() {
+    fn a_failed_search_rests_and_ends() {
         let setup = setup();
         setup.youtube.set_ytdlp("a", &["ERROR: no".into()]);
         let handle = setup.open();
         assert_eq!(setup.reader.read(&handle, 0, 1), Err(Errno::EIO));
         assert_eq!(setup.reader.try_read(&handle, 0, 1), Some(Err(Errno::EIO)));
+        setup.reader.learn_size(&handle);
         assert_eq!(setup.youtube.calls_about("a"), 1);
+        // Whoever opens the track again does not wait for that.
         setup.youtube.set_track("a", "141", &audio(5000, 1));
         assert!(setup.reader.read(&setup.open(), 0, 1).is_ok());
+        age_failure(&handle, FAILURE - Duration::from_secs(5));
+        assert_eq!(setup.reader.try_read(&handle, 0, 1), Some(Err(Errno::EIO)));
+        age_failure(&handle, Duration::from_secs(5));
+        assert!(setup.reader.read(&handle, 0, 1).is_ok());
+    }
+
+    /// Lets time pass since a track failed.
+    fn age_failure(handle: &Handle, time: Duration) {
+        let mut state = lock(&handle.state);
+        state.failure = state.failure.map(|(error, then)| (error, then - time));
+    }
+
+    #[test]
+    fn the_size_is_learned_once() {
+        let setup = setup();
+        setup.youtube.set_track("a", "141", &audio(5000, 1));
+        let handle = setup.open();
+        setup.reader.learn_size(&handle);
+        assert_eq!(setup.reader.size(&handle), 5000);
+        setup.reader.learn_size(&handle);
+        assert_eq!(setup.ranges("a").len(), 1);
+        // The start of a track can be on disk while nobody knows its size.
+        setup.youtube.set_track("b", "141", &audio(5000, 1));
+        setup.reader.audio.keep("b", "141", 0, b"abc");
+        let handle = Handle::new(PATH, "b", 100 * MIB, SystemTime::now());
+        setup.reader.learn_size(&handle);
+        assert_eq!(setup.reader.size(&handle), 5000);
+    }
+
+    #[test]
+    fn a_track_with_a_wrong_size_is_not_read() {
+        let setup = setup();
+        let data = audio(5000, 1);
+        setup.youtube.set_track("a", "141", &data);
+        setup.youtube.set_answers("/audio/a", Vec::new());
+        let handle = setup.open();
+        setup.reader.learn_size(&handle);
+        assert!(!setup.reader.knows_size(&handle));
+        // The network is there again, but someone has just seen a wrong size.
+        setup.youtube.set_track("a", "141", &data);
+        assert_eq!(setup.reader.read(&handle, 0, 10), Err(Errno::EIO));
+        age_failure(&handle, FAILURE);
+        setup.reader.learn_size(&handle);
+        assert_eq!(setup.reader.size(&handle), 5000);
+        assert!(setup.reader.read(&handle, 0, 10).unwrap() == data[..10]);
+    }
+
+    #[test]
+    fn a_busy_handle_is_closed_later() {
+        let setup = setup();
+        let handle = setup.open();
+        let guard = lock(&handle.state);
+        assert!(!setup.reader.try_close(&handle));
+        assert_eq!(setup.reader.recent_handles().len(), 0);
+        drop(guard);
+        assert!(setup.reader.try_close(&handle));
+        assert_eq!(setup.reader.recent_handles().len(), 1);
+        setup.reader.close(&handle);
+        assert_eq!(setup.reader.recent_handles().len(), 2);
     }
 
     #[test]

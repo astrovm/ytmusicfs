@@ -86,7 +86,8 @@ codegen-units = 1
 lto = "thin"
 strip = "symbols"
 
-# On a Mac, it says when a question about a file is a part of opening or closing it. Until a
-# release has this, see the last commit of the branch `fuser-0.23.0`.
+# On a Mac, it says when a question about a file is a part of opening or closing it, and more calls
+# can wait at once. Until a release has this, see the last commits of the branch `fuser-0.23.0`.
+# The tag `fuser-0.23.0-2` keeps this one for the builds of old versions.
 [patch.crates-io]
-fuser = { git = "https://github.com/astrovm/ytmusicfs", rev = "2eff8d3bd630a6d34202c7d522be9b0d7e940dc6" }
+fuser = { git = "https://github.com/astrovm/ytmusicfs", rev = "f23c2a99d936333bbb4df6c748b91998b9229788" }

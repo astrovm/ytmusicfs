@@ -275,8 +275,7 @@ pub fn main(origin: &str, museum: &str) -> ExitCode {
         privacy: Privacy {
             has_app: system::has_app,
             refuses: system::refuses,
-            // An app that was opened from the Finder has none.
-            in_terminal: variable("TERM").is_some(),
+            in_terminal: system::in_terminal(|name| std::env::var_os(name)),
         },
     };
     let mut terminal = Terminal {

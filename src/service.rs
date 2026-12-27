@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::cli::{Host, Terminal};
 use crate::config::Config;
-use crate::system::{self, LOGIN_ITEMS, Platform};
+use crate::system::{self, APP, LOGIN_ITEMS, Platform};
 
 const UNIT: &str = ".config/systemd/user/ytmusicfs.service";
 const LINK: &str = ".config/systemd/user/default.target.wants/ytmusicfs.service";
@@ -317,7 +317,7 @@ fn agent(program: &str, path: &str) -> String {
 	<key>Label</key>
 	<string>{LABEL}</string>
 	<key>AssociatedBundleIdentifiers</key>
-	<string>io.github.astrovm.YTMusicFS</string>
+	<string>{APP}</string>
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>PATH</key>
