@@ -5,10 +5,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gpui::accesskit::ActionData;
 use gpui::{
-    ClickEvent, Context, Corners, Div, Entity, FocusHandle, KeyDownEvent, MouseDownEvent,
-    MouseMoveEvent, Pixels, RenderImage, Role, SharedString, Size, Stateful, Window,
-    WindowAppearance, WindowHandle, canvas, div, prelude::*, px, rgb,
+    AccessibleAction, App, ClickEvent, Context, Corners, Div, Entity, FocusHandle, KeyDownEvent,
+    MouseDownEvent, MouseMoveEvent, Pixels, RenderImage, Role, SharedString, Size, Stateful,
+    Window, WindowAppearance, WindowHandle, canvas, div, prelude::*, px, rgb,
 };
 use image::{Frame, ImageBuffer};
 
@@ -64,6 +65,9 @@ impl Visual {
     ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        // A button that is gone or disabled takes the focus with it.
+        cx.on_focus_lost(window, |this, window, cx| this.focus.focus(window, cx))
+            .detach();
         let start = Arc::clone(&services.artist);
         let artist = cx.background_spawn(async move { start() });
         cx.spawn(async move |this, cx| {
@@ -182,35 +186,41 @@ impl Visual {
         self.step = Some(Step::Next);
     }
 
-    fn press(
+    /// A button that does something when it `is_on`.
+    fn button(
+        id: &'static str,
+        name: &'static str,
+        is_on: bool,
         cx: &Context<Self>,
         press: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> Option<Press> {
-        Some(Box::new(cx.listener(
-            move |this, event: &ClickEvent, window, cx| {
-                this.touched = cx.background_executor().now();
-                if !event.is_keyboard() {
-                    // The buttons stay as long as one of them has the keyboard.
-                    this.focus.focus(window, cx);
-                    if this.is_waking {
-                        // Nobody presses a button that is not there. This only shows it.
-                        return;
-                    }
-                }
+    ) -> Stateful<Div> {
+        let press = Rc::new(press);
+        let read = press_with(cx.entity(), Rc::clone(&press));
+        let click = cx.listener(move |this, event: &ClickEvent, window, cx| {
+            this.touched = cx.background_executor().now();
+            // Nobody points at a button that is not there. This only shows it.
+            if event.is_keyboard() || !this.is_waking {
                 press(this, window, cx);
-                cx.notify();
-            },
-        )))
+            }
+            cx.notify();
+        });
+        let click = is_on.then(|| Box::new(click) as Press);
+        let theme = Theme::of(WindowAppearance::Dark);
+        button(id, name, false, theme, click).when(is_on, |button| {
+            button.on_a11y_action(AccessibleAction::Click, read)
+        })
     }
 
     fn move_pointer(&mut self, _: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.touched = cx.background_executor().now();
     }
 
-    /// This comes before the button gets the keyboard.
+    /// The buttons stay as long as one of them has the keyboard, so none gets it from the pointer.
     fn wake(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.is_waking = self.is_quiet(window, cx);
         self.touched = cx.background_executor().now();
+        self.focus.focus(window, cx);
+        window.prevent_default();
     }
 
     /// Whether nobody needs the buttons or the pointer now.
@@ -250,41 +260,38 @@ impl Visual {
     /// The name of the preset and the buttons.
     fn bar(&self, theme: Theme, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let settings = &self.player.read(cx).settings;
-        let step = |step| Self::press(cx, move |this, _, _| this.step = Some(step));
-        let hide = Self::press(cx, |this, _, cx| this.hide(cx));
-        let stay = Self::press(cx, |this, _, cx| {
-            this.change(cx, |settings| {
-                let now = STAYS.iter().position(|(stay, _)| *stay == settings.stay);
-                settings.stay = STAYS[(now.unwrap_or(0) + 1) % STAYS.len()].0;
-            });
-        });
-        let all = Self::press(cx, |this, _, cx| {
-            this.change(cx, |settings| settings.hidden_presets.clear());
-        });
-        let whole = Self::press(cx, |_, window, _| window.toggle_fullscreen());
         let can_hide = self.image.is_some() && show::count(&settings.hidden_presets) > 1;
         let stays = STAYS.iter().find(|(stay, _)| *stay == settings.stay);
         let stays = stays.map_or("", |stay| stay.1);
-        let whole_name = if window.is_fullscreen() {
+        let whole = if window.is_fullscreen() {
             "Leave full screen"
         } else {
             "Full screen"
         };
+        let step = |id, name, step| {
+            Self::button(id, name, true, cx, move |this, _, _| this.step = Some(step))
+        };
         let buttons = [
-            button("previous", "Previous", false, theme, step(Step::Previous)),
-            button("next", "Next", false, theme, step(Step::Next)),
-            button("stay", stays, false, theme, stay),
-            button(
-                "hide",
-                "Do not show again",
-                false,
-                theme,
-                hide.filter(|_| can_hide),
-            ),
+            step("previous", "Previous", Step::Previous),
+            step("next", "Next", Step::Next),
+            Self::button("stay", stays, true, cx, |this, _, cx| {
+                this.change(cx, |settings| {
+                    let now = STAYS.iter().position(|(stay, _)| *stay == settings.stay);
+                    settings.stay = STAYS[(now.unwrap_or(0) + 1) % STAYS.len()].0;
+                });
+            }),
+            Self::button("hide", "Do not show again", can_hide, cx, |this, _, cx| {
+                this.hide(cx);
+            }),
         ];
-        let all = button("all", "Show all again", false, theme, all);
-        let all = (!settings.hidden_presets.is_empty()).then_some(all);
-        let whole = button("whole", whole_name, false, theme, whole);
+        let all = (!settings.hidden_presets.is_empty()).then(|| {
+            Self::button("all", "Show all again", true, cx, |this, _, cx| {
+                this.change(cx, |settings| settings.hidden_presets.clear());
+            })
+        });
+        let whole = Self::button("whole", whole, true, cx, |_, window, _| {
+            window.toggle_fullscreen();
+        });
         let buttons = buttons.into_iter().chain(all).chain([whole]);
         div()
             .id("bar")
@@ -310,6 +317,22 @@ impl Visual {
                     .child(self.preset.clone()),
             )
             .child(row(buttons.map(IntoElement::into_any_element)))
+    }
+}
+
+/// Presses a button for a screen reader, which finds it whether it can be seen or not.
+fn press_with<F>(
+    visual: Entity<Visual>,
+    press: Rc<F>,
+) -> impl FnMut(Option<&ActionData>, &mut Window, &mut App) + 'static
+where
+    F: Fn(&mut Visual, &mut Window, &mut Context<Visual>) + 'static,
+{
+    move |_, window, cx| {
+        visual.update(cx, |visual, cx| {
+            press(visual, window, cx);
+            cx.notify();
+        });
     }
 }
 
@@ -637,6 +660,57 @@ mod tests {
         assert_eq!((wall.is_quiet(), wall.steps()), (false, vec![]));
         click(&mut wall);
         assert_eq!(wall.steps(), [Step::Next]);
+        // A screen reader still finds it.
+        wall.wait(REST);
+        assert!(wall.is_quiet());
+        let mut press = press_with(
+            wall.visual.clone(),
+            Rc::new(
+                |visual: &mut Visual, _: &mut Window, _: &mut Context<Visual>| {
+                    visual.step = Some(Step::Cut);
+                },
+            ),
+        );
+        wall.cx.update(|window, cx| press(None, window, cx));
+        assert_eq!(wall.steps(), [Step::Cut]);
+    }
+
+    #[gpui::test]
+    fn a_button_that_goes_away_leaves_the_keyboard(cx: &TestAppContext) {
+        let mut wall = Wall::new(&settings(""), cx);
+        let has_keyboard = |wall: &mut Wall| {
+            wall.steps();
+            wall.keys("h");
+            let steps = wall.steps();
+            wall.wait(REST);
+            steps == [Step::Cut] && wall.is_quiet()
+        };
+        wall.keys("tab tab tab tab");
+        // Only one is left, so this button cannot be pressed anymore.
+        let hidden = show::names().skip(1).map(String::from).collect();
+        wall.stage.player.update(wall.cx, |player, _| {
+            player.settings.hidden_presets = hidden;
+        });
+        assert!(has_keyboard(&mut wall));
+        wall.keys("tab tab tab tab enter");
+        assert!(wall.wish().hidden.is_empty() && !wall.has("Show all again"));
+        assert!(has_keyboard(&mut wall));
+    }
+
+    #[gpui::test]
+    fn the_pointer_leaves_the_keyboard(cx: &TestAppContext) {
+        let mut wall = Wall::new(&settings(""), cx);
+        let next = wall.cx.debug_bounds("Next").unwrap().center();
+        let elsewhere = point(px(100.), px(100.));
+        for (button, end) in [(MouseButton::Right, next), (MouseButton::Left, elsewhere)] {
+            // Also after someone used the keyboard.
+            wall.keys("tab");
+            wall.cx.simulate_mouse_down(next, button, Modifiers::none());
+            wall.cx.simulate_mouse_up(end, button, Modifiers::none());
+            assert_eq!(wall.steps(), []);
+            wall.wait(REST);
+            assert!(wall.is_quiet(), "{button:?}");
+        }
     }
 
     #[gpui::test]
