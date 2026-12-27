@@ -280,15 +280,17 @@ fn a_package_test_ends_by_itself() {
 }
 
 /// Only the desktop knows this, and only on a Mac anyone can ask it. The settings must not open
-/// behind the player.
+/// behind the player, and it must not cover them when they fill the screen.
 fn the_windows_stay_above_others() {
-    const LEVELS: &str = "
+    // The level and the width of each window that can be seen.
+    const LOOK: &str = "
         ObjC.import('CoreGraphics');
         function run([program]) {
             const all = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0);
             return ObjC.deepUnwrap(ObjC.castRefToObject(all))
                 .filter(window => window.kCGWindowOwnerPID == program)
-                .map(window => window.kCGWindowLayer).join();
+                .map(window => window.kCGWindowLayer + ' ' + Math.round(window.kCGWindowBounds.Width))
+                .join('\\n');
         }";
     const OPEN_SETTINGS: &str = "
         ObjC.import('CoreGraphics');
@@ -299,9 +301,17 @@ fn the_windows_stay_above_others() {
                 $.CGEventPostToPid(program, comma);
             }
         }";
+    const FILL_SCREEN: &str = "
+        function run([program]) {
+            const programs = Application('System Events').processes;
+            const [{windows}] = programs.whose({unixId: Number(program)})();
+            const settings = windows.byName('YTMusicFS settings');
+            settings.attributes.byName('AXFullScreen').value = true;
+        }";
     let user = User::new();
     fs::create_dir_all(user.path(".config/ytmusicfs")).unwrap();
-    for (saved, level) in [("{}", "0"), (r#"{"is_above": true}"#, "3")] {
+    for (is_above, level) in [(false, 0), (true, 3)] {
+        let saved = format!(r#"{{"is_double": false, "is_above": {is_above}}}"#);
         fs::write(user.path(".config/ytmusicfs/player.json"), saved).unwrap();
         let (mut window, _output) = user.open("", &[]);
         let ask = |script: &str| {
@@ -309,20 +319,42 @@ fn the_windows_stay_above_others() {
             ask.args(["-l", "JavaScript", "-e", script, &window.id().to_string()]);
             let output = ask.output().unwrap();
             assert!(output.status.success(), "{output:?}");
-            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+            String::from_utf8(output.stdout).unwrap()
         };
-        eventually("the window", || !ask(LEVELS).is_empty());
+        let look = || -> Vec<(u32, u32)> {
+            let seen = ask(LOOK);
+            let windows = seen.lines().filter_map(|window| window.split_once(' '));
+            windows
+                .map(|(level, width)| (level.parse().unwrap(), width.parse().unwrap()))
+                .collect()
+        };
+        eventually("the player", || !look().is_empty());
         settle();
-        let alone = ask(LEVELS);
+        let alone = look();
         ask(OPEN_SETTINGS);
         eventually("the settings, if this test may press keys", || {
-            ask(LEVELS).contains(',')
+            look().len() == 2
         });
         settle();
-        let both = ask(LEVELS);
+        let both = look();
+        ask(FILL_SCREEN);
+        eventually("the large settings", || {
+            look().iter().any(|(_, width)| *width > 1000)
+        });
+        settle();
+        let full = look();
         window.kill().unwrap();
         window.wait().unwrap();
-        assert_eq!((alone, both), (level.into(), format!("{level},{level}")));
+        let levels = |windows: &[(u32, u32)]| -> Vec<u32> {
+            windows.iter().map(|(level, _)| *level).collect()
+        };
+        assert_eq!(
+            (levels(&alone), levels(&both)),
+            (vec![level], vec![level; 2])
+        );
+        let is_player = |(_, width): &(u32, u32)| (270..280).contains(width);
+        assert!(alone.iter().all(is_player), "{alone:?}");
+        assert!(!full.iter().any(is_player), "{full:?}");
     }
 }
 

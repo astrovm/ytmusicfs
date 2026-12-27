@@ -121,12 +121,17 @@ pub fn follow() {
         .filter(|window| usual.contains(&window.level()))
     {
         window.setLevel(level);
-        // Above the others, a window can only fill the screen if it says so. Dialogs do not.
-        let is_dialog = window.downcast_ref::<NSPanel>().is_some();
-        if window.styleMask().contains(NSWindowStyleMask::Resizable) && !is_dialog {
-            let fills = NSWindowCollectionBehavior::FullScreenPrimary;
-            window.setCollectionBehavior(window.collectionBehavior().union(fills));
+        if window.downcast_ref::<NSPanel>().is_some() {
+            // Dialogs are as macOS makes them.
+            continue;
         }
+        // Without this, a window above the others would cover one that fills the screen, and could
+        // not fill it itself.
+        let mut behavior = NSWindowCollectionBehavior::Managed;
+        if window.styleMask().contains(NSWindowStyleMask::Resizable) {
+            behavior.insert(NSWindowCollectionBehavior::FullScreenPrimary);
+        }
+        window.setCollectionBehavior(window.collectionBehavior().union(behavior));
     }
 }
 
