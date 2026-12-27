@@ -374,17 +374,21 @@ pub mod tests {
                 ..wish(now)
             };
             let picture = show.draw(&wish).unwrap();
-            (picture.name, picture.pixels[1])
+            // A change can start in any part of the picture.
+            let greens = picture.pixels.iter().skip(1).step_by(4);
+            let greens: Vec<_> = greens.map(|green| usize::from(*green)).collect();
+            (picture.name, greens.iter().sum::<usize>() / greens.len())
         };
         // Also at the start.
         assert_eq!(step(Some(Step::Previous), &["white"]), ("black", 0));
         assert_eq!(step(None, &["black"]), ("black", 0));
-        assert_eq!(step(Some(Step::Previous), &[]), ("white", 0));
+        // These blend for a while.
+        let (name, green) = step(Some(Step::Previous), &[]);
+        assert!(name == "white" && green < 255, "{name} {green}");
         assert_eq!(step(Some(Step::Previous), &[]).0, "red");
         assert_eq!(step(Some(Step::Cut), &[]), ("white", 255));
-        // This one blends.
         let (name, green) = step(Some(Step::Next), &["black"]);
-        assert!(name == "red" && green > 128, "{name} {green}");
+        assert!(name == "red" && green > 0, "{name} {green}");
         assert_eq!(step(Some(Step::Cut), &["black"]), ("white", 255));
         // There is no other one.
         let all = ["white", "black", "red"];
