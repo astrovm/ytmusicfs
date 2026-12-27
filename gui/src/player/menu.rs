@@ -341,7 +341,7 @@ fn groups(menu: Menu, known: &Known) -> Vec<Group> {
                 ],
             ),
             (
-                Pane::Milkdrop.name(),
+                Menu::Milkdrop.name(),
                 vec![
                     item("Show MilkDrop", Act::Show(Pane::Milkdrop)),
                     item("Presets and full screen", Act::Menu(Menu::Milkdrop)),
@@ -777,6 +777,7 @@ mod tests {
             let lines = names.iter().filter(|name| name.starts_with("--")).count();
             assert_eq!((names.len() - lines, lines), (items, groups), "{menu:?}");
         }
+        assert!(names(Menu::Pictures, &known).contains(&"--MilkDrop".into()));
         // Nothing is there twice on the way.
         known.parent = Some(Menu::Main);
         assert_eq!(
