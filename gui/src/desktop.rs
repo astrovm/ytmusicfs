@@ -27,6 +27,9 @@ pub fn keep_above(_: &mut Settings, window: &Window) {
     window.show_window_menu(window.mouse_position());
 }
 
+/// Keeps the other windows and the dialogs of the player from being behind it.
+pub const fn follow() {}
+
 /// What is held down, with the names of the keys that most keyboards have.
 pub const fn held(modifiers: Modifiers) -> Modifiers {
     modifiers

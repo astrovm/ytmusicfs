@@ -220,6 +220,9 @@ impl Panel {
         // The desktop can switch between light and dark.
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
+        // The dialog that asks for a folder takes the keyboard.
+        cx.observe_window_activation(window, |_, _, _| desktop::follow())
+            .detach();
         let poll = cx.spawn(async move |this, cx| Self::poll(this, cx).await);
         Self {
             backend,

@@ -97,6 +97,28 @@ fn raise(is_above: bool) {
     for player in windows.filter(|window| window.styleMask() == FRAMELESS) {
         player.setLevel(level);
     }
+    follow();
+}
+
+pub fn follow() {
+    let Some(main) = MainThreadMarker::new() else {
+        return;
+    };
+    let windows = NSApplication::sharedApplication(main).windows();
+    let mut player = windows
+        .iter()
+        .filter(|window| window.styleMask() == FRAMELESS);
+    let level = player
+        .next()
+        .map_or(NSNormalWindowLevel, |player| player.level());
+    // Menus are above everything already.
+    let usual = [NSNormalWindowLevel, NSFloatingWindowLevel];
+    for window in windows
+        .iter()
+        .filter(|window| usual.contains(&window.level()))
+    {
+        window.setLevel(level);
+    }
 }
 
 fn show_menu(window: WindowHandle<Player>, cx: &mut App) {

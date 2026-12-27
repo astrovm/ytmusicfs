@@ -249,6 +249,7 @@ impl Player {
         focus.focus(window, cx);
         cx.observe_window_activation(window, |_, window, cx| {
             if !window.is_window_active() {
+                desktop::follow();
                 Self::leave(window.window_handle(), cx);
             }
             cx.notify();
@@ -1076,8 +1077,9 @@ impl Player {
         }
     }
 
-    /// Says why a window did not open.
+    /// Takes care of a new window, or says why it did not open.
     fn opened<T>(&mut self, window: anyhow::Result<T>) -> Option<T> {
+        desktop::follow();
         window
             .map_err(|error| self.say(format!("Cannot open the window: {error}")))
             .ok()
