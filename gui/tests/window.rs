@@ -36,8 +36,8 @@ fn main() -> ExitCode {
             ("a_person_plays_music", a_person_plays_music),
         ]);
     } else {
-        let stays_above = the_player_stays_above_other_windows;
-        tests.push(("the_player_stays_above_other_windows", stays_above));
+        let stay_above = the_windows_stay_above_others;
+        tests.push(("the_windows_stay_above_others", stay_above));
     }
     let filters: Vec<_> = std::env::args()
         .skip(1)
@@ -279,8 +279,9 @@ fn a_package_test_ends_by_itself() {
     );
 }
 
-/// Only the desktop knows this, and only on a Mac anyone can ask it.
-fn the_player_stays_above_other_windows() {
+/// Only the desktop knows this, and only on a Mac anyone can ask it. The settings must not open
+/// behind the player.
+fn the_windows_stay_above_others() {
     const LEVELS: &str = "
         ObjC.import('CoreGraphics');
         function run([program]) {
@@ -289,22 +290,38 @@ fn the_player_stays_above_other_windows() {
                 .filter(window => window.kCGWindowOwnerPID == program)
                 .map(window => window.kCGWindowLayer).join();
         }";
+    const OPEN_SETTINGS: &str = "
+        ObjC.import('CoreGraphics');
+        function run([program]) {
+            if (!$.CGPreflightPostEventAccess()) throw 'this test needs to press keys';
+            for (const isDown of [true, false]) {
+                const comma = $.CGEventCreateKeyboardEvent(null, 43, isDown);
+                $.CGEventSetFlags(comma, $.kCGEventFlagMaskCommand);
+                $.CGEventPostToPid(program, comma);
+            }
+        }";
     let user = User::new();
     fs::create_dir_all(user.path(".config/ytmusicfs")).unwrap();
     for (saved, level) in [("{}", "0"), (r#"{"is_above": true}"#, "3")] {
         fs::write(user.path(".config/ytmusicfs/player.json"), saved).unwrap();
         let (mut window, _output) = user.open("", &[]);
-        let levels = || {
+        let ask = |script: &str| {
             let mut ask = Command::new("osascript");
-            ask.args(["-l", "JavaScript", "-e", LEVELS, &window.id().to_string()]);
-            String::from_utf8(ask.output().unwrap().stdout).unwrap()
+            ask.args(["-l", "JavaScript", "-e", script, &window.id().to_string()]);
+            let output = ask.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
         };
-        eventually("the window", || !levels().trim().is_empty());
+        eventually("the window", || !ask(LEVELS).is_empty());
         settle();
-        let seen = levels();
+        let alone = ask(LEVELS);
+        ask(OPEN_SETTINGS);
+        eventually("the settings", || ask(LEVELS).contains(','));
+        settle();
+        let both = ask(LEVELS);
         window.kill().unwrap();
         window.wait().unwrap();
-        assert_eq!(seen.trim(), level);
+        assert_eq!((alone, both), (level.into(), format!("{level},{level}")));
     }
 }
 

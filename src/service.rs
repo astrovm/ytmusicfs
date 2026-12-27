@@ -9,6 +9,7 @@ use nix::unistd::getuid;
 use serde_json::{Value, json};
 
 use crate::cli::{Host, Terminal};
+use crate::config::Config;
 use crate::system::{self, Platform};
 
 const UNIT: &str = ".config/systemd/user/ytmusicfs.service";
@@ -200,6 +201,9 @@ fn launchctl(host: &Host, action: Action, terminal: &mut Terminal) -> Result<u8>
         terminal.complain("Missing launchctl in PATH.")?;
         return Ok(1);
     };
+    // While another one restarts it, the new agent would look like one that does not end.
+    let config = Config::new(&host.home, None)?;
+    let _turn = (action != Action::Status).then(|| config.take_turn("service"));
     let domain = format!("gui/{}", getuid());
     let agent = format!("{domain}/{LABEL}");
     let state = || {

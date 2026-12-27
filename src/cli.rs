@@ -510,7 +510,7 @@ fn mount(
         let signals = SignalWatch::start(&core)?;
         let refresh_folders = core.load_or_update()?;
         // Another one can have started meanwhile. Only one at a time looks and mounts.
-        let turn = config.take_turn();
+        let turn = config.take_turn("mount");
         host.check_free()?;
         info!("Mounting at {}", mount_point.display());
         signals.serve(&core, &mount_point, || {
@@ -2215,6 +2215,29 @@ esac"#;
             computer.youtube.calls(),
             vec![format!("launchctl {print}"); 2]
         );
+    }
+
+    #[test]
+    fn a_mac_restarts_an_agent_one_at_a_time() {
+        let computer = Computer::mac("27.0");
+        computer.write(
+            "Library/LaunchAgents/io.github.astrovm.YTMusicFS.mount.plist",
+            "",
+        );
+        let program = computer.youtube.programs().join("launchctl");
+        fake_youtube::write_program(&program, LAUNCHCTL);
+        let config = Config::new(&computer.host.home, None).unwrap();
+        let turn = config.take_turn("service").unwrap();
+        // This only looks.
+        assert_eq!(computer.run("service status").0, Ok(1));
+        let calls = computer.youtube.calls().len();
+        std::thread::scope(|scope| {
+            let restart = scope.spawn(|| computer.run("service restart").0);
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(computer.youtube.calls().len(), calls);
+            drop(turn);
+            assert_eq!(restart.join().unwrap(), Ok(0));
+        });
     }
 
     #[test]

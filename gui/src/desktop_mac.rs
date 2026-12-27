@@ -5,7 +5,10 @@ use gpui::{
     actions,
 };
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSApplication, NSFloatingWindowLevel, NSNormalWindowLevel, NSWindowStyleMask};
+use objc2_app_kit::{
+    NSApplication, NSFloatingWindowLevel, NSNormalWindowLevel, NSPanel, NSWindowCollectionBehavior,
+    NSWindowStyleMask,
+};
 
 use crate::panel::{CONTEXT, Close, LargerText, Quit, SmallerText, UsualText};
 use crate::player::Player;
@@ -118,6 +121,12 @@ pub fn follow() {
         .filter(|window| usual.contains(&window.level()))
     {
         window.setLevel(level);
+        // Above the others, a window can only fill the screen if it says so. Dialogs do not.
+        let is_dialog = window.downcast_ref::<NSPanel>().is_some();
+        if window.styleMask().contains(NSWindowStyleMask::Resizable) && !is_dialog {
+            let fills = NSWindowCollectionBehavior::FullScreenPrimary;
+            window.setCollectionBehavior(window.collectionBehavior().union(fills));
+        }
     }
 }
 

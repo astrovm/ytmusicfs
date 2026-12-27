@@ -8,12 +8,14 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output, Stdio};
+use std::time::Duration;
 
 use fake_youtube::{Answer, YouTube, audio, eventually, search};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::json;
 use tempfile::TempDir;
+use ytmusicfs::config::Config;
 use ytmusicfs::store::Store;
 use ytmusicfs::system::{Platform, active_mounts};
 
@@ -23,7 +25,7 @@ fn main() -> ExitCode {
     if let Ok(origin) = std::env::var(ORIGIN) {
         return ytmusicfs::cli::main(&origin, &origin);
     }
-    let tests: [(&str, fn()); 13] = [
+    let tests: [(&str, fn()); 14] = [
         ("the_installed_program_works", the_installed_program_works),
         ("a_background_mount", a_background_mount),
         ("a_mount_that_fails", a_mount_that_fails),
@@ -39,6 +41,7 @@ fn main() -> ExitCode {
         ("a_signal_unmounts", a_signal_unmounts),
         ("a_mount_after_a_crash", a_mount_after_a_crash),
         ("two_mounts_at_once", two_mounts_at_once),
+        ("a_mount_waits_for_its_turn", a_mount_waits_for_its_turn),
         ("an_ignored_signal", an_ignored_signal),
         ("a_signal_while_repair_asks", a_signal_while_repair_asks),
         ("a_signal_before_the_mount", a_signal_before_the_mount),
@@ -291,7 +294,9 @@ fn a_mount_that_fails() {
 fn a_mount_without_settings_file() {
     let user = User::new();
     // Nothing can be saved there.
-    fs::create_dir_all(user.path(".config/ytmusicfs/config.json/folder")).unwrap();
+    for file in ["config.json", "mount.lock"] {
+        fs::create_dir_all(user.path(".config/ytmusicfs").join(file).join("folder")).unwrap();
+    }
     let text = user.mount();
     assert!(text.contains("Failed to save the settings: "), "{text}");
     assert!(user.is_mounted());
@@ -417,6 +422,29 @@ fn two_mounts_at_once() {
     });
     results.sort_unstable();
     assert_eq!(results, [Some(0), Some(1)]);
+}
+
+/// Another one looks whether it can mount, and has not mounted yet.
+fn a_mount_waits_for_its_turn() {
+    let user = User::new();
+    let config = Config::new(user.home.path(), None).unwrap();
+    let turn = config.take_turn("mount").unwrap();
+    let start = || {
+        let mut command = user.command(&["mount", "-f", "-m", "music", "-b", "brave"]);
+        let mut child = command.stdout(Stdio::null()).spawn().unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(!user.is_mounted());
+        child
+    };
+    let mut child = start();
+    kill(Pid::from_raw(child.id().cast_signed()), Signal::SIGTERM).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(128 + 15));
+    let mut child = start();
+    drop(turn);
+    eventually("the mount", || user.is_mounted());
+    user.succeed(&["unmount"]);
+    assert!(child.wait().unwrap().success());
 }
 
 /// For example `ytmusicfs mount | head -1`.
