@@ -171,6 +171,15 @@ impl Shared {
         self.platform == Platform::Mac && handle.is_none() && !self.core.knows_size(&open.file)
     }
 
+    /// A Mac reads a song only as far as the size it gets here, so it must not get a longer one
+    /// after that.
+    fn open_attributes(&self, open: &Open) -> Attributes {
+        if self.platform == Platform::Mac {
+            self.core.hold_size(&open.file);
+        }
+        self.core.open_attributes(&open.file)
+    }
+
     fn path(&self, number: INodeNo) -> Result<Arc<str>, Errno> {
         lock(&self.inodes).path(number).ok_or(Errno::ENOENT)
     }
@@ -284,7 +293,7 @@ impl Filesystem for Fuse {
                         let number = lock(&shared.inodes).number(&path);
                         // Someone who plays the file must not see the end of another one.
                         let open = shared.open_file(number, None);
-                        let open = open.map(|open| shared.core.open_attributes(&open.file));
+                        let open = open.map(|open| shared.open_attributes(&open));
                         let attributes = shared.attributes(number, &open.unwrap_or(found));
                         reply.entry(&timing.kernel_memory, &attributes, Generation(0));
                     }
@@ -318,7 +327,7 @@ impl Filesystem for Fuse {
                     return shared.core.peek_attributes(path);
                 };
                 let is_right = !shared.would_guess(handle, &open);
-                is_right.then(|| Ok(shared.core.open_attributes(&open.file)))
+                is_right.then(|| Ok(shared.open_attributes(&open)))
             },
             move |shared, path| {
                 let open = shared.open_file(number, handle);
@@ -328,7 +337,7 @@ impl Filesystem for Fuse {
                 // Without an answer, a guess is better than an error: after that, a Mac does not
                 // close the file anymore. Whoever reads it then gets the error.
                 shared.core.learn_size(&open.file);
-                Ok(shared.core.open_attributes(&open.file))
+                Ok(shared.open_attributes(&open))
             },
             move |shared, reply, result| {
                 let (stats, timing) = (&shared.core.stats, shared.core.timing());
@@ -484,7 +493,7 @@ mod tests {
     use crate::fs::Trigger;
     use crate::fs::tests::{quick, setup};
     use crate::mount::tests::Mounted;
-    use fake_youtube::{audio, eventually};
+    use fake_youtube::{Answer, audio, eventually};
     use std::fs::{self, File};
     use std::io::{ErrorKind, Read};
     use std::os::unix::fs::{DirEntryExt, FileExt, MetadataExt};
@@ -606,6 +615,35 @@ mod tests {
         assert_eq!(setup.core.closed_songs(), 0);
         assert!(setup.core.try_close(&song.file));
         assert_eq!(setup.core.closed_songs(), 1);
+    }
+
+    #[test]
+    fn a_mac_reads_the_file_whose_size_it_was_told() {
+        for (platform, expected) in [(Platform::Mac, 2_000_000), (Platform::Linux, 3_000_000)] {
+            let setup = setup(quick());
+            let shared = Fuse::new(Arc::clone(&setup.core), platform).shared;
+            let open = || Open {
+                number: INodeNo(1),
+                file: setup
+                    .core
+                    .open("/playlists/Mix/Artist - One.m4a")
+                    .unwrap()
+                    .0,
+            };
+            setup.youtube.set_track("a1", "140", &audio(2_000_000, 1));
+            setup.core.learn_size(&open().file);
+            let song = open();
+            assert_eq!(shared.open_attributes(&song).size, 2_000_000);
+            // YouTube has a better one now, and someone else reads that.
+            let data = audio(3_000_000, 2);
+            setup.youtube.set_track("a1", "141", &data);
+            let expired = Answer::Error(403, String::new());
+            let answers = vec![expired, Answer::Audio(data)];
+            setup.youtube.set_answers("/audio/a1", answers);
+            let read = || setup.core.read(&open().file, 1_000_000, 9);
+            assert!(read().is_err() && read().is_ok());
+            assert_eq!(shared.open_attributes(&song).size, expected);
+        }
     }
 
     #[test]

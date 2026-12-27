@@ -89,10 +89,10 @@ struct Download {
 
 /// How large a track is in one format.
 #[derive(Clone, Debug, PartialEq)]
-struct Size {
-    bytes: u64,
+pub struct Size {
+    pub bytes: u64,
     /// Earlier versions did not save it.
-    format: Option<String>,
+    pub format: Option<String>,
 }
 
 impl Size {
@@ -235,9 +235,14 @@ impl AudioCache {
     /// The exact size of a track, once YouTube has told us. Without a format, it is the one in
     /// which someone streamed it last.
     pub fn size(&self, id: &str, format: Option<&str>) -> Option<u64> {
+        self.sized(id, format).map(|size| size.bytes)
+    }
+
+    /// Like [`Self::size`], with the format that has it.
+    pub fn sized(&self, id: &str, format: Option<&str>) -> Option<Size> {
         let state = lock(&self.state);
         let size = state.sizes.get(id).filter(|size| size.fits(format));
-        size.map(|size| size.bytes)
+        size.cloned()
     }
 
     pub fn set_size(&self, id: &str, format: &str, bytes: u64) {
@@ -318,7 +323,7 @@ impl AudioCache {
             let format = download.format.clone();
             drop(state);
             let data = read_at(&self.audio_file(id), offset, size)?;
-            return Some((data, format));
+            return self.has_begun(id, &format).then_some((data, format));
         }
         let known_size = known.as_ref().filter(|size| size.fits(format));
         let known_size = known_size.map(|size| size.bytes);
@@ -343,17 +348,20 @@ impl AudioCache {
         drop(state);
         let wanted = usize::try_from(end.min(piece.end) - offset).ok()?;
         let data = read_at(&piece.file, offset - piece.start, wanted);
-        // Another process can have begun again in another format. It says so before it writes,
-        // so it has to be asked after the read.
-        let data = data.filter(|_| {
-            let status = || read_status(&self.status_file(id));
-            piece.file != self.audio_file(id) || status().is_some_and(|(_, now)| now == format)
-        });
+        // Asked after the read, because another process says it before it writes.
+        let data =
+            data.filter(|_| piece.file != self.audio_file(id) || self.has_begun(id, &format));
         if data.is_none() {
             // Someone deleted the files. Look again next time.
             lock(&self.state).pieces.remove(id);
         }
         data.map(|data| (data, format))
+    }
+
+    /// Whether the audio file of a track has this format. Another process can have begun again in
+    /// another one.
+    fn has_begun(&self, id: &str, format: &str) -> bool {
+        read_status(&self.status_file(id)).is_some_and(|(_, now)| now == format)
     }
 
     /// Looks whether another process has finished a track since this one looked. It can be in
@@ -481,8 +489,7 @@ impl AudioCache {
             state.sizes.remove(id);
         }
         let status = self.status_file(id);
-        let is_same = || read_status(&status).is_some_and(|(_, saved)| saved == format);
-        if !has_others || is_same() {
+        if !has_others || self.has_begun(id, format) {
             return size;
         }
         // The lock ends with the file.
@@ -683,9 +690,7 @@ impl AudioCache {
             return Ok(Finished { file, format, size });
         }
         let status = format!("downloading:{}", stream.format);
-        let ours =
-            read_status(&self.status_file(id)).is_some_and(|(_, format)| format == stream.format);
-        if !ours {
+        if !self.has_begun(id, &stream.format) {
             file.set_len(0)?;
         }
         std::fs::write(self.status_file(id), status)?;
@@ -1904,6 +1909,26 @@ mod tests {
             .insert("a".into(), download);
         assert_eq!(setup.cache.read("a", Some("141"), 0, 3), None);
         assert!(!setup.cache.is_complete("a"));
+    }
+
+    #[test]
+    fn a_download_that_lost_its_file_is_not_read() {
+        let setup = setup();
+        setup.write("audio/a.m4a", b"abcdef");
+        setup.write("audio/a.status", b"downloading:140");
+        let download = Download {
+            number: 1,
+            format: "140".into(),
+            written: 6,
+        };
+        lock(&setup.cache.state)
+            .downloads
+            .insert("a".into(), download);
+        let read = || setup.cache.read("a", Some("140"), 0, 3);
+        assert_eq!(read(), Some((b"abc".to_vec(), "140".into())));
+        // Another process deletes everything, and begins again.
+        setup.write("audio/a.status", b"downloading:141");
+        assert_eq!(read(), None);
     }
 
     #[test]

@@ -523,6 +523,13 @@ impl Core {
         }
     }
 
+    /// Lets whoever gets the size of an open file now only read the file that has this size.
+    pub fn hold_size(&self, file: &OpenFile) {
+        if let OpenFile::Track(handle) = file {
+            self.reader.hold_size(handle);
+        }
+    }
+
     /// Waits for the size of an open file.
     pub fn learn_size(&self, file: &OpenFile) {
         if let OpenFile::Track(handle) = file {
