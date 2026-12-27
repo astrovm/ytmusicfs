@@ -349,8 +349,9 @@ impl Player {
                     steps(spot.0 - start.0, controls::STEP.0),
                     steps(spot.1 - start.1, controls::STEP.1),
                 );
-                // All on the way does not count.
+                // All on the way does not count, and neither does the wheel.
                 self.settings.set_wish(held.wish);
+                self.settings.clicked = None;
                 self.stretch(held.what.0, (before.0 + right, before.1 + down), window);
             }
             Control::Words => self.letter = before.0 - (spot.0 - start.0) / LETTER_WIDTH,

@@ -2926,6 +2926,40 @@ fn a_corner_that_comes_back_changes_nothing(cx: &TestAppContext) {
     assert_eq!(rows(&stage), before);
 }
 
+/// The wheel makes the music louder meanwhile, as a click does.
+#[gpui::test]
+fn the_wheel_can_turn_while_someone_pulls_a_corner(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    stage.perform(Act::Show(Pane::Milkdrop));
+    let steps = |stage: &Stage| {
+        let settings = |player: &Player| (player.settings.layout().panel, player.settings.panel);
+        stage.read(settings)
+    };
+    let (columns, rows) = steps(&stage).0;
+    assert_eq!(steps(&stage), ((columns, rows), None));
+    let (x, y) = stage.place(Pane::Milkdrop, &Control::Resize);
+    for (right, down) in [(-3, 0), (-3, -2), (2, 0), (0, 0)] {
+        let expected = (columns + right, rows + down);
+        let expected = (expected, ((right, down) != (0, 0)).then_some(expected));
+        stage.down(Pane::Milkdrop, (x, y), |_| {});
+        let end = (x + right * controls::STEP.0, y + down * controls::STEP.1);
+        stage.drag(Pane::Milkdrop, (x - 2 * controls::STEP.0, y));
+        stage.wheel(Pane::Milkdrop, (50, 50), 1.);
+        stage.drag(Pane::Milkdrop, end);
+        stage.wheel(Pane::Milkdrop, (50, 50), 1.);
+        stage.drag(Pane::Milkdrop, (end.0 + 1, end.1));
+        assert_eq!(steps(&stage), expected);
+        stage.up();
+        wait(&mut stage);
+        assert_eq!(steps(&stage), expected);
+        stage.update(|player, window, _| {
+            player.settings.panel = None;
+            player.fit(window);
+        });
+        stage.settle();
+    }
+}
+
 /// Nobody has to move or change the window for that.
 #[gpui::test]
 fn a_screen_can_change_below_the_player(cx: &TestAppContext) {
