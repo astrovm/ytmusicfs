@@ -169,7 +169,6 @@ impl Handle {
     fn outdate(&self, state: &mut State, error: Errno) -> Errno {
         *lock(&self.version) = Version::default();
         state.is_outdated = true;
-        state.file = None;
         state.buffers.clear();
         state.downloading = false;
         error
@@ -1036,6 +1035,7 @@ mod tests {
         setup.youtube.set_track("a", "140", &old);
         let handle = setup.open();
         assert!(setup.reader.read(&handle, 0, 100).unwrap() == old[..100]);
+        lock(&handle.state).downloading = true;
         setup.youtube.set_track("a", "141", &new);
         let answers = [
             Answer::Error(403, String::new()),
@@ -1047,6 +1047,8 @@ mod tests {
         age_failure(&handle, FAILURE);
         assert!(read(0).unwrap() == new[..100]);
         assert!(read(2_000_000).unwrap() == part(&new, 2_000_000, 100));
+        // The download was the one of the old file.
+        setup.wait_for_download("a");
     }
 
     #[test]
