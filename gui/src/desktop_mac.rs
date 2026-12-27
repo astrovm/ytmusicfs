@@ -1,18 +1,28 @@
 //! What a Mac does in another way. `desktop.rs` says what these mean.
 
 use gpui::{
-    App, KeyBinding, Keystroke, Menu, MenuItem, Modifiers, SharedString, WindowHandle, actions,
+    App, KeyBinding, Keystroke, Menu, MenuItem, Modifiers, SharedString, Window, WindowHandle,
+    actions,
 };
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSApplication, NSWindowStyleMask};
+use objc2_app_kit::{NSApplication, NSFloatingWindowLevel, NSNormalWindowLevel, NSWindowStyleMask};
 
 use crate::panel::{CONTEXT, Close, LargerText, Quit, SmallerText, UsualText};
 use crate::player::Player;
 use crate::player::controls::Act;
+use crate::player::settings::Settings as Choices;
 
 pub const OPEN: &str = "open";
 pub const NO_FOLDER: &str = "The music folder needs macOS 27 or later.";
 pub const GET_FOLDER: &str = "The player works without it.";
+
+pub const ABOVE: [&str; 2] = [
+    "Keep above other windows",
+    "Keep the player above other windows",
+];
+/// No other window has this look.
+const FRAMELESS: NSWindowStyleMask =
+    NSWindowStyleMask::Borderless.union(NSWindowStyleMask::Miniaturizable);
 
 actions!(menu, [About, Settings, Hide, HideOthers, ShowAll]);
 
@@ -44,8 +54,19 @@ pub fn keys(keys: &'static str) -> SharedString {
     keys.replace("Alt+", "⌥").into()
 }
 
+pub const fn is_above(settings: &Choices) -> Option<bool> {
+    Some(settings.is_above)
+}
+
+pub fn keep_above(settings: &mut Choices, _: &Window) {
+    settings.is_above = !settings.is_above;
+    raise(settings.is_above);
+}
+
 pub fn adapt(player: WindowHandle<Player>, cx: &mut App) {
     remove_frame();
+    // Someone can have closed it already.
+    raise(player.read(cx).is_ok_and(|player| player.settings.is_above));
     show_menu(player, cx);
     // It can be started in a terminal.
     cx.activate(true);
@@ -59,10 +80,22 @@ fn remove_frame() {
     // The player is the first window.
     for window in NSApplication::sharedApplication(main).windows() {
         let keyboard = window.firstResponder();
-        window.setStyleMask(NSWindowStyleMask::Borderless | NSWindowStyleMask::Miniaturizable);
+        window.setStyleMask(FRAMELESS);
         // It had to give both away.
         window.makeKeyWindow();
         window.makeFirstResponder(keyboard.as_deref());
+    }
+}
+
+/// Puts the player above the windows of other programs, or among them.
+fn raise(is_above: bool) {
+    let Some(main) = MainThreadMarker::new() else {
+        return;
+    };
+    let level = [NSNormalWindowLevel, NSFloatingWindowLevel][usize::from(is_above)];
+    let windows = NSApplication::sharedApplication(main).windows().into_iter();
+    for player in windows.filter(|window| window.styleMask() == FRAMELESS) {
+        player.setLevel(level);
     }
 }
 
@@ -139,6 +172,17 @@ mod tests {
         let panel = stage.other();
         stage.cx.update(|window, _| window.remove_window());
         panel.dispatch_action(About);
+    }
+
+    #[gpui::test]
+    fn the_player_stays_above_other_windows(cx: &TestAppContext) {
+        let mut stage = Stage::new(&settings(""), cx);
+        let is_on = |stage: &Stage| stage.read(|player| Act::KeepAbove.is_on(&player.settings));
+        assert_eq!(is_on(&stage), Some(false));
+        for is_above in [true, false] {
+            stage.perform(Act::KeepAbove);
+            assert_eq!(is_on(&stage), Some(is_above));
+        }
     }
 
     /// The desktop of a test cannot hide a program, and says so.

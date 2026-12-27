@@ -28,13 +28,16 @@ fn main() -> ExitCode {
         "a_package_test_ends_by_itself",
         a_package_test_ends_by_itself,
     )];
-    // The others need a virtual screen.
+    // These need a virtual screen.
     if cfg!(not(target_os = "macos")) {
         tests.extend([
             ("a_window_needs_a_display", a_window_needs_a_display as fn()),
             ("a_person_mounts_and_unmounts", a_person_mounts_and_unmounts),
             ("a_person_plays_music", a_person_plays_music),
         ]);
+    } else {
+        let stays_above = the_player_stays_above_other_windows;
+        tests.push(("the_player_stays_above_other_windows", stays_above));
     }
     let filters: Vec<_> = std::env::args()
         .skip(1)
@@ -274,6 +277,35 @@ fn a_package_test_ends_by_itself() {
         output.contains(&"ytmusicfs-gui: It is broken.".to_owned()),
         "{output:?}"
     );
+}
+
+/// Only the desktop knows this, and only on a Mac anyone can ask it.
+fn the_player_stays_above_other_windows() {
+    const LEVELS: &str = "
+        ObjC.import('CoreGraphics');
+        function run([program]) {
+            const all = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0);
+            return ObjC.deepUnwrap(ObjC.castRefToObject(all))
+                .filter(window => window.kCGWindowOwnerPID == program)
+                .map(window => window.kCGWindowLayer).join();
+        }";
+    let user = User::new();
+    fs::create_dir_all(user.path(".config/ytmusicfs")).unwrap();
+    for (saved, level) in [("{}", "0"), (r#"{"is_above": true}"#, "3")] {
+        fs::write(user.path(".config/ytmusicfs/player.json"), saved).unwrap();
+        let (mut window, _output) = user.open("", &[]);
+        let levels = || {
+            let mut ask = Command::new("osascript");
+            ask.args(["-l", "JavaScript", "-e", LEVELS, &window.id().to_string()]);
+            String::from_utf8(ask.output().unwrap().stdout).unwrap()
+        };
+        eventually("the window", || !levels().trim().is_empty());
+        settle();
+        let seen = levels();
+        window.kill().unwrap();
+        window.wait().unwrap();
+        assert_eq!(seen.trim(), level);
+    }
 }
 
 fn a_person_mounts_and_unmounts() {

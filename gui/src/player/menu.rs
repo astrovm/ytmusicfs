@@ -89,7 +89,7 @@ pub fn items(
             item("Show only the title", Act::Shade(Pane::Main), "Ctrl+W"),
             item("Shuffle", Act::Shuffle, "S"),
             item("Repeat", Act::Repeat, "R"),
-            item("Keep above other windows…", Act::DesktopMenu, ""),
+            item(desktop::ABOVE[0], Act::KeepAbove, ""),
         ],
         Menu::Pictures => vec![
             item("Spectrum", Act::Picture(Picture::Spectrum), ""),

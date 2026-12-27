@@ -6,6 +6,7 @@ use gpui::{Bounds, Pixels, Role, point, px};
 
 use super::list::Order;
 use super::settings::{BarStyle, Picture, Settings, WaveStyle};
+use crate::desktop;
 use crate::skin::Original;
 use crate::skin::canvas::Rect;
 use crate::sound::equalizer::{BANDS, LIMIT};
@@ -80,8 +81,8 @@ pub enum Act {
     DoubleSize,
     Minimize,
     Quit,
-    /// The menu of the desktop, which can keep the window above the others.
-    DesktopMenu,
+    /// Keeps the window above the others, or opens the menu of the desktop, which can.
+    KeepAbove,
     About,
     /// Opens the page of the chosen song, or of the one that plays.
     Information,
@@ -397,7 +398,7 @@ const fn slider(slider: Slider, x: i32, y: i32, width: i32, height: i32) -> Plac
 fn main() -> Vec<Placed> {
     vec![
         button(Act::Menu(Menu::Options), 10, 24, 8, 9),
-        button(Act::DesktopMenu, 10, 33, 8, 7),
+        button(Act::KeepAbove, 10, 33, 8, 7),
         button(Act::Information, 10, 40, 8, 7),
         button(Act::DoubleSize, 10, 47, 8, 8),
         button(Act::Menu(Menu::Pictures), 10, 55, 8, 8),
@@ -605,6 +606,7 @@ impl Act {
             Self::Wave(style) => settings.wave == *style,
             Self::ThinBars => settings.has_thin_bars,
             Self::Peaks => settings.has_peaks,
+            Self::KeepAbove => return desktop::is_above(settings),
             _ => return None,
         })
     }
@@ -638,7 +640,7 @@ impl Act {
             Self::DoubleSize => "Double size",
             Self::Minimize => "Minimize",
             Self::Quit => "Close",
-            Self::DesktopMenu => "Window menu, to keep the player above other windows",
+            Self::KeepAbove => desktop::ABOVE[1],
             Self::About => "About YTMusicFS",
             Self::Information => "Open the page of the song",
             Self::Paste => "Add a copied link",

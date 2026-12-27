@@ -22,6 +22,7 @@ use gpui::{
 use tempfile::NamedTempFile;
 
 use crate::backend::Backend;
+use crate::desktop;
 use crate::finder::Finder;
 use crate::panel::Panel;
 use crate::skin::{Original, Skin};
@@ -762,7 +763,7 @@ impl Player {
             Act::ThinBars => flip(&mut settings.has_thin_bars),
             Act::Peaks => flip(&mut settings.has_peaks),
             Act::Skin(path) => self.wear(path),
-            Act::DesktopMenu => window.show_window_menu(window.mouse_position()),
+            Act::KeepAbove => desktop::keep_above(settings, window),
             Act::SelectAll => self.list.select(|_| true),
             Act::SelectNone => self.list.select(|_| false),
             Act::SelectOthers => self.list.select(|entry| !entry.is_selected),

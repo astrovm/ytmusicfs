@@ -1,14 +1,31 @@
 //! What a Mac does in another way. `desktop_mac.rs` has the same names.
 
-use gpui::{App, Keystroke, Modifiers, SharedString, WindowHandle};
+use gpui::{App, Keystroke, Modifiers, SharedString, Window, WindowHandle};
 
 use crate::player::Player;
+use crate::player::settings::Settings;
 
 /// Shows a folder in the file manager.
 pub const OPEN: &str = "xdg-open";
 /// Why there can be no music folder, and what helps.
 pub const NO_FOLDER: &str = "FUSE 3 is missing. It makes the music folder possible.";
 pub const GET_FOLDER: &str = "Install the package fuse3.";
+
+/// How the menu and a screen reader call [`keep_above`].
+pub const ABOVE: [&str; 2] = [
+    "Keep above other windows…",
+    "Window menu, to keep the player above other windows",
+];
+
+/// Whether the player stays above other windows, where that is known.
+pub const fn is_above(_: &Settings) -> Option<bool> {
+    None
+}
+
+/// Keeps the player above other windows, or not anymore. Here only the desktop can do that.
+pub fn keep_above(_: &mut Settings, window: &Window) {
+    window.show_window_menu(window.mouse_position());
+}
 
 /// What is held down, with the names of the keys that most keyboards have.
 pub const fn held(modifiers: Modifiers) -> Modifiers {
@@ -25,5 +42,23 @@ pub const fn keys(keys: &'static str) -> SharedString {
     SharedString::new_static(keys)
 }
 
-/// Fills the menu bar of the desktop, which only a Mac has.
+/// Prepares the desktop for the player: only a Mac has a menu bar to fill, for example.
 pub const fn adapt(_: WindowHandle<Player>, _: &mut App) {}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use crate::player::controls::Act;
+    use crate::player::tests::{Stage, settings};
+    use gpui::TestAppContext;
+
+    /// The test window says that it has no such menu.
+    #[gpui::test]
+    #[should_panic(expected = "not implemented")]
+    fn the_desktop_can_keep_the_player_above_other_windows(cx: &TestAppContext) {
+        let mut stage = Stage::new(&settings(""), cx);
+        let is_on = stage.read(|player| Act::KeepAbove.is_on(&player.settings));
+        assert_eq!(is_on, None);
+        stage.perform(Act::KeepAbove);
+    }
+}

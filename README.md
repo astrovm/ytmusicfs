@@ -147,7 +147,7 @@ The keys are those of Winamp:
 In the playlist, `Enter` plays, `Delete` removes, and `Alt+Up` and `Alt+Down` move the selected songs. In the equalizer, `1` to `0` raise a band and `Q` to `P` lower it.
 `Tab` goes through all buttons, and screen readers know their names.
 
-On a Mac, `Command` does the same as `Ctrl`, and `Option` is `Alt`. `Command+Q` closes the player, and `Command+H` hides it.
+On a Mac, `Command` does the same as `Ctrl`, and `Option` is `Alt`. `Command+Q` closes the player, and `Command+H` hides it. The player remembers whether it stays above other windows.
 
 **What is different from Winamp**
 

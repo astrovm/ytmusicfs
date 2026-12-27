@@ -116,6 +116,7 @@ mod tests {
     use crate::sound::deck::tests::{Shelf, set_next, song};
     use crate::sound::deck::{End, State};
     use fake_youtube::eventually;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread::JoinHandle;
     use std::time::Instant;
@@ -187,6 +188,35 @@ mod tests {
         std::thread::sleep(CHECK * 3);
         room.deck.play(&song("tone"));
         room.wait_for(0.5);
+    }
+
+    #[test]
+    fn the_output_stops_a_moment_after_the_last_song() {
+        let deck = Deck::new(Arc::new(Shelf::default()));
+        deck.set_volume(0., 0.);
+        let (player, last) = (Arc::clone(&deck), Arc::new(Mutex::new(Instant::now())));
+        let asked = Arc::clone(&last);
+        let output = std::thread::spawn(move || {
+            play_to(&player, |rate| {
+                let mut output = Output::new(&player, rate)?;
+                let (deck, asked) = (Arc::clone(&player), Arc::clone(&asked));
+                let listen = move |args: Args<Interleaved<f32>>| {
+                    *asked.lock().unwrap() = Instant::now();
+                    fill(&deck, args.data.buffer, rate);
+                    Ok(())
+                };
+                output.unit.set_render_callback(listen)?;
+                Ok(output)
+            });
+        });
+        deck.play(&song("mono"));
+        eventually("the end", || deck.status().state == State::Stopped);
+        let end = Instant::now();
+        eventually("silence", || last.lock().unwrap().elapsed() > CHECK);
+        let moment = last.lock().unwrap().duration_since(end);
+        assert!(moment > CHECK / 2 && moment < CHECK * 2, "{moment:?}");
+        deck.close();
+        output.join().unwrap();
     }
 
     #[test]
