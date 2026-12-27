@@ -327,7 +327,7 @@ fn the_windows_stay_above_others() {
     let user = User::new();
     fs::create_dir_all(user.path(".config/ytmusicfs")).unwrap();
     for (is_above, level) in [(false, 0), (true, 3)] {
-        let saved = format!(r#"{{"is_double": false, "is_above": {is_above}}}"#);
+        let saved = format!(r#"{{"size": 100, "is_above": {is_above}}}"#);
         fs::write(user.path(".config/ytmusicfs/player.json"), saved).unwrap();
         let (window, _output) = user.open("", &[]);
         let mut window = Closed(window);
@@ -449,7 +449,7 @@ fn a_person_plays_music() {
     screen.point(14, 36, "click 1");
     screen.press("alt+m");
     // A menu leads to the settings.
-    let to_settings = "alt+f Down Down Down Down Down Down Down Down Down Down Return";
+    let to_settings = "alt+f Up Up Up Return";
     user.open_settings(&screen, to_settings);
     screen.press("ctrl+w");
     screen.focus("YTMusicFS");

@@ -6,7 +6,7 @@ use gpui::accesskit::{ActionData, Live};
 use gpui::{
     AccessibleAction, App, Bounds, Context, Corners, CursorStyle, Entity, ExternalPaths,
     FocusHandle, Hsla, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, RenderImage, Rgba, Role, ScrollEvent, SharedString, Stateful,
+    MouseUpEvent, Pixels, Point, RenderImage, Rgba, Role, ScrollEvent, SharedString, Size, Stateful,
     Toggled, Window, canvas, div, point, prelude::*, px, size,
 };
 
@@ -15,7 +15,7 @@ use super::controls::{
 };
 use super::draw::{self, Scene, WORDS};
 use super::list::{Choice, Order};
-use super::settings::{MOST_COLUMNS, MOST_ROWS};
+use super::settings::{MOST_COLUMNS, MOST_ROWS, ORIGINAL};
 use super::{BLINK, Player};
 use crate::desktop;
 use crate::skin::can_write;
@@ -27,6 +27,9 @@ use crate::widgets::announced;
 /// How many pixels GPUI makes of one step of a wheel, and how many can be lost on the way.
 const NOTCH: f32 = 60.;
 const LOST: f32 = 0.5;
+
+/// How wide and high the picture of a window can be. Every graphics card can show this.
+const LARGEST: f32 = 4096.;
 
 /// What the pointer holds while its button is down.
 #[derive(Clone, Debug)]
@@ -55,10 +58,18 @@ impl Shown {
         self.image.is_some()
     }
 
-    /// Returns the picture for this. It is made again only when something changed.
-    fn update(&mut self, canvas: Canvas, scale: f32, window: &mut Window) -> Arc<RenderImage> {
-        let width = (canvas.width() as f32 * scale).round() as u32;
-        let height = (canvas.height() as f32 * scale).round() as u32;
+    /// Returns the picture for this, for so much space. It is made again only when something
+    /// changed.
+    fn update(
+        &mut self,
+        canvas: Canvas,
+        space: Size<Pixels>,
+        window: &mut Window,
+    ) -> Arc<RenderImage> {
+        let wanted = space.map(|length| f32::from(length) * window.scale_factor());
+        // The graphics card makes the rest of the way.
+        let less = (LARGEST / wanted.width.max(wanted.height)).min(1.);
+        let Size { width, height } = wanted.map(|length| (length * less).round() as u32);
         let is_same = |image: &RenderImage| {
             let old = image.size(0);
             (old.width.0 as u32, old.height.0 as u32) == (width, height)
@@ -152,14 +163,14 @@ impl Player {
             .then(|| self.row_at(spot))
             .flatten();
         if event.button == MouseButton::Right {
+            let mut menu = controls::menu_of(&control, pane);
             if let Some(row) = row {
                 if !self.list.entries()[row].is_selected {
                     self.list.choose(row, Choice::Only);
                 }
-                self.show_menu(Menu::Song, pointer, window, cx);
-            } else {
-                self.show_menu(Menu::Main, pointer, window, cx);
+                menu = Menu::Song;
             }
+            self.show_menu(menu, pointer, window, cx);
             return;
         }
         if event.button != MouseButton::Left {
@@ -573,11 +584,19 @@ impl Player {
         };
         match name {
             "up" | "down" => menu.step(name == "down", cx),
-            "escape" | "left" => self.close_menu(cx),
+            "escape" | "left" if !menu.trail.is_empty() => self.pick(Act::Back, window, cx),
+            "escape" => self.close_menu(cx),
+            "left" => {}
             "enter" | "space" | "right" => {
                 let item = menu.row.and_then(|row| menu.items.get(row));
-                if let Some(act) = item.map(|item| item.act.clone()) {
+                let act = item.map(|item| item.act.clone());
+                let opens = matches!(act, Some(Act::Menu(_)));
+                if let Some(act) = act.filter(|_| opens || name != "right") {
                     self.pick(act, window, cx);
+                }
+                // The first one is the way back.
+                if let Some(menu) = self.menu.as_mut().filter(|_| opens) {
+                    menu.row = Some(1);
                 }
             }
             _ => return false,
@@ -596,15 +615,27 @@ impl Player {
 
     /// Does what an item of the menu means. Some open another menu.
     pub(crate) fn pick(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
-        let place = self
-            .menu
-            .as_ref()
-            .map(|menu| menu.place)
-            .unwrap_or_default();
+        let Some(open) = &self.menu else {
+            // The desktop closed it.
+            return;
+        };
+        let (old, place, mut trail) = (open.kind, open.place, open.trail.clone());
         self.close_menu(cx);
-        match act {
-            Act::Menu(menu) => self.show_menu(menu, place, window, cx),
-            act => self.perform(act, window, cx),
+        let next = match act {
+            Act::Menu(menu) => {
+                trail.push(old);
+                Some(menu)
+            }
+            Act::Back => trail.pop(),
+            act => return self.perform(act, window, cx),
+        };
+        if let Some(next) = next {
+            self.open_menu(next, trail, place, window, cx);
+        }
+        // Someone who comes back is where they were.
+        if let Some(menu) = &mut self.menu {
+            let act = Act::Menu(old);
+            menu.row = menu.items.iter().position(|item| item.act == act);
         }
     }
 
@@ -663,7 +694,7 @@ impl Player {
     }
 
     /// Draws a window, unless it still looks the same.
-    fn draw(&mut self, pane: Pane, window: &mut Window) -> Arc<RenderImage> {
+    fn draw(&mut self, pane: Pane, space: Size<Pixels>, window: &mut Window) -> Arc<RenderImage> {
         let words = self.words();
         let is_blinking = self.status.state == State::Paused && self.ticks / BLINK % 2 == 1;
         let held = self.held.as_ref().filter(|held| {
@@ -688,8 +719,7 @@ impl Player {
             first_row: self.first_row,
         };
         let canvas = draw::draw(pane, &scene);
-        let scale = controls::zoom(&self.settings) * window.scale_factor();
-        self.shown[pane as usize].update(canvas, scale, window)
+        self.shown[pane as usize].update(canvas, space, window)
     }
 
     /// The songs in the playlist, and the title when the skin has no letters for it.
@@ -965,7 +995,11 @@ pub fn act(name: &str, active: Pane) -> Option<Act> {
         "alt-g" => Act::Show(Pane::Equalizer),
         "alt-m" => Act::Minimize,
         "alt-3" => Act::Information,
-        "ctrl-d" => Act::DoubleSize,
+        "ctrl-d" => Act::Large,
+        // The key with + can need Shift, and still be called =.
+        "ctrl-+" | "ctrl-=" | "ctrl-shift-+" | "ctrl-shift-=" => Act::Grow(true),
+        "ctrl--" => Act::Grow(false),
+        "ctrl-0" => Act::Size(ORIGINAL),
         "ctrl-w" => Act::Shade(active),
         "ctrl-t" => Act::CountDown,
         "ctrl-shift-k" => Act::Milkdrop,
@@ -1002,7 +1036,7 @@ impl Render for Player {
         self.follow_focus(&controls, window, cx);
         let images: Vec<_> = places
             .iter()
-            .map(|(pane, place)| (self.draw(*pane, window), *place))
+            .map(|(pane, place)| (self.draw(*pane, place.size, window), *place))
             .collect();
         // The open buttons of the playlist are over the text.
         let drawer = self.open.map(|open| {

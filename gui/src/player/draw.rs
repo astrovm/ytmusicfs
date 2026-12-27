@@ -4,7 +4,7 @@ use super::controls::{
     self, Act, Control, Drawer, Menu, Page, Pane, STEP, Slider, controls, is_shaded, size,
 };
 use super::list::List;
-use super::settings::{BarStyle, Picture, Settings, WaveStyle};
+use super::settings::{BarStyle, ORIGINAL, Picture, Settings, WaveStyle};
 use crate::skin::canvas::{Canvas, Color, Rect};
 use crate::skin::sprites::{self as sprite, LETTER_WIDTH, Pair, Sprite};
 use crate::skin::{self, Shape, Skin};
@@ -229,10 +229,9 @@ impl Scene<'_> {
             Act::Menu(Menu::Options),
             Act::KeepAbove,
             Act::Information,
-            Act::DoubleSize,
+            Act::Large,
             Act::Menu(Menu::Pictures),
         ];
-        let is_double = self.settings.is_double.unwrap_or(true);
         for ((act, sprite), y) in acts
             .into_iter()
             .zip(sprite::LETTER)
@@ -240,7 +239,7 @@ impl Scene<'_> {
         {
             let is_on = match act {
                 Act::KeepAbove => self.settings.is_above,
-                Act::DoubleSize => is_double,
+                Act::Large => self.settings.size() > ORIGINAL,
                 _ => false,
             };
             if is_on || self.is_held(pane, &Control::Button(act)) {
@@ -735,7 +734,7 @@ mod tests {
 
     fn show() -> Show {
         let settings = Settings {
-            is_double: Some(false),
+            size: Some(ORIGINAL),
             ..Settings::default()
         };
         Show {
@@ -839,7 +838,7 @@ mod tests {
         (show.settings.volume, show.settings.balance) = (35, -60);
         show.settings.counts_down = true;
         show.settings.is_automatic = true;
-        show.settings.is_double = None;
+        show.settings.size = None;
         show.list.select(|entry| entry.id != 2);
         assert_picture("playing", &show.all());
     }

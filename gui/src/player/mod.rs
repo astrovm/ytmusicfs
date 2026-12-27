@@ -34,8 +34,8 @@ use crate::visual::show::Start;
 use crate::visual::view::Visual;
 use controls::{Act, Key, Menu, Page, Pane, is_shown};
 use list::List;
-use menu::Found;
-use settings::{Picture, Settings};
+use menu::{Found, Known};
+use settings::{ORIGINAL, Picture, Settings};
 use view::{Held, Shown};
 
 /// How often moving pictures change.
@@ -675,7 +675,7 @@ impl Player {
             Act::Pause => self.services.deck.pause(),
             Act::Stop => self.services.deck.stop(),
             Act::Skip(seconds) => self.seek(self.status.seconds + f64::from(seconds)),
-            Act::Menu(_) => {}
+            Act::Menu(_) | Act::Back => {}
             Act::Louder(step) => {
                 self.settings.volume = (self.settings.volume + step).clamp(0, 100);
                 self.set_volume();
@@ -738,7 +738,16 @@ impl Player {
             Act::Show(Pane::Equalizer) => flip(&mut settings.has_equalizer),
             Act::Show(_) => flip(&mut settings.has_list),
             Act::Shade(pane) => flip(&mut settings.shades[pane as usize]),
-            Act::DoubleSize => settings.is_double = Some(settings.is_double == Some(false)),
+            Act::Large => {
+                let is_large = settings.size() > ORIGINAL;
+                let size = if is_large { ORIGINAL } else { settings.larger };
+                self.resize(size);
+            }
+            Act::Size(size) => self.resize(size),
+            Act::Grow(is_larger) => {
+                let size = settings.next_size(is_larger);
+                self.resize(size);
+            }
             Act::EqualizerOn => flip(&mut settings.is_equalizer_on),
             Act::Automatic => flip(&mut settings.is_automatic),
             Act::Level(level) => settings.sliders.bands = [f32::from(level); equalizer::BANDS],
@@ -787,6 +796,12 @@ impl Player {
         if !is_shown(self.active, &self.settings) {
             self.active = Pane::Main;
         }
+    }
+
+    /// Changes the size of all windows, in percent.
+    fn resize(&mut self, size: u16) {
+        self.settings.set_size(size);
+        self.say(format!("Size: {size}%"));
     }
 
     /// Changes which songs are in the list, or their order.
@@ -1066,20 +1081,35 @@ impl Player {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_menu(menu, Vec::new(), place, window, cx);
+    }
+
+    /// Opens a menu. The others led here.
+    fn open_menu(
+        &mut self,
+        menu: Menu,
+        trail: Vec<Menu>,
+        place: Bounds<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_menu(cx);
         if menu == Menu::Skins {
             self.skins = self.services.places.find();
         }
         let song = self.list.playing().map(|entry| entry.song.id.as_str());
+        let known = Known {
+            settings: &self.settings,
+            skins: &self.skins,
+            folder: self.services.places.new_skins(),
+            song,
+            screen: window.display(cx).map(|display| display.bounds().size),
+            has_parent: !trail.is_empty(),
+        };
         let menu = menu::Open {
             kind: menu,
-            items: menu::items(
-                menu,
-                &self.settings,
-                &self.skins,
-                self.services.places.new_skins(),
-                song,
-            ),
+            items: menu::items(menu, &known),
+            trail,
             place,
             row: None,
             window: None,

@@ -10,9 +10,9 @@ use gpui::{
 };
 
 use super::Player;
-use super::controls::{Act, Menu, Page, Pane};
+use super::controls::{self, Act, Menu, Page, Pane};
 use super::list::Order;
-use super::settings::{BarStyle, Picture, Settings, WaveStyle};
+use super::settings::{BarStyle, ORIGINAL, Picture, SIZES, Settings, WaveStyle};
 use crate::desktop;
 use crate::skin::ORIGINALS;
 use crate::sound::equalizer;
@@ -24,13 +24,51 @@ pub struct Item {
     pub act: Act,
     /// Whether something that can be on or off is on.
     pub is_on: Option<bool>,
-    /// The keys that do the same, or another hint.
-    pub keys: &'static str,
+    /// The keys that do the same, or what is chosen in the menu that it opens.
+    pub hint: SharedString,
+    /// The first item of a group has a line above it, and maybe the name of the group.
+    pub above: Option<&'static str>,
 }
 
 impl Item {
+    fn new(name: impl Into<SharedString>, act: Act) -> Self {
+        Self {
+            name: name.into(),
+            is_on: None,
+            hint: desktop::keys(act.keys()),
+            act,
+            above: None,
+        }
+    }
+
+    fn hint(self, hint: impl Into<SharedString>) -> Self {
+        Self {
+            hint: hint.into(),
+            ..self
+        }
+    }
+
+    /// What is on its left.
     fn mark(&self) -> &'static str {
-        if self.is_on == Some(true) { "✓" } else { "" }
+        match self.act {
+            Act::Back => "‹",
+            _ if self.is_on == Some(true) => "✓",
+            _ => "",
+        }
+    }
+
+    /// What is on its right.
+    fn end(&self) -> &'static str {
+        if matches!(self.act, Act::Menu(_)) { "›" } else { "" }
+    }
+
+    /// How high it is, with what is above it.
+    fn height(&self) -> f32 {
+        ROW + match self.above {
+            None => 0.,
+            Some("") => LINE,
+            Some(_) => TITLE,
+        }
     }
 }
 
@@ -41,149 +79,296 @@ pub struct Found {
     pub path: PathBuf,
 }
 
-/// The items of a menu. New skins go into `folder`.
+/// What the items of a menu depend on.
+#[derive(Clone, Copy)]
+pub struct Known<'a> {
+    pub settings: &'a Settings,
+    pub skins: &'a [Found],
+    /// New skins go into this folder.
+    pub folder: &'a Path,
+    /// The ID of the current song.
+    pub song: Option<&'a str>,
+    pub screen: Option<Size<Pixels>>,
+    /// Another menu opened this one.
+    pub has_parent: bool,
+}
+
+type Group = (&'static str, Vec<Item>);
+
+/// The items of a menu.
 #[must_use]
-pub fn items(
-    menu: Menu,
-    settings: &Settings,
-    skins: &[Found],
-    folder: &Path,
-    song: Option<&str>,
-) -> Vec<Item> {
-    let item = |name: &str, act: Act, keys| Item {
-        name: name.to_owned().into(),
-        is_on: act.is_on(settings),
-        act,
-        keys,
-    };
+pub fn items(menu: Menu, known: &Known) -> Vec<Item> {
+    let mut groups = groups(menu, known);
+    if known.has_parent {
+        let back = Item::new("Back", Act::Back).hint(menu.name());
+        groups.insert(0, ("", vec![back]));
+    }
+    let groups = groups.into_iter().filter(|group| !group.1.is_empty());
+    let mut all = Vec::new();
+    for (title, mut items) in groups {
+        let is_first = all.is_empty() && title.is_empty();
+        if let Some(first) = items.first_mut().filter(|_| !is_first) {
+            first.above = Some(title);
+        }
+        all.append(&mut items);
+    }
+    for item in &mut all {
+        item.is_on = item.act.is_on(known.settings);
+    }
+    all
+}
+
+/// The groups of items, some with a name.
+fn groups(menu: Menu, known: &Known) -> Vec<Group> {
+    let item = |name: &'static str, act| Item::new(name, act);
+    let menu_item = |menu: Menu| item(menu.name(), Act::Menu(menu));
+    let settings = known.settings;
+    let size = || menu_item(Menu::Size).hint(format!("{}%", settings.size()));
     match menu {
         Menu::Main => vec![
-            item("Play music…", Act::Find(Page::Search), "L"),
-            item("Library…", Act::Find(Page::Library), "Shift+L"),
-            item("Playback…", Act::Menu(Menu::Playback), ""),
-            item("Equalizer", Act::Show(Pane::Equalizer), "Alt+G"),
-            item("Playlist", Act::Show(Pane::List), "Alt+E"),
-            item("Skins…", Act::Menu(Menu::Skins), "Alt+S"),
-            item("Visualization…", Act::Menu(Menu::Pictures), ""),
-            item("MilkDrop", Act::Milkdrop, "Ctrl+Shift+K"),
-            item("Options…", Act::Menu(Menu::Options), ""),
-            item("Settings and mount…", Act::Preferences, "Ctrl+P"),
-            item("About YTMusicFS", Act::About, "Ctrl+F1"),
-            item("Close", Act::Quit, "Alt+F4"),
+            (
+                "",
+                vec![
+                    item("Search music…", Act::Find(Page::Search)),
+                    item("Your library…", Act::Find(Page::Library)),
+                    item("Add copied links", Act::Paste),
+                ],
+            ),
+            (
+                "",
+                vec![
+                    item("Equalizer", Act::Show(Pane::Equalizer)),
+                    item("Playlist", Act::Show(Pane::List)),
+                    item("MilkDrop", Act::Milkdrop),
+                ],
+            ),
+            (
+                "",
+                vec![
+                    menu_item(Menu::Playback),
+                    menu_item(Menu::Pictures).hint(settings.picture.name()),
+                    menu_item(Menu::Skins),
+                    size(),
+                    menu_item(Menu::Options),
+                ],
+            ),
+            (
+                "",
+                vec![
+                    item("Settings…", Act::Preferences),
+                    item("About YTMusicFS", Act::About),
+                    item("Close", Act::Quit),
+                ],
+            ),
         ],
         Menu::Playback => vec![
-            item("Previous song", Act::Previous, "Z"),
-            item("Play", Act::Play, "X"),
-            item("Pause", Act::Pause, "C"),
-            item("Stop", Act::Stop, "V"),
-            item("Next song", Act::Next, "B"),
-            item("Back 5 seconds", Act::Skip(-5), "Left"),
-            item("Forward 5 seconds", Act::Skip(5), "Right"),
-            item("Jump to a song…", Act::Find(Page::Jump), "J"),
-            item("Open the page of the song", Act::Information, "Alt+3"),
+            (
+                "",
+                vec![
+                    item("Previous song", Act::Previous),
+                    item("Play", Act::Play),
+                    item("Pause", Act::Pause),
+                    item("Stop", Act::Stop),
+                    item("Next song", Act::Next),
+                ],
+            ),
+            (
+                "",
+                vec![
+                    item("Back 5 seconds", Act::Skip(-5)),
+                    item("Forward 5 seconds", Act::Skip(5)),
+                    item("Jump to a song…", Act::Find(Page::Jump)),
+                ],
+            ),
+            (
+                "",
+                vec![
+                    item("Shuffle", Act::Shuffle),
+                    item("Repeat", Act::Repeat),
+                ],
+            ),
+            (
+                "",
+                vec![item("Open the page of the song", Act::Information)],
+            ),
         ],
-        Menu::Options => vec![
-            item("Settings and mount…", Act::Preferences, "Ctrl+P"),
-            item("Skins…", Act::Menu(Menu::Skins), "Alt+S"),
-            item("Show the time that is left", Act::CountDown, "Ctrl+T"),
-            item("Double size", Act::DoubleSize, "Ctrl+D"),
-            item("Show only the title", Act::Shade(Pane::Main), "Ctrl+W"),
-            item("Shuffle", Act::Shuffle, "S"),
-            item("Repeat", Act::Repeat, "R"),
-            item(desktop::ABOVE[0], Act::KeepAbove, ""),
-        ],
-        Menu::Pictures => vec![
-            item("Spectrum", Act::Picture(Picture::Spectrum), ""),
-            item("Wave", Act::Picture(Picture::Wave), ""),
-            item("Nothing", Act::Picture(Picture::Nothing), ""),
-            item("Peaks", Act::Peaks, ""),
-            item("Thin bars", Act::ThinBars, ""),
-            item("Colors: normal", Act::Bars(BarStyle::Normal), ""),
-            item("Colors: fire", Act::Bars(BarStyle::Fire), ""),
-            item("Colors: line", Act::Bars(BarStyle::Line), ""),
-            item("Wave: lines", Act::Wave(WaveStyle::Lines), ""),
-            item("Wave: dots", Act::Wave(WaveStyle::Dots), ""),
-            item("Wave: solid", Act::Wave(WaveStyle::Solid), ""),
-        ],
-        Menu::Skins => {
-            let mut items = vec![
-                item("Open a skin file…", Act::OpenSkin, ""),
-                item("Find skins on the web", Act::MoreSkins, ""),
-                item("YTMusicFS", Act::Skin(None), ""),
-            ];
-            let mut others: Vec<_> = skins.iter().collect();
-            for original in &ORIGINALS {
-                let file = original.file(folder);
-                let count = others.len();
-                others.retain(|skin| skin.path != file);
-                items.push(if others.len() == count {
-                    item(original.name, Act::GetSkin(original), "Download")
+        Menu::Options => {
+            // The menu above has these too.
+            let mut groups = if known.has_parent {
+                Vec::new()
+            } else {
+                vec![
+                    ("", vec![item("Settings…", Act::Preferences)]),
+                    ("", vec![size(), menu_item(Menu::Skins)]),
+                ]
+            };
+            groups.push((
+                "",
+                vec![
+                    item("Show the time that is left", Act::CountDown),
+                    item("Show only the title", Act::Shade(Pane::Main)),
+                    item(desktop::ABOVE[0], Act::KeepAbove),
+                ],
+            ));
+            groups
+        }
+        Menu::Size => {
+            let sizes = SIZES.map(|size| {
+                let is_large = |screen| !controls::fits(settings, size, screen);
+                Item::new(format!("{size}%"), Act::Size(size)).hint(if size == ORIGINAL {
+                    "Like Winamp"
+                } else if known.screen.is_some_and(is_large) {
+                    "Larger than the screen"
                 } else {
-                    item(original.name, Act::Skin(Some(file)), "")
-                });
-            }
-            let others = others.into_iter();
-            items.extend(others.map(|skin| {
-                let act = Act::Skin(Some(skin.path.clone()));
-                item(&skin.name, act, "")
-            }));
-            items
-        }
-        Menu::Presets => {
-            let mut items = vec![item("Save as a preset…", Act::Find(Page::Preset), "Ctrl+S")];
-            if let Some(song) = song {
-                items.push(item("Save for this song", Act::KeepForSong, ""));
-                if settings.songs_presets.contains_key(song) {
-                    items.push(item("Forget for this song", Act::ForgetForSong, ""));
-                }
-            }
-            let own = settings.presets.keys();
-            items.extend(
-                own.clone()
-                    .map(|name| item(name, Act::Preset(name.clone()), "")),
-            );
-            items.extend(
-                equalizer::presets().map(|(name, _)| item(name, Act::Preset(name.into()), "")),
-            );
-            items.extend(own.map(|name| {
-                item(
-                    &format!("Delete “{name}”"),
-                    Act::ForgetPreset(name.clone()),
+                    ""
+                })
+            });
+            vec![
+                (
                     "",
-                )
-            }));
-            items
+                    vec![
+                        item("Larger", Act::Grow(true)),
+                        item("Smaller", Act::Grow(false)),
+                    ],
+                ),
+                ("", sizes.into()),
+            ]
         }
-        Menu::Remove => vec![
-            item("Remove repeated songs", Act::RemoveRepeated, ""),
-            item("Remove songs that did not play", Act::RemoveFailed, ""),
+        Menu::Pictures => vec![
+            (
+                "Show",
+                [Picture::Spectrum, Picture::Wave, Picture::Nothing]
+                    .map(|picture| item(picture.name(), Act::Picture(picture)))
+                    .into(),
+            ),
+            (
+                "Spectrum",
+                vec![
+                    item("Peaks", Act::Peaks),
+                    item("Thin bars", Act::ThinBars),
+                    item("Usual colors", Act::Bars(BarStyle::Normal)),
+                    item("Fire", Act::Bars(BarStyle::Fire)),
+                    item("One color for each bar", Act::Bars(BarStyle::Line)),
+                ],
+            ),
+            (
+                "Wave",
+                vec![
+                    item("Lines", Act::Wave(WaveStyle::Lines)),
+                    item("Dots", Act::Wave(WaveStyle::Dots)),
+                    item("Solid", Act::Wave(WaveStyle::Solid)),
+                ],
+            ),
         ],
-        Menu::Sort => vec![
-            item("Sort by title", Act::Sort(Order::Title), "Ctrl+Shift+1"),
-            item("Sort by artist", Act::Sort(Order::Artist), "Ctrl+Shift+2"),
-            item("Sort by length", Act::Sort(Order::Length), "Ctrl+Shift+3"),
-            item("Reverse the order", Act::Sort(Order::Reverse), "Ctrl+R"),
-            item("Mix", Act::Sort(Order::Random), "Ctrl+Shift+R"),
-        ],
-        Menu::Misc => vec![
-            item("Jump to a song…", Act::Find(Page::Jump), "J"),
-            item("Copy links", Act::CopyLinks, "Ctrl+C"),
-            item("Move up", Act::Shift(false), "Alt+Up"),
-            item("Move down", Act::Shift(true), "Alt+Down"),
-        ],
+        Menu::Skins => skins(known),
+        Menu::Presets => presets(known),
+        Menu::Remove => vec![(
+            "",
+            vec![
+                item("Remove repeated songs", Act::RemoveRepeated),
+                item("Remove songs that did not play", Act::RemoveFailed),
+            ],
+        )],
+        Menu::Sort => vec![(
+            "",
+            vec![
+                item("Sort by title", Act::Sort(Order::Title)),
+                item("Sort by artist", Act::Sort(Order::Artist)),
+                item("Sort by length", Act::Sort(Order::Length)),
+                item("Reverse the order", Act::Sort(Order::Reverse)),
+                item("Random order", Act::Sort(Order::Random)),
+            ],
+        )],
+        Menu::Misc => vec![(
+            "",
+            vec![
+                item("Jump to a song…", Act::Find(Page::Jump)),
+                item("Copy links", Act::CopyLinks),
+                item("Move up", Act::Shift(false)),
+                item("Move down", Act::Shift(true)),
+            ],
+        )],
         Menu::Song => vec![
-            item("Play", Act::PlaySelected, "Enter"),
-            item("Open the page of the song", Act::Information, "Alt+3"),
-            item("Copy links", Act::CopyLinks, "Ctrl+C"),
-            item("Remove", Act::RemoveSelected, "Delete"),
-            item("Remove the others", Act::Crop, "Ctrl+Delete"),
+            (
+                "",
+                vec![
+                    item("Play", Act::PlaySelected),
+                    item("Open the page of the song", Act::Information),
+                    item("Copy links", Act::CopyLinks),
+                ],
+            ),
+            (
+                "",
+                vec![
+                    item("Remove", Act::RemoveSelected),
+                    item("Remove the others", Act::Crop),
+                ],
+            ),
         ],
     }
+}
+
+fn skins(known: &Known) -> Vec<Group> {
+    let mut others: Vec<_> = known.skins.iter().collect();
+    let mut usual = vec![Item::new("YTMusicFS", Act::Skin(None))];
+    for original in &ORIGINALS {
+        let file = original.file(known.folder);
+        let count = others.len();
+        others.retain(|skin| skin.path != file);
+        usual.push(if others.len() == count {
+            Item::new(original.name, Act::GetSkin(original)).hint("Download")
+        } else {
+            Item::new(original.name, Act::Skin(Some(file)))
+        });
+    }
+    let others = others.into_iter().map(|skin| {
+        let act = Act::Skin(Some(skin.path.clone()));
+        Item::new(skin.name.clone(), act)
+    });
+    vec![
+        ("", usual),
+        ("On this computer", others.collect()),
+        (
+            "More",
+            vec![
+                Item::new("Open a skin file…", Act::OpenSkin),
+                Item::new("Find skins on the web", Act::MoreSkins),
+            ],
+        ),
+    ]
+}
+
+fn presets(known: &Known) -> Vec<Group> {
+    let mut keep = vec![Item::new("Save as a preset…", Act::Find(Page::Preset))];
+    if let Some(song) = known.song {
+        keep.push(Item::new("Save for this song", Act::KeepForSong));
+        if known.settings.songs_presets.contains_key(song) {
+            keep.push(Item::new("Forget for this song", Act::ForgetForSong));
+        }
+    }
+    let own = known.settings.presets.keys();
+    let yours = own
+        .clone()
+        .map(|name| Item::new(name.clone(), Act::Preset(name.clone())));
+    let usual = equalizer::presets().map(|(name, _)| Item::new(name, Act::Preset(name.into())));
+    let old = own.map(|name| {
+        let act = Act::ForgetPreset(name.clone());
+        Item::new(format!("Delete “{name}”"), act)
+    });
+    vec![
+        ("", keep),
+        ("Your presets", yours.collect()),
+        ("Presets", usual.collect()),
+        ("Delete", old.collect()),
+    ]
 }
 
 /// How high an item is, and how wide a menu.
 const ROW: f32 = 48.;
 const WIDTH: f32 = 340.;
+/// How high the line between two groups is, and one with a name below it.
+const LINE: f32 = 9.;
+const TITLE: f32 = 36.;
 /// The space above and below the items.
 const EDGE: f32 = 8.;
 
@@ -191,6 +376,8 @@ const EDGE: f32 = 8.;
 pub struct Open {
     pub kind: Menu,
     pub items: Vec<Item>,
+    /// The menus that led here.
+    pub trail: Vec<Menu>,
     /// The part of the player that it belongs to.
     pub place: Bounds<Pixels>,
     /// The one that the keyboard would choose.
@@ -204,15 +391,15 @@ pub fn close(window: WindowHandle<View>, cx: &mut App) {
     let _gone = window.update(cx, |_, window, _| window.remove_window());
 }
 
-/// The size of a menu with this many items, and its corner on the screen, below a place in a
-/// window with this origin. The corner is for X11, which leaves it to the program.
+/// The size of a menu whose items are this high together, and its corner on the screen, below a
+/// place in a window with this origin. The corner is for X11, which leaves it to the program.
 fn area(
-    count: usize,
+    height: f32,
     place: Bounds<Pixels>,
     window: Point<Pixels>,
     screen: Option<Bounds<Pixels>>,
 ) -> (Size<Pixels>, Point<Pixels>) {
-    let wanted = size(px(WIDTH), px(count as f32 * ROW + 2. * EDGE));
+    let wanted = size(px(WIDTH), px(height + 2. * EDGE));
     let corner = window + place.bottom_left();
     screen.map_or((wanted, corner), |screen| {
         let wanted = wanted.min(&size(wanted.width, screen.size.height * 0.9));
@@ -231,7 +418,8 @@ impl Open {
     ) -> Task<anyhow::Result<WindowHandle<View>>> {
         let owner = parent.window_handle();
         let screen = parent.display(cx).map(|display| display.bounds());
-        let (wanted, corner) = area(self.items.len(), self.place, parent.bounds().origin, screen);
+        let height = self.items.iter().map(Item::height).sum();
+        let (wanted, corner) = area(height, self.place, parent.bounds().origin, screen);
         let anchored = WindowKind::AnchoredPopup(popup::PopupOptions {
             parent: owner,
             anchor_rect: self.place,
@@ -340,12 +528,12 @@ impl Render for View {
             let picked = self.window;
             let act = item.act.clone();
             let is_chosen = chosen == Some(index);
-            div()
+            let row = div()
                 .id(index)
                 .debug_selector(|| item.name.to_string())
                 .role(Role::MenuItem)
                 .aria_label(item.name.clone())
-                .aria_description(item.keys)
+                .aria_description(item.hint.clone())
                 .when_some(item.is_on, |row, on| {
                     row.aria_toggled(if on { Toggled::True } else { Toggled::False })
                 })
@@ -363,7 +551,10 @@ impl Render for View {
                 })
                 .child(div().w(px(16.)).flex_none().child(item.mark()))
                 .child(div().flex_1().truncate().child(item.name.clone()))
-                .child(div().flex_none().text_sm().child(desktop::keys(item.keys)))
+                .child(div().flex_none().text_sm().child(item.hint.clone()))
+                .when(!item.end().is_empty(), |row| {
+                    row.child(div().flex_none().child(item.end()))
+                })
                 .on_hover(move |is_over, _, cx| {
                     let row = is_over.then_some(index);
                     let _closed = hovered.update(cx, |player, cx| player.point_at_item(row, cx));
@@ -373,7 +564,16 @@ impl Render for View {
                     let _closed = picked.update(cx, |_, window, cx| {
                         player.update(cx, |player, cx| player.pick(act.clone(), window, cx))
                     });
+                });
+            let line = item.above.map(|title| {
+                let line = div().mt_1().border_t_1().border_color(theme.border);
+                let height = item.height() - ROW;
+                div().h(px(height)).child(line).when(!title.is_empty(), |line| {
+                    let title = div().px_3().pt_2().text_xs().child(title);
+                    line.child(title.text_color(theme.muted))
                 })
+            });
+            div().flex_none().children(line).child(row)
         });
         div()
             .id("menu")
@@ -381,7 +581,8 @@ impl Render for View {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .p(px(EDGE))
+            // The border has a pixel too.
+            .p(px(EDGE - 1.))
             .flex()
             .flex_col()
             .rounded_lg()
@@ -397,6 +598,7 @@ impl Render for View {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::super::tests::{Stage, nodes, settings};
+    use super::super::view;
     use super::*;
     use crate::sound::equalizer::Sliders;
     use gpui::{Modifiers, TestAppContext};
@@ -409,28 +611,149 @@ mod tests {
         skins.collect()
     }
 
-    fn names(menu: Menu, settings: &Settings, song: Option<&str>) -> Vec<String> {
-        let skins = skins(&["Red"]);
-        let items = items(menu, settings, &skins, Path::new("/skins"), song).into_iter();
-        items.map(|item| item.name.to_string()).collect()
+    fn known<'a>(settings: &'a Settings, skins: &'a [Found]) -> Known<'a> {
+        Known {
+            settings,
+            skins,
+            folder: Path::new("/skins"),
+            song: None,
+            screen: None,
+            has_parent: false,
+        }
+    }
+
+    /// The names in a menu, with a line for every new group.
+    fn names(menu: Menu, known: &Known) -> Vec<String> {
+        let mut names = Vec::new();
+        for item in items(menu, known) {
+            names.extend(item.above.map(|title| format!("--{title}")));
+            names.push(item.name.to_string());
+        }
+        names
     }
 
     #[test]
     fn menus_have_what_belongs_to_them() {
         let settings = Settings::default();
-        for (menu, first, count) in [
-            (Menu::Main, "Play music…", 12),
-            (Menu::Playback, "Previous song", 9),
-            (Menu::Options, "Settings and mount…", 8),
-            (Menu::Pictures, "Spectrum", 11),
-            (Menu::Remove, "Remove repeated songs", 2),
-            (Menu::Sort, "Sort by title", 5),
-            (Menu::Misc, "Jump to a song…", 4),
-            (Menu::Song, "Play", 5),
+        let mut known = known(&settings, &[]);
+        for (menu, first, items, groups) in [
+            (Menu::Main, "Search music…", 14, 3),
+            (Menu::Playback, "Previous song", 11, 3),
+            (Menu::Options, "Settings…", 6, 2),
+            (Menu::Size, "Larger", 10, 1),
+            (Menu::Pictures, "--Show", 11, 3),
+            (Menu::Remove, "Remove repeated songs", 2, 0),
+            (Menu::Sort, "Sort by title", 5, 0),
+            (Menu::Misc, "Jump to a song…", 4, 0),
+            (Menu::Song, "Play", 5, 1),
         ] {
-            let names = names(menu, &settings, None);
-            assert_eq!((names[0].as_str(), names.len()), (first, count));
+            let names = names(menu, &known);
+            assert_eq!(names[0], first);
+            let lines = names.iter().filter(|name| name.starts_with("--")).count();
+            assert_eq!((names.len() - lines, lines), (items, groups), "{menu:?}");
         }
+        // Nothing is there twice on the way.
+        known.has_parent = true;
+        assert_eq!(
+            names(Menu::Options, &known),
+            [
+                "Back",
+                "--",
+                "Show the time that is left",
+                "Show only the title",
+                desktop::ABOVE[0],
+            ]
+        );
+        let back = &items(Menu::Options, &known)[0];
+        assert_eq!((back.mark(), back.end(), &*back.hint), ("‹", "", "Options"));
+    }
+
+    #[test]
+    fn menus_say_what_is_chosen() {
+        let settings = Settings {
+            size: Some(150),
+            picture: Picture::Wave,
+            ..Settings::default()
+        };
+        let mut known = known(&settings, &[]);
+        let hint = |menu, known: &Known, act: Act| {
+            let items = items(menu, known);
+            let item = items.iter().find(|item| item.act == act).unwrap();
+            (item.hint.to_string(), item.mark(), item.end())
+        };
+        let hints = |known: &Known| {
+            SIZES.map(|size| hint(Menu::Size, known, Act::Size(size)).0)
+        };
+        for (menu, expected) in [(Menu::Size, "150%"), (Menu::Pictures, "Wave")] {
+            let hint = hint(Menu::Main, &known, Act::Menu(menu));
+            assert_eq!(hint, (expected.into(), "", "›"));
+        }
+        let size = hint(Menu::Size, &known, Act::Size(150));
+        assert_eq!(size, (String::new(), "✓", ""));
+        assert_eq!(hints(&known), ["Like Winamp", "", "", "", "", "", "", ""]);
+        known.screen = Some(size_of(1000., 811.));
+        let large = "Larger than the screen";
+        assert_eq!(
+            hints(&known),
+            ["Like Winamp", "", "", "", large, large, large, large]
+        );
+        // Even the original one can be too large.
+        known.screen = Some(size_of(1., 1.));
+        assert_eq!(hints(&known)[0], "Like Winamp");
+    }
+
+    fn size_of(width: f32, height: f32) -> Size<Pixels> {
+        size(px(width), px(height))
+    }
+
+    /// The menus say which keys do the same, so they have to be right.
+    #[test]
+    fn the_keys_in_the_menus_work() {
+        let settings = Settings::default();
+        let mut known = known(&settings, &[]);
+        known.song = Some("a");
+        let menus = [
+            Menu::Main,
+            Menu::Playback,
+            Menu::Options,
+            Menu::Size,
+            Menu::Skins,
+            Menu::Pictures,
+            Menu::Presets,
+            Menu::Remove,
+            Menu::Sort,
+            Menu::Misc,
+            Menu::Song,
+        ];
+        let acts = menus
+            .into_iter()
+            .flat_map(|menu| items(menu, &known))
+            .map(|item| item.act)
+            // These are opened by the window itself, or closed by the desktop.
+            .filter(|act| !matches!(act, Act::Menu(_) | Act::Quit));
+        let others = [
+            Act::Minimize,
+            Act::Clear,
+            Act::SelectAll,
+            Act::SelectOthers,
+            Act::OpenList,
+            Act::SaveList,
+        ];
+        let mut count = 0;
+        for act in acts.chain(others).filter(|act| !act.keys().is_empty()) {
+            count += 1;
+            let name = act.keys().to_lowercase().replace('+', "-");
+            let name = name.replace("---", "--").replace("ctrl---", "ctrl--");
+            let name = if act == Act::Grow(true) { "ctrl-+" } else { &name };
+            let pane = match act {
+                Act::Find(Page::Preset) => Pane::Equalizer,
+                Act::PlaySelected | Act::RemoveSelected | Act::Crop => Pane::List,
+                _ => Pane::Main,
+            };
+            let found = view::act_in(pane, name).or_else(|| view::act(name, pane));
+            assert_eq!(found, Some(act), "{name}");
+        }
+        assert_eq!(count, 46);
     }
 
     #[test]
@@ -445,26 +768,29 @@ mod tests {
             name: "Winamp 2".into(),
             path: path.clone(),
         });
-        let items = items(Menu::Skins, &settings, &found, Path::new("/skins"), None);
+        let known = known(&settings, &found);
+        let items = items(Menu::Skins, &known);
         let items = items.iter();
         let items: Vec<_> = items
-            .map(|item| (item.name.as_ref(), item.act.clone(), item.mark(), item.keys))
+            .map(|item| (&*item.name, item.act.clone(), item.mark(), &*item.hint))
             .collect();
         let get = |index: usize| Act::GetSkin(&ORIGINALS[index]);
         assert_eq!(
             items,
             [
-                ("Open a skin file…", Act::OpenSkin, "", ""),
-                ("Find skins on the web", Act::MoreSkins, "", ""),
                 ("YTMusicFS", Act::Skin(None), "", ""),
                 ("Winamp 2", get(0), "", "Download"),
                 ("Winamp3 Classified", get(1), "", "Download"),
-                ("Winamp5 Classified", Act::Skin(settings.skin), "✓", ""),
+                ("Winamp5 Classified", Act::Skin(settings.skin.clone()), "✓", ""),
                 ("Bento Classified", get(3), "", "Download"),
                 ("Blue", Act::Skin(file("Blue")), "", ""),
                 ("Winamp 2", Act::Skin(Some(path)), "", ""),
+                ("Open a skin file…", Act::OpenSkin, "", ""),
+                ("Find skins on the web", Act::MoreSkins, "", ""),
             ]
         );
+        let names = names(Menu::Skins, &known);
+        assert_eq!((&*names[5], &*names[8]), ("--On this computer", "--More"));
     }
 
     #[test]
@@ -472,29 +798,31 @@ mod tests {
         let mut settings = Settings::default();
         let usual: Vec<_> = equalizer::presets().map(|preset| preset.0).collect();
         let expect = |settings: &Settings, song, before: &[&str], after: &[&str]| {
-            let all = [&["Save as a preset…"], before, &usual, after].concat();
-            assert_eq!(names(Menu::Presets, settings, song), all);
+            let first: &[&str] = &["Save as a preset…"];
+            let all = [first, before, &["--Presets"], &usual, after].concat();
+            let known = Known {
+                song,
+                ..known(settings, &[])
+            };
+            assert_eq!(names(Menu::Presets, &known), all);
         };
         expect(&settings, None, &[], &[]);
         expect(&settings, Some("a"), &["Save for this song"], &[]);
         let sliders = Sliders::default();
         settings.songs_presets.insert("a".into(), sliders);
         settings.presets.insert("Mine".into(), sliders);
-        let mine = ["Delete “Mine”"];
-        let both = ["Save for this song", "Forget for this song", "Mine"];
-        expect(&settings, Some("a"), &both, &mine);
-        expect(&settings, Some("b"), &["Save for this song", "Mine"], &mine);
+        let after = ["--Delete", "Delete “Mine”"];
+        let (save, forget) = ("Save for this song", "Forget for this song");
+        let mine = "--Your presets";
+        expect(&settings, Some("a"), &[save, forget, mine, "Mine"], &after);
+        expect(&settings, Some("b"), &[save, mine, "Mine"], &after);
     }
 
     #[test]
     fn what_is_on_has_a_mark() {
         let mark = |is_on| {
-            let item = Item {
-                name: "Shuffle".into(),
-                act: Act::Shuffle,
-                is_on,
-                keys: "S",
-            };
+            let mut item = Item::new("Shuffle", Act::Shuffle);
+            item.is_on = is_on;
             item.mark()
         };
         assert_eq!(
@@ -533,13 +861,13 @@ mod tests {
             (-150., -120., (100., 0.)),
         ] {
             let corner = point(px(corner.0), px(corner.1));
-            assert_eq!(area(2, place(x, y), window, Some(screen)), (two, corner));
+            assert_eq!(area(96., place(x, y), window, Some(screen)), (two, corner));
         }
         // A long one scrolls.
-        let (long, corner) = area(20, place(50., 20.), window, Some(screen));
+        let (long, corner) = area(960., place(50., 20.), window, Some(screen));
         assert_eq!((long.height, corner.y), (px(540.), px(59.)));
         let usual = (size(px(340.), px(976.)), point(px(200.), px(59.)));
-        assert_eq!(area(20, place(50., 20.), window, None), usual);
+        assert_eq!(area(960., place(50., 20.), window, None), usual);
     }
 
     #[gpui::test]

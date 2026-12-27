@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use gpui::{Pixels, Size};
 use serde::{Deserialize, Serialize};
 
 use crate::sound::equalizer::Sliders;
@@ -17,6 +18,16 @@ pub enum Picture {
     Spectrum,
     Wave,
     Nothing,
+}
+
+impl Picture {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Spectrum => "Spectrum",
+            Self::Wave => "Wave",
+            Self::Nothing => "Nothing",
+        }
+    }
 }
 
 /// The colors of the spectrum.
@@ -37,6 +48,12 @@ pub enum WaveStyle {
     Dots,
     Solid,
 }
+
+/// How large the player can be, in percent of the size of Winamp.
+pub const SIZES: [u16; 8] = [ORIGINAL, 125, 150, 175, USUAL, 250, 300, 400];
+pub const ORIGINAL: u16 = 100;
+/// The size of a player that nobody changed, where the screen has enough space.
+pub const USUAL: u16 = 200;
 
 /// The playlist grows in steps of this many pixels to the right and down.
 pub const MOST_COLUMNS: i32 = 40;
@@ -62,8 +79,10 @@ pub struct Settings {
     pub repeats: bool,
     /// Shows the time that is left.
     pub counts_down: bool,
-    /// Nothing until someone chose: then it depends on the screen.
-    pub is_double: Option<bool>,
+    /// One of [`SIZES`]. Nothing until someone chose: then it depends on the screen.
+    pub size: Option<u16>,
+    /// The size that comes back after the original one.
+    pub larger: u16,
     /// Whether it stays above other windows. On Linux, only the desktop knows that.
     pub is_above: bool,
     pub has_equalizer: bool,
@@ -102,7 +121,8 @@ impl Default for Settings {
             shuffles: false,
             repeats: false,
             counts_down: false,
-            is_double: None,
+            size: None,
+            larger: USUAL,
             is_above: false,
             has_equalizer: true,
             has_list: true,
@@ -128,12 +148,25 @@ impl Default for Settings {
     }
 }
 
+/// What the file had before there were more than two sizes.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Old {
+    is_double: Option<bool>,
+}
+
 impl Settings {
     /// Reads the file. Without a readable one, everything is as on the first day.
     #[must_use]
     pub fn load(path: &Path) -> Self {
         let file = std::fs::read(path).unwrap_or_default();
         let mut settings: Self = serde_json::from_slice(&file).unwrap_or_default();
+        let old: Old = serde_json::from_slice(&file).unwrap_or_default();
+        let old = old.is_double.map(|is| if is { USUAL } else { ORIGINAL });
+        settings.size = settings.size.or(old).filter(|size| SIZES.contains(size));
+        if !SIZES[1..].contains(&settings.larger) {
+            settings.larger = USUAL;
+        }
         settings.volume = settings.volume.clamp(0, 100);
         settings.balance = settings.balance.clamp(-100, 100);
         settings.columns = settings.columns.clamp(0, MOST_COLUMNS);
@@ -150,10 +183,36 @@ impl Settings {
     }
 
     /// Chooses the size, unless someone did it before. Everything has to fit on the screen.
-    pub fn fit(&mut self, screen_height: f32) {
-        // Without a choice, the size is that of the double one.
-        let height = f32::from(super::controls::whole(self).height);
-        self.is_double.get_or_insert(height <= screen_height);
+    pub fn fit(&mut self, screen: Size<Pixels>) {
+        let mut usual = SIZES.into_iter().rev().filter(|size| *size <= USUAL);
+        let fits = usual.find(|size| super::controls::fits(self, *size, screen));
+        self.size.get_or_insert(fits.unwrap_or(ORIGINAL));
+    }
+
+    /// The size in percent.
+    #[must_use]
+    pub fn size(&self) -> u16 {
+        self.size.unwrap_or(USUAL)
+    }
+
+    pub fn set_size(&mut self, size: u16) {
+        self.size = Some(size);
+        if size > ORIGINAL {
+            self.larger = size;
+        }
+    }
+
+    /// The next one of [`SIZES`], or the one before.
+    #[must_use]
+    pub fn next_size(&self, is_larger: bool) -> u16 {
+        let now = self.size();
+        let mut sizes = SIZES.into_iter();
+        let next = if is_larger {
+            sizes.find(|size| *size > now)
+        } else {
+            sizes.rfind(|size| *size < now)
+        };
+        next.unwrap_or(now)
     }
 
     /// Replaces the file. It is complete at any time.
@@ -172,6 +231,7 @@ impl Settings {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use gpui::px;
 
     #[test]
     fn settings_are_kept() {
@@ -180,7 +240,8 @@ mod tests {
         assert_eq!(Settings::load(&path), Settings::default());
         let mut settings = Settings {
             volume: 12,
-            is_double: Some(false),
+            size: Some(150),
+            larger: 300,
             picture: Picture::Wave,
             skin: Some("/skins/one.wsz".into()),
             songs: vec![Song::default()],
@@ -197,18 +258,58 @@ mod tests {
     }
 
     #[test]
-    fn the_player_is_large_where_it_fits() {
+    fn the_player_is_as_large_as_the_screen_allows() {
+        for (width, height, size) in [
+            (550., 812., 200),
+            (549., 812., 175),
+            (550., 811., 175),
+            (5500., 710., 150),
+            (5500., 508., 125),
+            (5500., 507., 100),
+            (10., 10., 100),
+            (9000., 9000., 200),
+        ] {
+            let mut settings = Settings::default();
+            settings.fit(gpui::size(px(width), px(height)));
+            assert_eq!(settings.size, Some(size), "{width} {height}");
+            // Nobody changes what someone has chosen.
+            settings.fit(gpui::size(px(700.), px(600.)));
+            assert_eq!(settings.size, Some(size));
+        }
+    }
+
+    #[test]
+    fn sizes_go_up_and_down() {
         let mut settings = Settings::default();
-        settings.fit(812.);
-        assert_eq!(settings.is_double, Some(true));
-        // Nobody changes what someone has chosen.
-        settings.fit(100.);
-        assert_eq!(settings.is_double, Some(true));
-        let mut settings = Settings::default();
-        settings.fit(811.);
-        assert_eq!(settings.is_double, Some(false));
-        settings.fit(2000.);
-        assert_eq!(settings.is_double, Some(false));
+        assert_eq!(settings.size(), 200);
+        let mut step = |is_larger| {
+            settings.set_size(settings.next_size(is_larger));
+            (settings.size(), settings.larger)
+        };
+        assert_eq!([true; 4].map(&mut step).map(|size| size.0), [250, 300, 400, 400]);
+        let down = [false; 8].map(&mut step);
+        assert_eq!(down.map(|size| size.0), [300, 250, 200, 175, 150, 125, 100, 100]);
+        // The last one that was larger than the original comes back.
+        assert_eq!(down[7], (100, 125));
+    }
+
+    #[test]
+    fn the_sizes_of_older_files_stay() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("player.json");
+        for (text, size, larger) in [
+            (r#"{"is_double": true}"#, Some(200), 200),
+            (r#"{"is_double": false}"#, Some(100), 200),
+            (r#"{"is_double": null}"#, None, 200),
+            (r#"{"is_double": true, "size": 150}"#, Some(150), 200),
+            (r#"{"size": 99, "larger": 125}"#, None, 125),
+            (r#"{"size": 400, "larger": 100}"#, Some(400), 200),
+            (r#"{"larger": 401}"#, None, 200),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let settings = Settings::load(&path);
+            assert_eq!((settings.size, settings.larger), (size, larger), "{text}");
+        }
     }
 
     #[test]

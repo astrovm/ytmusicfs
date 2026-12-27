@@ -32,10 +32,10 @@ pub struct Stage {
     pub cx: &'static mut VisualTestContext,
 }
 
-/// Settings without double size, with these songs.
+/// Settings of a player in the size of Winamp, with these songs.
 pub fn settings(songs: &str) -> Settings {
     Settings {
-        is_double: Some(false),
+        size: Some(ORIGINAL),
         songs: tunes(songs),
         ..Settings::default()
     }
@@ -218,6 +218,14 @@ impl Stage {
 
     fn press(&mut self, pane: Pane, act: Act) {
         self.click(pane, self.place(pane, &Control::Button(act)));
+    }
+
+    /// Clicks on an item of the open menu.
+    pub fn pick(&mut self, name: &'static str) {
+        let menu = self.other();
+        let item = menu.debug_bounds(name).unwrap();
+        menu.simulate_click(item.center(), Modifiers::none());
+        self.settle();
     }
 
     /// A pixel in a visible row of the playlist.
@@ -990,7 +998,7 @@ fn everything_can_be_turned_on_and_off(cx: &TestAppContext) {
     twice(Act::Shade(Pane::Main), |settings| settings.shades[0]);
     twice(Act::Shade(Pane::Equalizer), |settings| settings.shades[1]);
     twice(Act::Shade(Pane::List), |settings| settings.shades[2]);
-    twice(Act::DoubleSize, |settings| settings.is_double == Some(true));
+    twice(Act::Large, |settings| settings.size == Some(200));
     twice(Act::EqualizerOn, |settings| settings.is_equalizer_on);
     twice(Act::Automatic, |settings| settings.is_automatic);
     twice(Act::ThinBars, |settings| settings.has_thin_bars);
@@ -1793,31 +1801,31 @@ fn menus_open_below_their_button(cx: &TestAppContext) {
     assert_eq!(place, Some(expected));
     let menu = stage.other();
     let bounds = menu.update(|window, _| window.bounds());
-    assert_eq!(bounds.size, size(px(340.), px(12. * 48. + 16.)));
+    // Between its groups are three lines.
+    let height = 14. * 48. + 3. * 9. + 16.;
+    assert_eq!(bounds.size, size(px(340.), px(height)));
+    let last = menu.debug_bounds("Close").unwrap();
+    assert_eq!(last.bottom(), px(height - 8.));
     // The same button closes it.
     stage.press(Pane::Main, Act::Menu(Menu::Main));
     assert_eq!((kind(&stage), stage.others().len()), (None, 0));
 
     // An item opens another menu at the same place, or does something.
     stage.press(Pane::Main, Act::Menu(Menu::Main));
-    let item = stage.other().debug_bounds("Options…").unwrap();
-    stage
-        .other()
-        .simulate_click(item.center(), Modifiers::none());
-    stage.settle();
+    stage.pick("Options");
     assert_eq!(kind(&stage), Some(Menu::Options));
     let new = stage.read(|player| player.menu.as_ref().map(|menu| menu.place));
     assert_eq!(new, place);
-    let item = stage.other().debug_bounds("Double size").unwrap();
-    stage
-        .other()
-        .simulate_click(item.center(), Modifiers::none());
-    stage.settle();
+    stage.pick("Show only the title");
     assert_eq!((kind(&stage), stage.others().len()), (None, 0));
-    assert_eq!(stage.read(|player| player.settings.is_double), Some(true));
+    assert!(stage.read(|player| player.settings.shades[0]));
     // A menu that is closed does nothing more.
-    stage.update(|player, _, cx| player.point_at_item(Some(1), cx));
+    stage.update(|player, window, cx| {
+        player.point_at_item(Some(1), cx);
+        player.pick(Act::Shade(Pane::Main), window, cx);
+    });
     assert_eq!(kind(&stage), None);
+    assert!(stage.read(|player| player.settings.shades[0]));
 }
 
 #[gpui::test]
@@ -1829,26 +1837,26 @@ fn menus_follow_the_pointer_and_the_keyboard(cx: &TestAppContext) {
     stage.keys("enter");
     assert_eq!(stage.others().len(), 1);
     stage.keys("up");
-    assert_eq!(row(&stage), Some(11));
+    assert_eq!(row(&stage), Some(13));
     stage.keys("down down");
     assert_eq!(row(&stage), Some(1));
     stage.keys("up");
     assert_eq!(row(&stage), Some(0));
     stage.keys("up");
-    assert_eq!(row(&stage), Some(11));
+    assert_eq!(row(&stage), Some(13));
     let menu = stage.other();
-    let item = menu.debug_bounds("Playback…").unwrap();
+    let item = menu.debug_bounds("Playback").unwrap();
     menu.simulate_mouse_move(item.center(), None, Modifiers::none());
-    assert_eq!(row(&stage), Some(2));
+    assert_eq!(row(&stage), Some(6));
     menu.simulate_mouse_move(point(px(-5.), px(-5.)), None, Modifiers::none());
     assert_eq!(row(&stage), None);
-    stage.keys("down down down enter");
+    stage.keys("down down down down down down down enter");
     let kind = stage.read(|player| player.menu.as_ref().map(|menu| menu.kind));
     assert_eq!(kind, Some(Menu::Playback));
     // Other keys work as always.
     stage.keys("r");
     assert!(stage.read(|player| player.settings.repeats));
-    stage.keys("escape");
+    stage.keys("escape escape");
     assert_eq!(stage.others().len(), 0);
 
     stage.keys("alt-s");
@@ -1863,6 +1871,79 @@ fn menus_follow_the_pointer_and_the_keyboard(cx: &TestAppContext) {
 }
 
 #[gpui::test]
+fn menus_have_a_way_back(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    let open = |stage: &Stage| {
+        stage.read(|player| {
+            let menu = player.menu.as_ref();
+            menu.map(|menu| (menu.kind, menu.row, menu.trail.clone()))
+        })
+    };
+    stage.keys("alt-f");
+    // Only what opens another menu goes to the right, and there is nothing on the left.
+    stage.keys("down right left");
+    assert_eq!(open(&stage), Some((Menu::Main, Some(0), vec![])));
+    stage.pick("Options");
+    let trail = vec![Menu::Main];
+    assert_eq!(open(&stage), Some((Menu::Options, None, trail.clone())));
+    // Someone who comes back is where they were.
+    stage.pick("Back");
+    assert_eq!(open(&stage), Some((Menu::Main, Some(10), vec![])));
+    // The keyboard begins after the way back.
+    stage.keys("right");
+    assert_eq!(open(&stage), Some((Menu::Options, Some(1), trail.clone())));
+    stage.keys("left");
+    assert_eq!(open(&stage), Some((Menu::Main, Some(10), vec![])));
+    stage.keys("up space");
+    assert_eq!(open(&stage), Some((Menu::Size, Some(1), trail)));
+    stage.keys("escape");
+    assert_eq!(open(&stage), Some((Menu::Main, Some(9), vec![])));
+    stage.keys("escape");
+    assert_eq!((open(&stage), stage.others().len()), (None, 0));
+}
+
+#[gpui::test]
+fn the_player_has_many_sizes(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    let sizes = |stage: &mut Stage| {
+        let window = stage.cx.update(|window, _| window.viewport_size());
+        stage.read(|player| {
+            let image = player.shown[0].image.as_ref().unwrap().size(0);
+            (player.settings.size(), window, (image.width.0, image.height.0))
+        })
+    };
+    // The picture has all pixels of a screen that has twice as many.
+    assert_eq!(sizes(&mut stage), (100, size(px(275.), px(406.)), (550, 232)));
+    stage.perform(Act::Menu(Menu::Main));
+    stage.keys("ctrl-+ ctrl-=");
+    assert_eq!(sizes(&mut stage), (150, size(px(413.), px(609.)), (826, 348)));
+    assert_eq!(stage.words(), "Size: 150%");
+    stage.keys("ctrl--");
+    assert_eq!(sizes(&mut stage), (125, size(px(344.), px(508.)), (688, 290)));
+    // The original one, and back.
+    stage.keys("ctrl-0");
+    assert_eq!(sizes(&mut stage).0, 100);
+    stage.keys("ctrl-d");
+    assert_eq!(sizes(&mut stage).0, 125);
+    stage.press(Pane::Main, Act::Large);
+    assert_eq!(sizes(&mut stage).0, 100);
+    let spot = stage.place(Pane::Main, &Control::Button(Act::Large));
+    stage.down(Pane::Main, spot, |event| event.button = MouseButton::Right);
+    stage.pick("400%");
+    assert_eq!(sizes(&mut stage), (400, size(px(1100.), px(1624.)), (2200, 928)));
+    // Buttons are where they look to be.
+    stage.press(Pane::Main, Act::Shuffle);
+    assert!(stage.read(|player| player.settings.shuffles));
+    // Graphics cards do not show more than this.
+    stage.update(|player, _, cx| {
+        player.settings.columns = 40;
+        cx.notify();
+    });
+    let list = stage.read(|player| player.shown[2].image.as_ref().unwrap().size(0));
+    assert_eq!((list.width.0, list.height.0), (4096, 559));
+}
+
+#[gpui::test]
 fn a_menu_gives_the_keyboard_back(cx: &TestAppContext) {
     let mut stage = Stage::new(&settings("a"), cx);
     let activate = |cx: &mut VisualTestContext| {
@@ -1874,7 +1955,7 @@ fn a_menu_gives_the_keyboard_back(cx: &TestAppContext) {
     stage.keys("alt-f");
     // On a Mac, a click makes the menu the active window.
     let menu = stage.other();
-    let item = menu.debug_bounds("Options…").unwrap();
+    let item = menu.debug_bounds("Options").unwrap();
     activate(menu);
     assert!(!is_active(menu));
     menu.simulate_click(item.center(), Modifiers::none());
@@ -1900,7 +1981,8 @@ fn a_menu_can_be_too_late(cx: &TestAppContext) {
         player.show_menu(Menu::Options, place, window, cx);
     });
     assert_eq!(stage.others().len(), 1);
-    assert!(stage.other().debug_bounds("Double size").is_some());
+    assert!(stage.other().debug_bounds("Settings…").is_some());
+    assert!(stage.other().debug_bounds("Playback").is_none());
     stage.update(|player, window, cx| {
         player.show_menu(Menu::Main, place, window, cx);
         player.close_menu(cx);
@@ -2338,7 +2420,13 @@ fn keys_are_those_of_winamp() {
         ("alt-g", Act::Show(Pane::Equalizer)),
         ("alt-m", Act::Minimize),
         ("alt-3", Act::Information),
-        ("ctrl-d", Act::DoubleSize),
+        ("ctrl-d", Act::Large),
+        ("ctrl-+", Act::Grow(true)),
+        ("ctrl-=", Act::Grow(true)),
+        ("ctrl-shift-+", Act::Grow(true)),
+        ("ctrl-shift-=", Act::Grow(true)),
+        ("ctrl--", Act::Grow(false)),
+        ("ctrl-0", Act::Size(ORIGINAL)),
         ("ctrl-w", Act::Shade(Pane::Main)),
         ("ctrl-t", Act::CountDown),
         ("ctrl-shift-k", Act::Milkdrop),
@@ -2804,7 +2892,7 @@ fn songs_are_written_with_the_letters_of_the_desktop(cx: &TestAppContext) {
         let place = |x: f32, y: f32| point(px(x * zoom), px(y * zoom));
         assert_eq!(bounds.origin, place(14., 232. + 36.));
         assert_eq!(bounds.bottom_right(), place(229., 232. + 49.));
-        stage.perform(Act::DoubleSize);
+        stage.perform(Act::Large);
     }
     stage.perform(Act::Scroll(1));
     assert_eq!(texts(&stage)[0].0, "2. tone");

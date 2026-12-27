@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use gpui::{Bounds, Pixels, Role, point, px};
 
 use super::list::Order;
-use super::settings::{BarStyle, Picture, Settings, WaveStyle};
+use super::settings::{BarStyle, ORIGINAL, Picture, Settings, WaveStyle};
 use crate::desktop;
 use crate::skin::Original;
 use crate::skin::canvas::Rect;
@@ -47,6 +47,7 @@ pub enum Menu {
     Main,
     Playback,
     Options,
+    Size,
     Skins,
     Pictures,
     Presets,
@@ -55,6 +56,24 @@ pub enum Menu {
     Misc,
     /// For the selected songs.
     Song,
+}
+
+impl Menu {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Main => "Menu",
+            Self::Playback => "Playback",
+            Self::Options => "Options",
+            Self::Size => "Size",
+            Self::Skins => "Skins",
+            Self::Pictures => "Visualization",
+            Self::Presets => "Presets",
+            Self::Remove => "More ways to remove",
+            Self::Sort => "Sort",
+            Self::Misc => "More options",
+            Self::Song => "Song",
+        }
+    }
 }
 
 /// Everything that a button, a menu or a key does.
@@ -78,7 +97,12 @@ pub enum Act {
     CountDown,
     Show(Pane),
     Shade(Pane),
-    DoubleSize,
+    /// Goes from the original size to a larger one, or back.
+    Large,
+    /// One of the sizes, in percent.
+    Size(u16),
+    /// Goes to the next larger size, or to the next smaller one.
+    Grow(bool),
     Minimize,
     Quit,
     /// Keeps the window above the others, or opens the menu of the desktop, which can.
@@ -92,6 +116,8 @@ pub enum Act {
     Find(Page),
     Preferences,
     Menu(Menu),
+    /// Goes from a menu to the one that opened it.
+    Back,
     EqualizerOn,
     Automatic,
     /// Moves all bands to this level in decibels.
@@ -276,34 +302,45 @@ pub fn size(pane: Pane, settings: &Settings) -> (i32, i32) {
 /// How large a pixel of the skin is.
 #[must_use]
 pub fn zoom(settings: &Settings) -> f32 {
-    if settings.is_double == Some(false) {
-        1.
-    } else {
-        2.
-    }
+    f32::from(settings.size()) / 100.
 }
 
 /// Where the visible windows are in the real one.
 pub fn places(settings: &Settings) -> impl Iterator<Item = (Pane, Bounds<Pixels>)> {
-    let zoom = zoom(settings);
+    places_at(settings, zoom(settings))
+}
+
+fn places_at(settings: &Settings, zoom: f32) -> impl Iterator<Item = (Pane, Bounds<Pixels>)> {
+    // Without whole numbers, there would be gaps between them.
+    let edge = move |pixels: i32| px((pixels as f32 * zoom).round());
     let shown = PANES.into_iter().filter(|pane| is_shown(*pane, settings));
-    shown.scan(0., move |top, pane| {
+    shown.scan(0, move |top, pane| {
         let (width, height) = size(pane, settings);
-        let place = Bounds::new(
-            point(px(0.), px(*top)),
-            gpui::size(px(width as f32 * zoom), px(height as f32 * zoom)),
-        );
-        *top += height as f32 * zoom;
-        Some((pane, place))
+        let first = point(px(0.), edge(*top));
+        *top += height;
+        let last = point(edge(width), edge(*top));
+        Some((pane, Bounds::from_corners(first, last)))
     })
 }
 
 /// The size of all visible windows together.
 #[must_use]
 pub fn whole(settings: &Settings) -> gpui::Size<Pixels> {
-    places(settings).fold(gpui::Size::default(), |whole, (_, place)| {
+    whole_at(settings, zoom(settings))
+}
+
+fn whole_at(settings: &Settings, zoom: f32) -> gpui::Size<Pixels> {
+    let places = places_at(settings, zoom);
+    places.fold(gpui::Size::default(), |whole, (_, place)| {
         gpui::size(whole.width.max(place.size.width), place.bottom())
     })
+}
+
+/// Whether everything would be on the screen in this size, in percent.
+#[must_use]
+pub fn fits(settings: &Settings, size: u16, screen: gpui::Size<Pixels>) -> bool {
+    let whole = whole_at(settings, f32::from(size) / 100.);
+    whole.width <= screen.width && whole.height <= screen.height
 }
 
 /// Where the songs of the playlist are.
@@ -402,7 +439,7 @@ fn main() -> Vec<Placed> {
         button(Act::Menu(Menu::Options), 10, 24, 8, 9),
         button(Act::KeepAbove, 10, 33, 8, 7),
         button(Act::Information, 10, 40, 8, 7),
-        button(Act::DoubleSize, 10, 47, 8, 8),
+        button(Act::Large, 10, 47, 8, 8),
         button(Act::Menu(Menu::Pictures), 10, 55, 8, 8),
         button(Act::CountDown, 36, 26, 63, 13),
         button(Act::NextPicture, 24, 43, 76, 16),
@@ -589,7 +626,85 @@ pub fn describe(control: &Control, pane: Pane, settings: &Settings) -> Option<De
     Some(Description { name, role, is_on })
 }
 
+/// The menu for what is below the pointer when its right button is pressed.
+#[must_use]
+pub const fn menu_of(control: &Control, pane: Pane) -> Menu {
+    match (pane, control) {
+        (_, Control::Button(Act::Menu(menu))) => *menu,
+        (_, Control::Button(Act::NextPicture)) => Menu::Pictures,
+        (_, Control::Button(Act::Large)) => Menu::Size,
+        (Pane::Equalizer, Control::Slider(_) | Control::Button(_)) => Menu::Presets,
+        (
+            _,
+            Control::Slider(Slider::Position)
+            | Control::Button(
+                Act::Previous
+                | Act::Play
+                | Act::Pause
+                | Act::Stop
+                | Act::Next
+                | Act::Shuffle
+                | Act::Repeat,
+            ),
+        ) => Menu::Playback,
+        _ => Menu::Main,
+    }
+}
+
 impl Act {
+    /// The keys that do this, for menus and tips.
+    #[must_use]
+    pub const fn keys(&self) -> &'static str {
+        match self {
+            Self::Previous => "Z",
+            Self::Play => "X",
+            Self::Pause => "C",
+            Self::Stop => "V",
+            Self::Next => "B",
+            Self::Skip(..0) => "Left",
+            Self::Skip(_) => "Right",
+            Self::Shuffle => "S",
+            Self::Repeat => "R",
+            Self::CountDown => "Ctrl+T",
+            Self::Find(Page::Search) => "L",
+            Self::Find(Page::Library) => "Shift+L",
+            Self::Find(Page::Jump) => "J",
+            Self::Find(Page::Preset) | Self::SaveList => "Ctrl+S",
+            Self::Paste => "Ctrl+V",
+            Self::Show(Pane::Equalizer) => "Alt+G",
+            Self::Show(Pane::List) => "Alt+E",
+            Self::Milkdrop => "Ctrl+Shift+K",
+            Self::Shade(_) => "Ctrl+W",
+            Self::Large => "Ctrl+D",
+            Self::Size(ORIGINAL) => "Ctrl+0",
+            Self::Grow(true) => "Ctrl++",
+            Self::Grow(false) => "Ctrl+-",
+            Self::Menu(Menu::Main) => "Alt+F",
+            Self::Menu(Menu::Skins) => "Alt+S",
+            Self::Preferences => "Ctrl+P",
+            Self::About => "Ctrl+F1",
+            Self::Quit => "Alt+F4",
+            Self::Minimize => "Alt+M",
+            Self::Information => "Alt+3",
+            Self::CopyLinks => "Ctrl+C",
+            Self::PlaySelected => "Enter",
+            Self::RemoveSelected => "Delete",
+            Self::Crop => "Ctrl+Delete",
+            Self::Clear => "Ctrl+N",
+            Self::SelectAll => "Ctrl+A",
+            Self::SelectOthers => "Ctrl+I",
+            Self::OpenList => "Ctrl+O",
+            Self::Shift(false) => "Alt+Up",
+            Self::Shift(true) => "Alt+Down",
+            Self::Sort(Order::Title) => "Ctrl+Shift+1",
+            Self::Sort(Order::Artist) => "Ctrl+Shift+2",
+            Self::Sort(Order::Length) => "Ctrl+Shift+3",
+            Self::Sort(Order::Reverse) => "Ctrl+R",
+            Self::Sort(Order::Random) => "Ctrl+Shift+R",
+            _ => "",
+        }
+    }
+
     /// Whether this is on, if it can be on or off.
     #[must_use]
     pub fn is_on(&self, settings: &Settings) -> Option<bool> {
@@ -599,7 +714,8 @@ impl Act {
             Self::CountDown => settings.counts_down,
             Self::Show(pane) => is_shown(*pane, settings),
             Self::Shade(pane) => is_shaded(*pane, settings),
-            Self::DoubleSize => settings.is_double.unwrap_or(true),
+            Self::Large => settings.size() > ORIGINAL,
+            Self::Size(size) => settings.size() == *size,
             Self::EqualizerOn => settings.is_equalizer_on,
             Self::Automatic => settings.is_automatic,
             Self::Skin(skin) => settings.skin == *skin,
@@ -639,7 +755,7 @@ impl Act {
                 Pane::Equalizer => "Show only the title of the equalizer",
                 Pane::List => "Show only the title of the playlist",
             },
-            Self::DoubleSize => "Double size",
+            Self::Large => "Large player",
             Self::Minimize => "Minimize",
             Self::Quit => "Close",
             Self::KeepAbove => desktop::ABOVE[1],
@@ -651,18 +767,7 @@ impl Act {
                 Pane::List => "Add songs",
                 _ => "Open music",
             },
-            Self::Menu(menu) => match menu {
-                Menu::Main => "Menu",
-                Menu::Options => "Options",
-                Menu::Pictures => "Visualization options",
-                Menu::Presets => "Presets",
-                Menu::Remove => "More ways to remove",
-                Menu::Sort => "Sort",
-                Menu::Misc => "More options",
-                Menu::Playback => "Playback",
-                Menu::Skins => "Skins",
-                Menu::Song => "Song",
-            },
+            Self::Menu(menu) => menu.name(),
             Self::EqualizerOn => "Use the equalizer",
             Self::Automatic => "Load the preset of each song",
             Self::Level(0) => "Move all bands to the middle",
@@ -689,7 +794,7 @@ mod tests {
 
     fn single() -> Settings {
         Settings {
-            is_double: Some(false),
+            size: Some(100),
             ..Settings::default()
         }
     }
@@ -714,8 +819,8 @@ mod tests {
         settings.has_equalizer = false;
         settings.shades[Pane::Main as usize] = true;
         (settings.columns, settings.rows) = (2, 0);
-        // Until someone chooses, everything is double.
-        settings.is_double = None;
+        // Until someone chooses, everything is twice as large.
+        settings.size = None;
         assert_eq!(
             shown(&settings),
             [
@@ -725,7 +830,7 @@ mod tests {
         );
         assert_eq!(whole(&settings), gpui::size(px(650.), px(260.)));
         settings.has_list = false;
-        settings.is_double = Some(true);
+        settings.size = Some(200);
         assert_eq!(whole(&settings), gpui::size(px(550.), px(28.)));
     }
 
@@ -966,6 +1071,7 @@ mod tests {
         // No skin has a button for these.
         for (menu, name) in [
             (Menu::Playback, "Playback"),
+            (Menu::Size, "Size"),
             (Menu::Skins, "Skins"),
             (Menu::Song, "Song"),
         ] {
@@ -979,6 +1085,34 @@ mod tests {
         assert_eq!(slider(Slider::Scroll), "Scroll the playlist");
         assert_eq!(band_name(0), "Preamp");
         assert_eq!(PANES.map(Pane::name), ["main", "equalizer", "playlist"]);
+    }
+
+    #[test]
+    fn the_right_button_opens_the_menu_of_a_control() {
+        let button = Control::Button;
+        for (pane, control, menu) in [
+            (Pane::Main, Control::Title, Menu::Main),
+            (Pane::Main, button(Act::Minimize), Menu::Main),
+            (Pane::Main, Control::Slider(Slider::Volume), Menu::Main),
+            (Pane::Main, button(Act::NextPicture), Menu::Pictures),
+            (Pane::Main, button(Act::Menu(Menu::Pictures)), Menu::Pictures),
+            (Pane::Main, button(Act::Menu(Menu::Options)), Menu::Options),
+            (Pane::Main, button(Act::Large), Menu::Size),
+            (Pane::Main, Control::Slider(Slider::Position), Menu::Playback),
+            (Pane::Main, button(Act::Previous), Menu::Playback),
+            (Pane::Main, button(Act::Play), Menu::Playback),
+            (Pane::Main, button(Act::Pause), Menu::Playback),
+            (Pane::Main, button(Act::Stop), Menu::Playback),
+            (Pane::Main, button(Act::Next), Menu::Playback),
+            (Pane::Main, button(Act::Shuffle), Menu::Playback),
+            (Pane::List, button(Act::Repeat), Menu::Playback),
+            (Pane::Equalizer, Control::Slider(Slider::Band(2)), Menu::Presets),
+            (Pane::Equalizer, button(Act::EqualizerOn), Menu::Presets),
+            (Pane::Equalizer, Control::Title, Menu::Main),
+            (Pane::List, Control::Drawer(Drawer::Add), Menu::Main),
+        ] {
+            assert_eq!(menu_of(&control, pane), menu, "{control:?}");
+        }
     }
 
     #[test]
@@ -1001,7 +1135,7 @@ mod tests {
             is_automatic: true,
             has_thin_bars: true,
             shades: [false, true, false],
-            is_double: None,
+            size: None,
             ..Settings::default()
         };
         for act in [
@@ -1011,7 +1145,7 @@ mod tests {
             Act::Show(Pane::Equalizer),
             Act::Show(Pane::List),
             Act::Shade(Pane::Equalizer),
-            Act::DoubleSize,
+            Act::Large,
             Act::EqualizerOn,
             Act::Automatic,
             Act::Skin(None),

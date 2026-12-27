@@ -150,7 +150,7 @@ pub fn open_player(services: Services, cx: &mut App) -> Task<anyhow::Result<Wind
     panel::setup(cx);
     let screen = Bounds::maximized(None, cx);
     let mut settings = Settings::load(&services.places.settings);
-    settings.fit(f32::from(screen.size.height));
+    settings.fit(screen.size);
     let options = player_options(&settings, screen);
     cx.open_window(options, move |window, cx| {
         desktop::show(window);
