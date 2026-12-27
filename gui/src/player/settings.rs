@@ -209,9 +209,11 @@ impl Settings {
         self.size.get_or_insert(fits.unwrap_or(ORIGINAL));
     }
 
-    /// Makes MilkDrop narrower as long as there is no place for it beside the others.
-    pub fn fit_panel(&mut self, screen: Size<Pixels>) {
+    /// Makes MilkDrop narrower as long as there is no place for it beside the others. The desktop
+    /// does not always say how large the screen is.
+    pub fn fit_panel(&mut self, screen: Option<Size<Pixels>>) {
         use super::controls::{Pane, fits, steps};
+        let Some(screen) = screen else { return };
         let (columns, rows) = steps(Pane::Milkdrop, self);
         for columns in (0..columns).rev() {
             if fits(self, self.size(), screen) {
@@ -315,21 +317,22 @@ mod tests {
     #[test]
     fn milkdrop_is_as_wide_as_the_screen_allows() {
         for (width, panel) in [
-            (1350., None),
-            (1349., Some((4, 10))),
-            (1250., Some((3, 10))),
-            (1249., Some((2, 10))),
-            (1100., Some((0, 10))),
+            (None, None),
+            (Some(1350.), None),
+            (Some(1349.), Some((4, 10))),
+            (Some(1250.), Some((3, 10))),
+            (Some(1249.), Some((2, 10))),
+            (Some(1100.), Some((0, 10))),
             // It cannot be smaller.
-            (100., Some((0, 10))),
+            (Some(100.), Some((0, 10))),
         ] {
             let mut settings = Settings {
                 has_milkdrop: true,
                 size: Some(200),
                 ..Settings::default()
             };
-            settings.fit_panel(gpui::size(px(width), px(812.)));
-            assert_eq!(settings.panel, panel, "{width}");
+            settings.fit_panel(width.map(|width| gpui::size(px(width), px(812.))));
+            assert_eq!(settings.panel, panel, "{width:?}");
         }
     }
 

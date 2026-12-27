@@ -2268,6 +2268,24 @@ fn a_menu_can_be_too_late(cx: &TestAppContext) {
 }
 
 #[gpui::test]
+fn a_first_menu_has_no_way_back(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    let place = Bounds::default();
+    stage.update(|player, window, cx| player.show_menu(Menu::Main, place, window, cx));
+    assert_eq!(stage.others().len(), 1);
+    stage.update(|player, window, cx| player.pick(Act::Back, window, cx));
+    assert_eq!(stage.others().len(), 0);
+    // The menu bar of a Mac shows what a menu has, which has no way back either.
+    let (names, back) = stage.update(|player, _, cx| {
+        let items = player.menu_items(Menu::Song, cx);
+        let is_back = |item: &menu::Item| item.act == Act::Back;
+        (items.len(), items.iter().any(is_back))
+    });
+    assert!(names > 1);
+    assert!(!back);
+}
+
+#[gpui::test]
 fn the_menu_of_skins_has_those_on_this_computer(cx: &TestAppContext) {
     let mut stage = Stage::new(&settings("a"), cx);
     write_skin(&stage.fake.path("more skins/Red"));

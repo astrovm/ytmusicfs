@@ -772,9 +772,8 @@ impl Player {
                     // Nothing is left to do when it is already gone.
                     let _gone = visual.update(cx, |_, window, _| window.remove_window());
                 }
-                if let Some(display) = window.display(cx) {
-                    self.settings.fit_panel(display.bounds().size);
-                }
+                let screen = window.display(cx).map(|display| display.bounds().size);
+                self.settings.fit_panel(screen);
             }
             Act::OwnWindow => self.show_visual(false, window, cx),
             Act::FillScreen => self.show_visual(true, window, cx),
@@ -1191,17 +1190,27 @@ impl Player {
                 cx.update(|cx| crate::window::open_visual(player, main, film, is_for_whole, cx));
             let visual = visual.await;
             main.update(cx, |this, window, cx| {
-                this.visual = this.opened(visual);
-                let visual = this.visual.and_then(|visual| visual.entity(cx).ok());
-                if let Some(visual) = visual {
-                    let closed = cx.observe_release_in(&visual, window, |this, _, window, cx| {
-                        this.take_back(window, cx);
-                    });
-                    closed.detach();
-                } else {
-                    this.take_back(window, cx);
-                }
+                this.visual_opened(visual, window, cx);
             })
+        })
+        .detach();
+    }
+
+    /// Waits until the window with MilkDrop is gone. Without a window, the player shows it.
+    fn visual_opened(
+        &mut self,
+        visual: anyhow::Result<WindowHandle<Visual>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.visual = self.opened(visual);
+        let visual = self.visual.and_then(|visual| visual.entity(cx).ok());
+        let Some(visual) = visual else {
+            self.settings.has_milkdrop = true;
+            return self.take_back(window, cx);
+        };
+        cx.observe_release_in(&visual, window, |this, _, window, cx| {
+            this.take_back(window, cx);
         })
         .detach();
     }

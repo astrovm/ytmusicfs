@@ -282,6 +282,28 @@ fn milkdrop_can_have_its_own_window(cx: &TestAppContext) {
 }
 
 #[gpui::test]
+fn the_player_shows_milkdrop_when_its_window_does_not_open(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    stage.update(|player, window, cx| {
+        player.settings.is_out = true;
+        player.visual_opened(Err(anyhow::anyhow!("no")), window, cx);
+    });
+    stage.settle();
+    assert_eq!(stage.words(), "Cannot open the window: no");
+    assert_eq!(stage.milkdrops(), (true, false));
+    assert!(stage.wishes().len() >= 2);
+}
+
+#[gpui::test]
+fn milkdrop_has_no_small_form(cx: &TestAppContext) {
+    let mut stage = Stage::new(&with_panel("a"), cx);
+    let shades = |stage: &Stage| stage.read(|player| player.settings.shades);
+    let before = shades(&stage);
+    stage.perform(Act::Shade(PANEL));
+    assert_eq!(shades(&stage), before);
+}
+
+#[gpui::test]
 fn the_panel_has_a_menu(cx: &TestAppContext) {
     let mut stage = Stage::new(&with_panel("a"), cx);
     stage.pictures(2);
