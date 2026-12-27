@@ -20,13 +20,18 @@ use super::{BLINK, Player};
 use crate::desktop;
 use crate::skin::can_write;
 use crate::skin::canvas::{Canvas, Color, Rect};
+use crate::skin::sprites::LETTER_WIDTH;
 use crate::sound::deck::State;
 use crate::sound::equalizer::{BANDS, LIMIT};
+use crate::theme::Theme;
 use crate::widgets::announced;
 
 /// How many pixels GPUI makes of one step of a wheel, and how many can be lost on the way.
 const NOTCH: f32 = 60.;
 const LOST: f32 = 0.5;
+
+/// A lower window has no space for a tip.
+const TIP: f32 = 60.;
 
 /// How wide and high the picture of a window can be. Every graphics card can show this.
 const LARGEST: f32 = 4096.;
@@ -44,6 +49,38 @@ pub struct Held {
     start: (i32, i32),
     before: (i32, i32),
     has_moved: bool,
+}
+
+impl Held {
+    /// What the title says meanwhile. The buttons with one letter need some explanation.
+    pub fn words(&self) -> Option<String> {
+        let Control::Button(act @ (Act::KeepAbove | Act::Information | Act::Large)) = &self.what.1
+        else {
+            return None;
+        };
+        Some(act.name(self.what.0).to_owned())
+    }
+}
+
+/// Tells what is below the pointer.
+struct Tip(SharedString);
+
+impl Render for Tip {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(window.appearance());
+        let card = div()
+            .debug_selector(|| format!("Tip: {}", self.0))
+            .max_w(px(240.))
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.card)
+            .text_color(theme.text);
+        // Next to the pointer, and not below it.
+        div().p_2().text_sm().child(card.child(self.0.clone()))
+    }
 }
 
 /// A window as it was drawn last, for the graphics card.
@@ -155,6 +192,7 @@ impl Player {
         let mut keys = controls::keys(pane, &self.settings, drawer);
         let found = keys.find(|(_, place)| place.contains(spot));
         let is_in_drawer = found.as_ref().is_some_and(|(key, _)| key.is_in_drawer);
+        self.pressed = found.as_ref().map(|(key, _)| key.clone());
         let (control, place) = found.map_or((Control::Title, Rect::default()), |(key, place)| {
             (key.control, place)
         });
@@ -213,12 +251,25 @@ impl Player {
                 self.held = Some(held);
                 self.slide(slider, value);
             }
+            Control::Words => {
+                held.before.0 = self.letter;
+                self.held = Some(held);
+            }
             Control::Button(_) | Control::Resize => {
                 // The buttons that opened from another one stay until the end.
                 self.open = drawer.filter(|_| is_in_drawer);
                 self.held = Some(held);
             }
         }
+    }
+
+    /// The control at this position.
+    fn key_at(&self, position: Point<Pixels>) -> Option<Key> {
+        let pane = self.pane_at(position)?;
+        let spot = self.pixel(pane, position);
+        let mut keys = controls::keys(pane, &self.settings, self.open);
+        let (key, _) = keys.find(|(_, place)| place.contains(spot))?;
+        Some(key)
     }
 
     /// The row in the list at this pixel.
@@ -247,6 +298,10 @@ impl Player {
 
     /// The pointer moves while its button is down.
     fn drag(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pressed.is_some() && self.pressed != self.key_at(position) {
+            self.pressed = None;
+            cx.notify();
+        }
         let Some(mut held) = self.held.take() else {
             return;
         };
@@ -275,6 +330,7 @@ impl Player {
                 self.scroll_to(self.first_row as i64);
                 self.fit(window);
             }
+            Control::Words => self.letter = before.0 - (spot.0 - start.0) / LETTER_WIDTH,
             Control::Rows => {
                 let height = controls::row(&self.settings, 0).height;
                 let row = self.first_row as i32 + (spot.1 - place.y).div_euclid(height);
@@ -808,6 +864,11 @@ impl Player {
         let (pane, control) = (key.pane, key.control.clone());
         let about = describe(&control, pane, &self.settings)?;
         let area = self.area(pane, place);
+        // The open buttons of the playlist are over others. In a title there is no space.
+        let is_covered = pane == Pane::List && self.open.is_some() && !key.is_in_drawer;
+        let is_tiny = controls::whole(&self.settings).height < px(TIP);
+        let is_quiet = is_covered || is_tiny || self.pressed.as_ref() == Some(&key);
+        let tip = controls::tip(&control, pane, &self.settings).filter(|_| !is_quiet);
         let element = div()
             .id(format!("{key:?}"))
             .track_focus(&self.focus_of(key, cx))
@@ -824,11 +885,15 @@ impl Player {
             .h(area.size.height)
             .border_1()
             .border_color(gpui::transparent_black())
-            .focus_visible(|style| style.border_color(gpui::white()));
+            .focus_visible(|style| style.border_color(gpui::white()))
+            .when_some(tip, |element, tip| {
+                let tip = SharedString::from(tip);
+                element.tooltip(move |_, cx| cx.new(|_| Tip(tip.clone())).into())
+            });
         Some(match control {
             Control::Slider(slider) => self.accessible_slider(element, slider, cx),
             // The others have no name, and are not here.
-            Control::Rows | Control::Title | Control::Resize => element
+            Control::Rows | Control::Title | Control::Words | Control::Resize => element
                 .aria_description(
                     self.list
                         .playing()

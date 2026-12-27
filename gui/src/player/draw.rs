@@ -31,7 +31,7 @@ pub struct Scene<'a> {
     pub position: f64,
     /// The text on the right, and how many letters went by.
     pub words: &'a str,
-    pub letter: usize,
+    pub letter: i32,
     pub bars: &'a [Bar],
     pub wave: &'a [usize],
     pub first_row: usize,
@@ -93,16 +93,16 @@ pub fn clock(seconds: u64) -> String {
     }
 }
 
-/// The part of a text that is visible after this many letters went by.
+/// The part of a text that is visible after this many letters went by, or came back.
 #[must_use]
-pub fn visible(words: &str, letter: usize, width: usize) -> String {
+pub fn visible(words: &str, letter: i32, width: usize) -> String {
     let count = words.chars().count();
     if count <= width {
         return words.to_owned();
     }
     let mut around: Vec<_> = words.chars().chain(BETWEEN.chars()).collect();
-    let gone = letter % around.len();
-    around.rotate_left(gone);
+    let gone = letter.rem_euclid(around.len() as i32);
+    around.rotate_left(gone as usize);
     around.into_iter().take(width).collect()
 }
 
@@ -1254,6 +1254,8 @@ mod tests {
         assert_eq!(visible("abcd", 4, 3), "  *");
         assert_eq!(visible("abcde", 10, 4), "  ab");
         assert_eq!(visible("abcd", 11, 3), "abc");
+        assert_eq!(visible("abcd", -1, 3), " ab");
+        assert_eq!(visible("abcd", -9, 3), "cd ");
         assert_eq!(visible("ñandú", 1, 3), "and");
     }
 

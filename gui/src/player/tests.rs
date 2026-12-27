@@ -1944,6 +1944,111 @@ fn the_player_has_many_sizes(cx: &TestAppContext) {
 }
 
 #[gpui::test]
+fn a_control_says_what_it_does_when_the_pointer_stays(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    let tip = |stage: &mut Stage, act: Act, words: &'static str| {
+        let position = stage.at(Pane::Main, stage.place(Pane::Main, &Control::Button(act)));
+        stage
+            .cx
+            .simulate_mouse_move(position, None, Modifiers::none());
+        stage.cx.executor().advance_clock(Duration::from_millis(600));
+        stage.settle();
+        stage.cx.debug_bounds(words)
+    };
+    let play = "Tip: Play (X)";
+    let place = tip(&mut stage, Act::Play, play).unwrap();
+    assert!(place.size.width <= px(240.), "{place:?}");
+    let about = "Tip: About YTMusicFS (Ctrl+F1)";
+    let about = if cfg!(target_os = "macos") {
+        "Tip: About YTMusicFS (⌘F1)"
+    } else {
+        about
+    };
+    assert!(tip(&mut stage, Act::About, about).is_some());
+    assert!(stage.cx.debug_bounds(play).is_none());
+    // Someone who has pressed it knows it, until the pointer was elsewhere.
+    assert!(tip(&mut stage, Act::Play, play).is_some());
+    stage.press(Pane::Main, Act::Play);
+    assert!(tip(&mut stage, Act::Play, play).is_none());
+    assert!(tip(&mut stage, Act::About, about).is_some());
+    assert!(tip(&mut stage, Act::Play, play).is_some());
+
+    // The buttons that open are over others.
+    let add = stage.place(Pane::List, &Control::Drawer(Drawer::Add));
+    let hover = |stage: &mut Stage, spot, words| {
+        let position = stage.at(Pane::List, spot);
+        let elsewhere = point(px(0.), px(0.));
+        for position in [elsewhere, position] {
+            stage
+                .cx
+                .simulate_mouse_move(position, None, Modifiers::none());
+        }
+        stage.cx.executor().advance_clock(Duration::from_millis(600));
+        stage.settle();
+        stage.cx.debug_bounds(words).is_some()
+    };
+    assert!(hover(&mut stage, add, "Tip: Add"));
+    stage.click(Pane::List, add);
+    assert!(!hover(&mut stage, add, "Tip: Add"));
+    let paste = if cfg!(target_os = "macos") {
+        "Tip: Add a copied link (⌘V)"
+    } else {
+        "Tip: Add a copied link (Ctrl+V)"
+    };
+    assert!(hover(&mut stage, add, paste));
+
+    // A title has no space for it.
+    stage.update(|player, _, _| {
+        player.settings.has_equalizer = false;
+        player.settings.has_list = false;
+    });
+    stage.perform(Act::Shade(Pane::Main));
+    assert!(tip(&mut stage, Act::Play, play).is_none());
+}
+
+#[gpui::test]
+fn the_title_can_be_pulled(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings(""), cx);
+    let words = Control::Words;
+    let spot = stage.place(Pane::Main, &words);
+    stage.down(Pane::Main, spot, |_| {});
+    let letter = |stage: &Stage| stage.read(|player| player.letter);
+    let start = letter(&stage);
+    // A letter has five pixels. It does not move by itself meanwhile.
+    stage.drag(Pane::Main, (spot.0 - 11, spot.1));
+    stage.tick(3);
+    assert_eq!(letter(&stage), start + 2);
+    stage.drag(Pane::Main, (spot.0 + 15, spot.1 + 90));
+    assert_eq!(letter(&stage), start - 3);
+    stage.up();
+    stage.tick(1);
+    assert_eq!(letter(&stage), start - 2);
+    // It goes on from there.
+    stage.down(Pane::Main, spot, |_| {});
+    stage.drag(Pane::Main, (spot.0 - 5, spot.1));
+    assert_eq!(letter(&stage), start - 1);
+}
+
+#[gpui::test]
+fn the_buttons_with_a_letter_say_what_they_do(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    let usual = stage.words();
+    for (act, words) in [
+        (Act::Large, "Large player"),
+        (Act::Information, "Open the page of the song"),
+        (Act::KeepAbove, desktop::ABOVE[1]),
+        (Act::Shuffle, &usual),
+    ] {
+        let spot = stage.place(Pane::Main, &Control::Button(act));
+        stage.down(Pane::Main, spot, |_| {});
+        assert_eq!(stage.words(), words);
+        stage.drag(Pane::Main, (0, 0));
+        stage.up();
+        assert_eq!(stage.words(), usual);
+    }
+}
+
+#[gpui::test]
 fn a_menu_gives_the_keyboard_back(cx: &TestAppContext) {
     let mut stage = Stage::new(&settings("a"), cx);
     let activate = |cx: &mut VisualTestContext| {
@@ -2113,8 +2218,10 @@ fn the_right_button_opens_menus(cx: &TestAppContext) {
     );
     stage.down(Pane::List, stage.row(5), right);
     assert_eq!(kind(&stage), Some(Menu::Main));
-    stage.down(Pane::Main, (150, 30), right);
+    stage.down(Pane::Main, (150, 5), right);
     assert_eq!(kind(&stage), Some(Menu::Main));
+    stage.down(Pane::Main, (150, 30), right);
+    assert_eq!(kind(&stage), Some(Menu::Playback));
 }
 
 #[gpui::test]

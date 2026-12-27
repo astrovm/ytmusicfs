@@ -566,9 +566,9 @@ impl Render for View {
                     });
                 });
             let line = item.above.map(|title| {
-                let line = div().mt_1().border_t_1().border_color(theme.border);
-                let height = item.height() - ROW;
-                div().h(px(height)).child(line).when(!title.is_empty(), |line| {
+                let line = div().border_t_1().border_color(theme.border);
+                let space = div().h(px(item.height() - ROW)).pt_1();
+                space.child(line).when(!title.is_empty(), |line| {
                     let title = div().px_3().pt_2().text_xs().child(title);
                     line.child(title.text_color(theme.muted))
                 })

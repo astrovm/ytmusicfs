@@ -32,7 +32,7 @@ use crate::sound::music::{Music, Song};
 use crate::sound::spectrum::{self, Bar, Spectrum};
 use crate::visual::show::Start;
 use crate::visual::view::Visual;
-use controls::{Act, Key, Menu, Page, Pane, is_shown};
+use controls::{Act, Control, Key, Menu, Page, Pane, is_shown};
 use list::List;
 use menu::{Found, Known};
 use settings::{ORIGINAL, Picture, Settings};
@@ -201,8 +201,8 @@ pub struct Player {
     /// How many songs in a row did not play.
     failures: usize,
     ticks: u32,
-    /// How many letters of a long title went by.
-    letter: usize,
+    /// How many letters of a long title went by. Someone can also pull them back.
+    letter: i32,
     message: Option<Message>,
     spectrum: Spectrum,
     bars: Vec<Bar>,
@@ -211,6 +211,8 @@ pub struct Player {
     active: Pane,
     first_row: usize,
     held: Option<Held>,
+    /// The control that was pressed last. It needs no tip until the pointer was elsewhere.
+    pressed: Option<Key>,
     /// How far the wheel was turned since the last whole step.
     wheel: f32,
     open: Option<controls::Drawer>,
@@ -297,6 +299,7 @@ impl Player {
             active: Pane::Main,
             first_row: 0,
             held: None,
+            pressed: None,
             wheel: 0.,
             open: None,
             menu: None,
@@ -369,7 +372,8 @@ impl Player {
         let before = self.ticks;
         self.ticks = self.ticks.wrapping_add(steps);
         let passed = |every: u32| before / every != self.ticks / every;
-        if passed(LETTER) {
+        let is_pulled = |held: &Held| held.what.1 == Control::Words;
+        if passed(LETTER) && !self.held.as_ref().is_some_and(is_pulled) {
             self.letter = self.letter.wrapping_add(1);
         }
         if self
@@ -1181,6 +1185,9 @@ impl Player {
 
     /// The text on the right of the main window.
     fn words(&self) -> String {
+        if let Some(words) = self.held.as_ref().and_then(|held| held.words()) {
+            return words;
+        }
         if let Some(message) = &self.message {
             return message.words.clone();
         }

@@ -188,6 +188,8 @@ pub enum Control {
     Slider(Slider),
     /// Moves the window. Twice shows only the title, or everything again.
     Title,
+    /// The name of the song, which can be pulled when it is long.
+    Words,
     Drawer(Drawer),
     Rows,
     Resize,
@@ -443,6 +445,7 @@ fn main() -> Vec<Placed> {
         button(Act::Menu(Menu::Pictures), 10, 55, 8, 8),
         button(Act::CountDown, 36, 26, 63, 13),
         button(Act::NextPicture, 24, 43, 76, 16),
+        (Control::Words, Rect::new(109, 24, 158, 12)),
         slider(Slider::Volume, 107, 57, 68, 13),
         slider(Slider::Balance, 177, 57, 38, 13),
         button(Act::Show(Pane::Equalizer), 219, 58, 23, 12),
@@ -597,6 +600,19 @@ pub fn band_name(index: usize) -> String {
     }
 }
 
+/// What a control says when the pointer stays there: its name, and the keys that do the same.
+#[must_use]
+pub fn tip(control: &Control, pane: Pane, settings: &Settings) -> Option<String> {
+    let name = describe(control, pane, settings)?.name;
+    match control {
+        Control::Button(act) if !act.keys().is_empty() => {
+            Some(format!("{name} ({})", desktop::keys(act.keys())))
+        }
+        Control::Rows => None,
+        _ => Some(name),
+    }
+}
+
 /// What a screen reader says about a control.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Description {
@@ -621,7 +637,7 @@ pub fn describe(control: &Control, pane: Pane, settings: &Settings) -> Option<De
         Control::Slider(slider) => (slider.name(), Role::Slider, None),
         Control::Drawer(drawer) => (drawer.name().to_owned(), Role::Button, None),
         Control::Rows => ("Playlist".to_owned(), Role::ListBox, None),
-        Control::Title | Control::Resize => return None,
+        Control::Title | Control::Words | Control::Resize => return None,
     };
     Some(Description { name, role, is_on })
 }
@@ -636,7 +652,8 @@ pub const fn menu_of(control: &Control, pane: Pane) -> Menu {
         (Pane::Equalizer, Control::Slider(_) | Control::Button(_)) => Menu::Presets,
         (
             _,
-            Control::Slider(Slider::Position)
+            Control::Words
+            | Control::Slider(Slider::Position)
             | Control::Button(
                 Act::Previous
                 | Act::Play
@@ -730,7 +747,7 @@ impl Act {
     }
 
     /// What a button in this window is called.
-    const fn name(&self, pane: Pane) -> &'static str {
+    pub(super) const fn name(&self, pane: Pane) -> &'static str {
         match self {
             Self::Previous => "Previous song",
             Self::Play => "Play",
@@ -885,7 +902,8 @@ mod tests {
                     }
                     let about = describe(control, pane, &settings);
                     let name = about.map(|about| about.name).unwrap_or_default();
-                    assert_eq!(name.is_empty(), *control == Control::Resize, "{control:?}");
+                    let is_silent = [Control::Resize, Control::Words].contains(control);
+                    assert_eq!(name.is_empty(), is_silent, "{control:?}");
                 }
             }
         }
@@ -1099,6 +1117,7 @@ mod tests {
             (Pane::Main, button(Act::Menu(Menu::Options)), Menu::Options),
             (Pane::Main, button(Act::Large), Menu::Size),
             (Pane::Main, Control::Slider(Slider::Position), Menu::Playback),
+            (Pane::Main, Control::Words, Menu::Playback),
             (Pane::Main, button(Act::Previous), Menu::Playback),
             (Pane::Main, button(Act::Play), Menu::Playback),
             (Pane::Main, button(Act::Pause), Menu::Playback),
