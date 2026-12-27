@@ -293,6 +293,17 @@ impl AudioCache {
         offset: u64,
         size: usize,
     ) -> Option<(Vec<u8>, String)> {
+        let read = || self.read_saved(id, format, offset, size);
+        read().or_else(|| self.find_finished(id).then(read)?)
+    }
+
+    fn read_saved(
+        &self,
+        id: &str,
+        format: Option<&str>,
+        offset: u64,
+        size: usize,
+    ) -> Option<(Vec<u8>, String)> {
         let end = offset + size as u64;
         let mut state = lock(&self.state);
         let known = state.sizes.get(id).cloned();
@@ -332,11 +343,38 @@ impl AudioCache {
         drop(state);
         let wanted = usize::try_from(end.min(piece.end) - offset).ok()?;
         let data = read_at(&piece.file, offset - piece.start, wanted);
+        // Another process can have begun again in another format. It says so before it writes,
+        // so it has to be asked after the read.
+        let data = data.filter(|_| {
+            let status = || read_status(&self.status_file(id));
+            piece.file != self.audio_file(id) || status().is_some_and(|(_, now)| now == format)
+        });
         if data.is_none() {
             // Someone deleted the files. Look again next time.
             lock(&self.state).pieces.remove(id);
         }
         data.map(|data| (data, format))
+    }
+
+    /// Looks whether another process has finished a track since this one looked. It can be in
+    /// another format than the one that is known here.
+    fn find_finished(&self, id: &str) -> bool {
+        let Ok(file) = File::open(self.audio_file(id)) else {
+            return false;
+        };
+        let mut state = lock(&self.state);
+        if state.downloads.contains_key(id) || state.complete.contains_key(id) {
+            return false;
+        }
+        let Some((format, bytes)) = self.finished(&file, id) else {
+            return false;
+        };
+        state.pieces.remove(id);
+        self.complete(&mut state, id, &format);
+        // The other one has saved it, so nobody has to wait for the database here.
+        let format = Some(format);
+        state.sizes.insert(id.to_owned(), Size { bytes, format });
+        true
     }
 
     fn find_pieces(&self, id: &str) -> Vec<Pieces> {
@@ -469,12 +507,16 @@ impl AudioCache {
 
     /// Notes that all of a track is on disk.
     fn finish(&self, mut state: MutexGuard<State>, id: &str, format: &str, bytes: u64) {
+        self.complete(&mut state, id, format);
+        // Again, because a refresh can have forgotten it since the first answer.
+        self.save_size(state, id, format, bytes);
+    }
+
+    fn complete(&self, state: &mut State, id: &str, format: &str) {
         state.complete.insert(id.to_owned(), format.to_owned());
         for format in FORMATS {
             remove_folder(&self.pieces_folder(id, format));
         }
-        // Again, because a refresh can have forgotten it since the first answer.
-        self.save_size(state, id, format, bytes);
     }
 
     /// Deletes all audio.
@@ -1812,12 +1854,89 @@ mod tests {
         setup.serve(vec![Answer::Audio(data.clone())]);
         player.download("a", &setup.stream("141")).unwrap();
         for _ in 0..2 {
-            assert_eq!(setup.cache.read("a", None, 0, 3), None);
+            assert_eq!(setup.cache.read("a", Some("140"), 0, 3), None);
         }
-        setup.cache.keep_format("a", "141");
-        assert_eq!(setup.cache.size("a", None), None);
+        assert_eq!(setup.cache.size("a", None), Some(5000));
         let (read, format) = setup.cache.read("a", None, 0, 5000).unwrap();
         assert!(read == data && format == "141");
+    }
+
+    #[test]
+    fn a_track_that_another_process_finished_plays_without_a_network() {
+        let setup = setup();
+        let player = open(&setup.folder);
+        setup.cache.set_size("a", "141", 3);
+        // Nothing is on disk yet, which it can remember.
+        assert_eq!(setup.cache.read("a", None, 0, 3), None);
+        let data = audio(5000, 1);
+        setup.serve(vec![Answer::Audio(data.clone())]);
+        player.download("a", &setup.stream("140")).unwrap();
+        let (read, format) = setup.cache.read("a", None, 0, 5000).unwrap();
+        assert!(read == data && format == "140");
+        assert!(setup.cache.is_complete("a"));
+        assert_eq!(setup.cache.size("a", None), Some(5000));
+    }
+
+    #[test]
+    fn finding_a_finished_track_does_not_use_the_database() {
+        let setup = setup();
+        setup.cache.keep("a", "141", 9, b"left");
+        setup.write("audio/a.m4a", &audio(5000, 1));
+        setup.write("audio/a.status", b"complete:140");
+        assert!(setup.cache.read("a", None, 0, 3).is_some());
+        assert!(!setup.path("ranges/141/a").exists());
+        // It could be busy, and the music would wait.
+        assert!(setup.cache.store.get("filesize:a").is_none());
+    }
+
+    #[test]
+    fn a_track_that_downloads_here_is_not_looked_for() {
+        let setup = setup();
+        setup.write("audio/a.m4a", &audio(5000, 1));
+        setup.write("audio/a.status", b"complete:140");
+        let download = Download {
+            number: 1,
+            format: "141".into(),
+            written: 0,
+        };
+        lock(&setup.cache.state)
+            .downloads
+            .insert("a".into(), download);
+        assert_eq!(setup.cache.read("a", Some("141"), 0, 3), None);
+        assert!(!setup.cache.is_complete("a"));
+    }
+
+    #[test]
+    fn a_start_that_another_process_replaced_is_not_used() {
+        let setup = setup();
+        setup.write("audio/a.m4a", b"abcdef");
+        setup.write("audio/a.status", b"downloading:141");
+        setup.cache.keep("a", "141", 6, b"ghi");
+        let read = |offset| setup.cache.read("a", Some("141"), offset, 3);
+        assert_eq!(read(0), Some((b"abc".to_vec(), "141".into())));
+        // The other one gets another format, and begins again.
+        setup.write("audio/a.status", b"downloading:140");
+        setup.write("audio/a.m4a", b"ABCDEF");
+        // This one is only about the 141 file.
+        assert_eq!(read(6), Some((b"ghi".to_vec(), "141".into())));
+        for _ in 0..2 {
+            assert_eq!(read(0), None);
+        }
+        let new = setup.cache.read("a", None, 0, 3);
+        assert_eq!(new, Some((b"ABC".to_vec(), "140".into())));
+    }
+
+    #[test]
+    fn a_size_that_another_process_saved_since_is_kept() {
+        let setup = setup();
+        setup.cache.keep("a", "140", 0, b"abc");
+        setup.cache.set_size("a", "140", 3);
+        let player = open(&setup.folder);
+        player.keep_format("a", "141");
+        player.set_size("a", "141", 5000);
+        setup.cache.keep_format("a", "141");
+        assert_eq!(setup.cache.size("a", None), None);
+        assert_eq!(open(&setup.folder).size("a", None), Some(5000));
     }
 
     #[test]
