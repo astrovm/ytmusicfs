@@ -19,6 +19,7 @@ use gpui::{
     TestAppContext, VisualContext as _, VisualTestContext, point, px, size,
 };
 use serde_json::{Value, json};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::Ordering;
 
 mod milkdrop;
@@ -3002,36 +3003,133 @@ fn sizes_change_from_what_someone_sees(cx: &TestAppContext) {
     }
 }
 
+/// The player is in front again after a small screen, and there is place for its size now.
+fn come_back(stage: &mut Stage) {
+    stage.cx.deactivate_window();
+    with_little_place(stage, |settings| settings.size = Some(250));
+    stage.cx.update(|window, _| window.activate_window());
+    stage.settle();
+    assert_eq!(size_of(stage), 175);
+}
+
+fn size_of(stage: &Stage) -> u16 {
+    stage.read(|player| player.settings.size())
+}
+
+/// Longer than the player waits before its size changes.
+fn wait(stage: &mut Stage) {
+    stage.cx.executor().advance_clock(PAUSE);
+    stage.settle();
+}
+
 /// The click that brings the player to the front is for what was there.
 #[gpui::test]
 fn the_first_click_goes_where_it_points(cx: &TestAppContext) {
-    let mut stage = Stage::new(&settings("a"), cx);
-    let away = |stage: &mut Stage| {
-        stage.cx.deactivate_window();
-        with_little_place(stage, |settings| settings.size = Some(250));
-        stage.cx.update(|window, _| window.activate_window());
-        stage.settle();
-        assert_eq!(stage.read(|player| player.settings.size()), 175);
-    };
-    away(&mut stage);
+    let mut stage = Stage::new(&settings("a b c"), cx);
+    come_back(&mut stage);
     stage.press(Pane::Main, Act::Shuffle);
     assert!(stage.read(|player| player.settings.shuffles));
-    assert_eq!(stage.read(|player| player.settings.size()), 250);
-    // Nothing changes below the pointer while its button is down.
-    away(&mut stage);
-    let corner = stage.place(Pane::Main, &Control::Button(Act::Shuffle));
-    stage.down(Pane::Main, corner, |_| {});
-    stage.tick(3);
-    assert_eq!(stage.read(|player| player.settings.size()), 175);
-    stage.up();
-    // Without a click it takes a moment, and not when someone has left again.
+    assert_eq!(size_of(&stage), 250);
+    // Also the second one of a slow double click.
+    come_back(&mut stage);
+    let row = stage.row(2);
+    let almost = PAUSE - Duration::from_millis(100);
+    stage.cx.executor().advance_clock(almost);
+    stage.click(Pane::List, row);
+    stage.cx.executor().advance_clock(almost);
+    stage.settle();
+    assert_eq!(size_of(&stage), 175);
+    stage.down(Pane::List, row, |event| event.click_count = 2);
+    assert_eq!(stage.read(|player| player.list.current()), Some(2));
+    assert_eq!(size_of(&stage), 250);
+    // Each press starts the wait again, also where nothing is held.
+    come_back(&mut stage);
+    let button = Control::Button(Act::Menu(Menu::Options));
+    let button = stage.place(Pane::Main, &button);
+    stage.click(Pane::Main, button);
+    stage.cx.executor().advance_clock(almost);
+    stage.down(Pane::Main, button, |_| {});
+    assert!(stage.read(|player| player.menu.is_none()));
+    stage.cx.executor().advance_clock(almost);
+    stage.settle();
+    assert_eq!(size_of(&stage), 175);
+}
+
+/// Without a click it takes a moment, and not when someone has left again.
+#[gpui::test]
+fn the_player_gets_its_size_back(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
     for (leaves, expected) in [(true, 175), (false, 250)] {
-        away(&mut stage);
+        come_back(&mut stage);
         if leaves {
             stage.cx.deactivate_window();
         }
-        stage.tick(3);
-        assert_eq!(stage.read(|player| player.settings.size()), expected);
+        wait(&mut stage);
+        assert_eq!(size_of(&stage), expected);
+    }
+}
+
+/// Nothing changes below the pointer while someone does something with it. Later it does.
+#[gpui::test]
+fn the_player_waits_until_nobody_holds_it(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    let volume = Control::Slider(Slider::Volume);
+    for (pane, control) in [(Pane::Main, volume), (Pane::Main, Control::Words)] {
+        come_back(&mut stage);
+        let place = stage.place(pane, &control);
+        stage.down(pane, place, |_| {});
+        for _ in 0..3 {
+            wait(&mut stage);
+        }
+        assert_eq!(size_of(&stage), 175, "{control:?}");
+        stage.up();
+        assert_eq!(size_of(&stage), 175, "{control:?}");
+        wait(&mut stage);
+        assert_eq!(size_of(&stage), 250, "{control:?}");
+    }
+    // The desktop moves the window, and does not tell when it is done.
+    come_back(&mut stage);
+    let title = MouseDownEvent {
+        position: stage.at(Pane::Main, (100, 5)),
+        ..MouseDownEvent::default()
+    };
+    stage.update(|player, window, cx| {
+        let press = AssertUnwindSafe(|| player.press(&title, window, cx));
+        // The desktop of the tests cannot do that.
+        assert!(catch_unwind(press).is_err());
+    });
+    for _ in 0..3 {
+        wait(&mut stage);
+    }
+    assert_eq!(size_of(&stage), 175);
+    stage.up();
+    wait(&mut stage);
+    assert_eq!(size_of(&stage), 250);
+    // Menus and drawers are open for longer than that.
+    let menu: fn(&mut Stage) = |stage| {
+        stage.down(Pane::Main, (100, 5), |event| {
+            event.button = MouseButton::Right;
+        });
+        assert!(stage.read(|player| player.menu.is_some()));
+    };
+    let drawer: fn(&mut Stage) = |stage| {
+        let place = stage.place(Pane::List, &Control::Drawer(Drawer::Add));
+        stage.click(Pane::List, place);
+        assert!(stage.read(|player| player.open.is_some()));
+    };
+    for open in [menu, drawer] {
+        come_back(&mut stage);
+        open(&mut stage);
+        for _ in 0..3 {
+            wait(&mut stage);
+        }
+        assert_eq!(size_of(&stage), 175);
+        stage.update(|player, _, cx| {
+            player.close_menu(cx);
+            player.open = None;
+        });
+        wait(&mut stage);
+        assert_eq!(size_of(&stage), 250);
     }
 }
 

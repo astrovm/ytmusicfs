@@ -55,6 +55,8 @@ const SAVE: u32 = 150;
 const SETTLED: f64 = 2.;
 /// How long after a window has moved nothing else happens to it.
 const MOVE: Duration = Duration::from_millis(300);
+/// How long nobody clicks before the size changes by itself. A slow double click is shorter.
+const PAUSE: Duration = Duration::from_millis(600);
 /// After this many songs in a row that do not play, it is not the fault of the songs.
 const MOST_FAILURES: usize = 5;
 
@@ -958,17 +960,24 @@ impl Player {
         self.fit(window);
     }
 
-    /// Someone comes back to the player, which can be on another screen now. The click that did that
-    /// is for what they saw, so nothing moves before it.
+    /// Someone comes back to the player, which can be on another screen now, or does something with
+    /// it. The size changes when they are done, so that nothing moves away from the pointer.
     fn wake(&mut self, window: &Window, cx: &Context<Self>) {
         self.wakes = cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(MOVE).await;
-            this.update_in(cx, |this, window, cx| {
-                if this.held.is_none() {
-                    this.settle(window, cx);
-                    cx.notify();
+            loop {
+                cx.background_executor().timer(PAUSE).await;
+                let is_done = this.update_in(cx, |this, window, cx| {
+                    let is_done = this.held.is_none() && this.menu.is_none() && this.open.is_none();
+                    if is_done {
+                        this.settle(window, cx);
+                        cx.notify();
+                    }
+                    is_done
+                })?;
+                if is_done {
+                    return Ok(());
                 }
-            })
+            }
         });
     }
 

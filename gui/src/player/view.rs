@@ -7,7 +7,7 @@ use gpui::{
     AccessibleAction, App, Bounds, Context, Corners, CursorStyle, Entity, ExternalPaths,
     FocusHandle, Hsla, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Point, RenderImage, Rgba, Role, ScrollEvent, SharedString, Size,
-    Stateful, Toggled, Window, canvas, div, point, prelude::*, px, size,
+    Stateful, Task, Toggled, Window, canvas, div, point, prelude::*, px, size,
 };
 
 use super::controls::{
@@ -181,7 +181,13 @@ impl Player {
     }
 
     /// The button of the pointer goes down.
-    fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn press(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.wake(window, cx);
         let old_menu = self.menu.as_ref().map(|menu| menu.kind);
         self.close_menu(cx);
         let drawer = self.open.take();
@@ -230,7 +236,11 @@ impl Player {
         };
         match control {
             Control::Title if event.click_count == 2 => self.perform(Act::Shade(pane), window, cx),
-            Control::Title => window.start_window_move(),
+            Control::Title => {
+                // Nobody tells how long that takes.
+                self.wakes = Task::ready(Ok(()));
+                window.start_window_move();
+            }
             Control::Button(Act::Menu(menu)) if old_menu != Some(menu) => {
                 self.show_menu(menu, self.area(pane, place), window, cx);
             }
@@ -363,6 +373,7 @@ impl Player {
 
     /// The button of the pointer goes up.
     fn release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.wake(window, cx);
         let Some(held) = self.held.take() else {
             return;
         };
