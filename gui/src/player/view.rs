@@ -235,7 +235,7 @@ impl Player {
             has_moved: false,
         };
         match control {
-            Control::Title if event.click_count == 2 => self.perform(Act::Shade(pane), window, cx),
+            Control::Title if event.click_count == 2 => self.click(Act::Shade(pane), window, cx),
             Control::Title => {
                 self.is_dragged = true;
                 window.start_window_move();
@@ -395,6 +395,7 @@ impl Player {
     }
 
     fn wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.wake(window, cx);
         let Some(pane) = self.pane_at(event.position) else {
             return;
         };
@@ -1323,7 +1324,10 @@ fn listen(entity: &Entity<Player>, window: &mut Window) {
     window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
         if phase.capture() {
             player.update(cx, |player, cx| {
-                player.is_dragged &= event.pressed_button.is_some();
+                if player.is_dragged && event.pressed_button.is_none() {
+                    player.is_dragged = false;
+                    player.wake(window, cx);
+                }
                 player.drag(event.position, window, cx);
             });
         }

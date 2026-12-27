@@ -97,6 +97,9 @@ pub struct Settings {
     /// that, but nothing must jump under the pointer.
     #[serde(skip)]
     pub most: Option<u16>,
+    /// Like that, until someone has not clicked for a moment.
+    #[serde(skip)]
+    pub clicked: Option<u16>,
     /// Whether it stays above other windows. On Linux, only the desktop knows that.
     pub is_above: bool,
     pub has_equalizer: bool,
@@ -149,6 +152,7 @@ impl Default for Settings {
             screen: None,
             place: None,
             most: None,
+            clicked: None,
             is_above: false,
             has_equalizer: true,
             has_list: true,
@@ -228,8 +232,8 @@ impl Settings {
     /// How large everything is now.
     #[must_use]
     pub fn layout(&self) -> Layout {
-        let size = self.size.unwrap_or(USUAL);
-        Layout::new(self, self.most.map_or(size, |most| size.min(most)))
+        let limits = [self.most, self.clicked].into_iter().flatten();
+        Layout::new(self, limits.fold(self.size.unwrap_or(USUAL), u16::min))
     }
 
     /// The player has all of this screen again, if someone knows how large it is.
@@ -330,7 +334,7 @@ impl Settings {
 
     /// Chooses a size. The player has it as long as there is place for it.
     pub fn set_size(&mut self, size: u16) {
-        (self.size, self.most) = (Some(size), None);
+        (self.size, self.most, self.clicked) = (Some(size), None, None);
         if size > ORIGINAL {
             self.larger = size;
         }

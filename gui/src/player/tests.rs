@@ -3052,10 +3052,54 @@ fn the_first_click_goes_where_it_points(cx: &TestAppContext) {
         assert_eq!(size_of(&stage), 175);
         stage.cx.executor().advance_clock(almost);
     }
+    let row = stage.row(1);
+    for (pane, spot) in [(Pane::Main, next), (Pane::List, row), (Pane::List, row)] {
+        stage.wheel(pane, spot, -1.);
+        stage.cx.executor().advance_clock(almost);
+        stage.settle();
+        assert_eq!(size_of(&stage), 175);
+    }
+    wait(&mut stage);
+    assert_eq!(size_of(&stage), 250);
+    // The wheel does not need a click before it.
+    with_little_place(&mut stage, |_| {});
+    assert_eq!(size_of(&stage), 175);
     stage.wheel(Pane::Main, next, -1.);
     assert_eq!(size_of(&stage), 175);
-    stage.up();
     wait(&mut stage);
+    assert_eq!(size_of(&stage), 250);
+    // One window less makes place for a larger size.
+    stage.perform(Act::Size(400));
+    for (pane, act) in [
+        (Pane::Main, Act::Show(Pane::List)),
+        (Pane::List, Act::Shade(Pane::List)),
+    ] {
+        for _ in 0..3 {
+            stage.press(pane, act.clone());
+            assert_eq!(size_of(&stage), 250, "{act:?}");
+        }
+        wait(&mut stage);
+        assert_eq!(size_of(&stage), 400, "{act:?}");
+        stage.perform(act);
+    }
+    let title = stage.at(Pane::List, (100, 5));
+    stage.update(|player, window, cx| {
+        let event = MouseDownEvent {
+            position: title,
+            click_count: 2,
+            ..MouseDownEvent::default()
+        };
+        player.press(&event, window, cx);
+    });
+    assert_eq!(size_of(&stage), 250);
+    stage.perform(Act::Shade(Pane::List));
+    // One window more needs more place, and there is more than the player knew.
+    with_little_place(&mut stage, |settings| {
+        settings.set_size(250);
+        settings.has_list = false;
+    });
+    assert_eq!(size_of(&stage), 250);
+    stage.press(Pane::Main, Act::Show(Pane::List));
     assert_eq!(size_of(&stage), 250);
     // The size is about the place that there is now.
     with_little_place(&mut stage, |settings| {
@@ -3136,7 +3180,11 @@ fn the_player_waits_until_nobody_holds_it(cx: &TestAppContext) {
             wait(&mut stage);
         }
         assert_eq!(size_of(&stage), 175);
+        // The wait starts again then.
+        stage.cx.executor().advance_clock(PAUSE / 2);
         end(&mut stage);
+        stage.cx.executor().advance_clock(PAUSE * 3 / 4);
+        stage.settle();
         assert_eq!(size_of(&stage), 175);
         wait(&mut stage);
         assert_eq!(size_of(&stage), 250);

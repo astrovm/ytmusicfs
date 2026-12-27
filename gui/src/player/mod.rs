@@ -743,27 +743,19 @@ impl Player {
         entry.map(|entry| &entry.song)
     }
 
-    /// Does what the pointer means. Someone can click there again at once, so the player gets the
-    /// place of its screen later. Only its size has to know that place.
+    /// Does what the pointer means. Someone can click there again at once, so the player gets larger
+    /// later. See [`Self::wake`].
     fn click(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
-        if act == Act::Large {
-            self.perform(act, window, cx);
-        } else {
-            self.act(act, self.settings.size(), window, cx);
-        }
+        self.settings.clicked = Some(self.settings.size());
+        self.perform(act, window, cx);
     }
 
-    /// Does what a menu or a key means.
+    /// Does what a button, a menu or a key means.
     pub fn perform(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
-        let seen = self.settings.size();
-        self.learn_screen(window, cx);
-        self.act(act, seen, window, cx);
-    }
-
-    /// Does something for someone who has seen the player in this size.
-    fn act(&mut self, act: Act, seen: u16, window: &mut Window, cx: &mut Context<Self>) {
         // The next song can have begun since the last tick.
         self.follow();
+        let seen = self.settings.size();
+        self.learn_screen(window, cx);
         let mut before = self.settings.size();
         match act {
             Act::Previous => self.go(false),
@@ -975,6 +967,7 @@ impl Player {
 
     /// Someone uses the player, so it can have all the place of its screen.
     fn settle(&mut self, window: &mut Window, cx: &App) {
+        self.settings.clicked = None;
         self.learn_screen(window, cx);
         self.fit(window);
     }
