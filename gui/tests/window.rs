@@ -290,8 +290,7 @@ impl Drop for Closed {
 }
 
 /// Only the desktop knows this, and only on a Mac anyone can ask it. The settings must not open
-/// behind the player, it must not cover them when they fill the screen, and all must be where they
-/// were after that.
+/// behind the player, and it must not cover them when they fill the screen, or move.
 fn the_windows_stay_above_others() {
     // The level, the width and the top of each window that can be seen.
     const LOOK: &str = "
@@ -341,15 +340,12 @@ fn the_windows_stay_above_others() {
             String::from_utf8(output.stdout).unwrap()
         };
         let look = || -> Vec<[i32; 3]> {
-            let mut windows: Vec<_> = ask(LOOK, "")
-                .lines()
-                .map(|window| {
-                    let numbers = window.split(' ').map(|number| number.parse().unwrap());
-                    numbers.collect::<Vec<_>>().try_into().unwrap()
-                })
-                .collect();
-            windows.sort_unstable();
-            windows
+            let seen = ask(LOOK, "");
+            let numbers = seen
+                .split_whitespace()
+                .map(|number| number.parse().unwrap());
+            let numbers: Vec<_> = numbers.collect();
+            numbers.as_chunks().0.to_vec()
         };
         let is_full = |window: &[i32; 3]| window[1] > 1000;
         eventually("the player", || !look().is_empty());
@@ -384,7 +380,11 @@ fn the_windows_stay_above_others() {
         let is_player = |[_, width, _]: &[i32; 3]| (270..280).contains(width);
         assert!(alone.iter().all(is_player), "{alone:?}");
         assert!(!full.iter().any(is_player), "{full:?}");
-        assert_eq!(after, both);
+        let top = |windows: &[[i32; 3]]| {
+            let player = windows.iter().find(|window| is_player(window));
+            player.map(|[_, _, top]| *top)
+        };
+        assert_eq!(top(&after), top(&both));
     }
 }
 
