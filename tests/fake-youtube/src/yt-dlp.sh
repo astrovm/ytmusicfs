@@ -13,7 +13,11 @@ done
 # A test that sees this can start another call, which gets the next answer.
 printf '%s\n' "$*" >> "$folder/calls"
 
-if [ "$4" = --cookies-from-browser ]; then
+if [ "$3" = --cookies-from-browser ]; then
+    if [ -e "$folder/locked" ]; then
+        echo "WARNING: find-generic-password failed" >&2
+        echo "WARNING: cannot decrypt v10 cookies: no key found" >&2
+    fi
     if [ -e "$folder/cookies.txt" ]; then
         # The real one refuses to start from an empty file.
         [ -e "$last" ] && exit 3

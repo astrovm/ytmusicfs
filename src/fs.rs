@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::api::Api;
 use crate::audio::AudioCache;
+use crate::browsers::Guard;
 use crate::library::{ALBUMS, Folder, Kind, Library, Listing, PLAYLISTS, Track, parent_and_name};
 use crate::reader::{Handle, Reader};
 use crate::repair::Repairer;
@@ -90,6 +91,7 @@ impl Default for Timing {
 pub struct Settings {
     pub cache_dir: PathBuf,
     pub browser: String,
+    pub guard: Option<Guard>,
     pub origin: String,
     pub ytdlp: PathBuf,
     pub tools: Tools,
@@ -213,7 +215,8 @@ impl Core {
         let tasks = Arc::new(Tasks::default());
         let stats = Arc::new(Stats::default());
         let ytdlp = YtDlp::new(settings.ytdlp.clone(), &settings.browser)?;
-        let ytdlp = Arc::new(ytdlp.with_path(settings.tools.path()));
+        let ytdlp = ytdlp.with_path(settings.tools.path());
+        let ytdlp = Arc::new(ytdlp.with_guard(settings.guard.clone()));
         let api = Api::new(&settings.origin, Arc::clone(&ytdlp), timing.retry_delay);
         let api = Arc::new(api);
         let library = Arc::new(Library::new(
@@ -953,6 +956,7 @@ pub mod tests {
         Core::new(Settings {
             cache_dir: folder.path().to_owned(),
             browser: "brave".into(),
+            guard: None,
             origin: youtube.origin.clone(),
             ytdlp: youtube.ytdlp(),
             tools: Tools::new(folder.path(), &youtube.origin),

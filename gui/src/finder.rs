@@ -13,7 +13,9 @@ use crate::player::view::key_name;
 use crate::player::{Player, count, draw};
 use crate::sound::music::{Folder, Kind, Music, Song};
 use crate::theme::Theme;
-use crate::widgets::{Press, SPACE, TextSize, announced, button, choice, row, text};
+use crate::widgets::{
+    Press, SPACE, TextSize, announced, button, choice, row, settings_button, text,
+};
 
 /// The title of the window.
 pub const NAME: &str = "YTMusicFS music";
@@ -417,18 +419,17 @@ impl Render for Finder {
                 .id("message")
                 .role(Role::Status)
                 .aria_label(words.clone());
-            let line = announced(id, Live::Polite).text_color(color).child(words);
+            let line = announced(id, Live::Polite).text_color(color);
+            let line = line.child(words.clone());
             let help = failed.then(|| {
-                let settings = Self::press(cx, |this, _, cx| {
-                    this.player.update(cx, |player, cx| player.show_panel(cx));
-                });
-                button(
-                    "settings",
-                    "Open the settings",
-                    false,
-                    theme,
-                    Some(settings),
-                )
+                let ours = || {
+                    let settings = Self::press(cx, |this, _, cx| {
+                        this.player.update(cx, |player, cx| player.show_panel(cx));
+                    });
+                    let name = "Open the settings";
+                    button("settings", name, false, theme, Some(settings))
+                };
+                settings_button(&words, theme).unwrap_or_else(ours)
             });
             div()
                 .flex()
@@ -519,6 +520,7 @@ mod tests {
     use crate::sound::deck::State;
     use gpui::{KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext};
     use serde_json::{Value, json};
+    use ytmusicfs::system::FILES_AND_FOLDERS;
 
     /// The finder on a page, and the player it belongs to.
     struct Desk {
@@ -668,6 +670,21 @@ mod tests {
         desk.click("Playlist");
         assert_eq!(desk.message(), None);
         assert!(!desk.has("Open the settings"));
+    }
+
+    #[gpui::test]
+    fn a_refusal_of_macos_leads_to_its_settings(cx: &TestAppContext) {
+        let mut desk = Desk::new(Page::Search, "", cx);
+        let refusal = format!("macOS does not let it. Turn it on in {FILES_AND_FOLDERS}.");
+        std::fs::write(desk.stage.fake.path("search.error"), &refusal).unwrap();
+        desk.cx.simulate_input("song");
+        desk.keys("enter");
+        assert_eq!(desk.message(), Some((refusal, true)));
+        assert!(!desk.has("Open the settings"));
+        desk.click("Open System Settings");
+        let page = desk.cx.opened_url().unwrap();
+        assert!(page.ends_with("?Privacy_FilesAndFolders"), "{page}");
+        assert_eq!(desk.stage.others().len(), 1);
     }
 
     fn library(desk: &Desk) {

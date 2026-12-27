@@ -45,6 +45,52 @@ impl Platform {
     }
 }
 
+/// The pages of macOS's settings that have a switch for this program. The window has a button for
+/// each, and finds it by these words.
+pub const FILES_AND_FOLDERS: &str = "System Settings > Privacy & Security > Files & Folders";
+pub const FULL_DISK_ACCESS: &str = "System Settings > Privacy & Security > Full Disk Access";
+pub const LOGIN_ITEMS: &str = "System Settings > General > Login Items & Extensions";
+
+/// What macOS knows about apps, and what it keeps from this program. Tests use a pretend one.
+#[derive(Clone, Copy, Debug)]
+pub struct Privacy {
+    /// Whether an app with this ID is there.
+    pub has_app: fn(&str) -> bool,
+    /// Whether this program may not look into a folder that is there.
+    pub refuses: fn(&Path) -> bool,
+    /// macOS then has the switches under the name of the terminal.
+    pub in_terminal: bool,
+}
+
+impl Privacy {
+    /// Whose name the switches are under.
+    pub const fn who(self) -> &'static str {
+        if self.in_terminal {
+            "your terminal"
+        } else {
+            "YTMusicFS"
+        }
+    }
+}
+
+pub fn refuses(folder: &Path) -> bool {
+    let error = std::fs::read_dir(folder).err();
+    error.is_some_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+}
+
+#[cfg(target_os = "macos")]
+pub fn has_app(id: &str) -> bool {
+    let id = objc2_foundation::NSString::from_str(id);
+    let apps = objc2_app_kit::NSWorkspace::sharedWorkspace();
+    apps.URLForApplicationWithBundleIdentifier(&id).is_some()
+}
+
+/// Only macOS has a list of its apps.
+#[cfg(not(target_os = "macos"))]
+pub const fn has_app(_: &str) -> bool {
+    false
+}
+
 /// Finds a program the way a shell does.
 pub fn which(program: &str, path: &OsStr) -> Option<PathBuf> {
     std::env::split_paths(path)
@@ -280,6 +326,29 @@ mod tests {
         assert!(Path::new(Platform::HERE.mounts()).exists());
         assert_ne!(Platform::Linux.mounts(), Platform::Mac.mounts());
         assert_ne!(Platform::Linux.release(), Platform::Mac.release());
+    }
+
+    #[test]
+    fn a_folder_can_be_closed_to_this_program() {
+        let folder = tempfile::tempdir().unwrap();
+        assert!(!refuses(folder.path()));
+        assert!(!refuses(&folder.path().join("missing")));
+        let closed = folder.path().join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::set_permissions(&closed, PermissionsExt::from_mode(0o000)).unwrap();
+        let answer = std::thread::spawn(move || {
+            // In a container, tests have all rights. This thread gives them up.
+            #[cfg(target_os = "linux")]
+            nix::unistd::setfsuid(nix::unistd::Uid::from_raw(65_534));
+            refuses(&closed)
+        });
+        assert!(answer.join().unwrap());
+    }
+
+    #[test]
+    fn only_a_mac_knows_its_apps() {
+        assert_eq!(has_app("com.apple.Safari"), cfg!(target_os = "macos"));
+        assert!(!has_app("io.github.astrovm.missing"));
     }
 
     #[test]

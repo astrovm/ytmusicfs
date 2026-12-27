@@ -38,6 +38,8 @@ zip = { version = "9.10.0", default-features = false, features = ["deflate-flate
 # Mounts without macFUSE, from macOS 27 on.
 [target.'cfg(target_os = "macos")'.dependencies]
 fuser = { version = "0.23.0", features = ["experimental-macos-nfs"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSWorkspace"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSString", "NSURL"] }
 
 [dev-dependencies]
 fake-youtube = { path = "tests/fake-youtube" }

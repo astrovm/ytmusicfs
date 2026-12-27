@@ -9,6 +9,7 @@ use gpui::{
     Toggled, Window, canvas, div, prelude::*, px, rems,
 };
 
+use crate::backend::settings_page;
 use crate::theme::Theme;
 
 /// What pressing a control does.
@@ -136,6 +137,14 @@ pub fn button(
         .when(enabled && !main, |button| {
             button.hover(move |style| style.bg(theme.hover))
         })
+}
+
+/// The button for a message that names a page of macOS's settings.
+pub fn settings_button(message: &str, theme: Theme) -> Option<Stateful<Div>> {
+    let page = settings_page(message)?;
+    let open: Press = Box::new(move |_, _, cx| cx.open_url(page));
+    let name = "Open System Settings";
+    Some(button("system-settings", name, true, theme, Some(open)))
 }
 
 /// One of several choices.

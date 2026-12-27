@@ -17,6 +17,7 @@ use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use serde_json::Value;
 
+use crate::browsers::Guard;
 use crate::util::{is_within, lock};
 
 /// The best stream YouTube Music offers, for Premium accounts only.
@@ -38,6 +39,8 @@ const UNAVAILABLE: [&str; 3] = [
     "This video is not available",
     "This video is unavailable",
 ];
+/// What `yt-dlp` says when macOS does not give it the key to the cookies.
+const NO_KEY: &str = "find-generic-password failed";
 /// YouTube also says "unavailable" to someone who asks too often.
 const RATE_LIMITED: [&str; 2] = ["try again later", "rate-limited"];
 
@@ -107,6 +110,7 @@ pub struct YtDlp {
     /// Where it finds the programs it needs.
     path: OsString,
     browser: String,
+    guard: Option<Guard>,
     /// Holds the cookie files. Only this user can open it, and dropping it deletes them.
     folder: tempfile::TempDir,
     files: AtomicU64,
@@ -121,6 +125,7 @@ impl YtDlp {
             program,
             path: std::env::var_os("PATH").unwrap_or_default(),
             browser: browser.to_owned(),
+            guard: None,
             folder: tempfile::Builder::new()
                 .prefix("ytmusicfs-")
                 .permissions(Permissions::from_mode(0o700))
@@ -135,6 +140,11 @@ impl YtDlp {
     /// Makes `yt-dlp` look for the programs it needs in other folders than we do.
     pub fn with_path(self, path: OsString) -> Self {
         Self { path, ..self }
+    }
+
+    /// Tells what macOS refuses, instead of what `yt-dlp` thinks about it.
+    pub fn with_guard(self, guard: Option<Guard>) -> Self {
+        Self { guard, ..self }
     }
 
     /// Ends running `yt-dlp` processes, refuses new ones, and deletes the cookies.
@@ -181,8 +191,7 @@ impl YtDlp {
         {
             return Ok(());
         }
-        info!("Reading cookies from {}", self.browser);
-        match (self.export_cookies(), jar.as_mut()) {
+        match (self.export_cookies(jar.is_none()), jar.as_mut()) {
             (Ok(session), _) => {
                 *jar = Some(Jar {
                     session,
@@ -198,7 +207,14 @@ impl YtDlp {
         Ok(())
     }
 
-    fn export_cookies(&self) -> Result<Session> {
+    fn export_cookies(&self, is_first: bool) -> Result<Session> {
+        let guard = self.guard.as_ref();
+        if let Some(problem) = guard.and_then(Guard::problem) {
+            bail!(problem);
+        }
+        // The window shows this while macOS asks.
+        let hint = guard.filter(|_| is_first).map_or("", Guard::hint);
+        info!("Reading cookies from {}{hint}", self.browser);
         // yt-dlp refuses to start from an empty file, so this one must not exist yet.
         let fresh = self.new_file();
         let output = self.run(vec![
@@ -216,9 +232,18 @@ impl YtDlp {
             );
         };
         let session = parse_cookies(&text).with_context(|| {
-            format!(
-                "{} is not logged in to YouTube Music. Log in to https://music.youtube.com there",
-                self.browser
+            let errors = String::from_utf8_lossy(&output.stderr);
+            // Then it only saves the cookies that need no key.
+            let refused = guard.filter(|_| errors.contains(NO_KEY));
+            refused.map_or_else(
+                || {
+                    format!(
+                        "{} is not logged in to YouTube Music. Log in to \
+                         https://music.youtube.com there",
+                        self.browser
+                    )
+                },
+                Guard::no_key,
             )
         })?;
         std::fs::rename(&fresh, self.jar_file())?;
@@ -240,7 +265,8 @@ impl YtDlp {
             self.refresh(&mut jar)?;
             std::fs::copy(self.jar_file(), &copy).context("Failed to copy the cookies")?;
         }
-        let mut arguments: Vec<OsString> = vec!["--cookies".into(), copy.clone().into()];
+        let mut arguments: Vec<OsString> = vec!["--no-warnings".into(), "--cookies".into()];
+        arguments.push(copy.clone().into());
         arguments.extend(options.iter().map(OsString::from));
         arguments.extend(["--dump-single-json".into(), "--".into(), url.into()]);
         let output = self.run(arguments);
@@ -254,7 +280,7 @@ impl YtDlp {
             bail!("Shutting down");
         }
         let child = Command::new(&self.program)
-            .args(["--ignore-config", "--quiet", "--no-warnings"])
+            .args(["--ignore-config", "--quiet"])
             .args(arguments)
             .env("PATH", &self.path)
             // So that a copy of the browser's cookies never stays behind.
@@ -481,6 +507,8 @@ fn parse_stream(json: &[u8]) -> Option<Stream> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::logging::tests::logged;
+    use crate::system::{Platform, Privacy};
     use fake_youtube::{COOKIES, YouTube, eventually, playlist};
     use std::sync::Arc;
 
@@ -539,7 +567,7 @@ mod tests {
         );
         let call = &youtube.calls()[0];
         assert!(
-            call.starts_with("--ignore-config --quiet --no-warnings --cookies-from-browser brave")
+            call.starts_with("--ignore-config --quiet --cookies-from-browser brave --cookies /")
         );
     }
 
@@ -599,6 +627,64 @@ mod tests {
         let missing = YtDlp::new("/missing/yt-dlp".into(), "brave").unwrap();
         let error = missing.session().unwrap_err();
         assert!(format!("{error:#}").starts_with("Failed to run /missing/yt-dlp"));
+    }
+
+    fn guard(home: &std::path::Path, browser: &str) -> Option<Guard> {
+        let privacy = Privacy {
+            has_app: |_| true,
+            refuses: |folder| folder.join("refused").exists(),
+            in_terminal: false,
+        };
+        Guard::new(Platform::Mac, home, privacy, browser)
+    }
+
+    #[test]
+    fn session_explains_what_macos_refuses() {
+        let youtube = YouTube::new();
+        let home = tempfile::tempdir().unwrap();
+        let ytdlp = start(&youtube).with_guard(guard(home.path(), "brave"));
+        let error = |ytdlp: &YtDlp| format!("{:#}", ytdlp.session().unwrap_err());
+        youtube.lock_cookies();
+        let words = "macOS did not give YTMusicFS the key to the cookies of Brave. Try again, and \
+                     enter the password of your Mac when macOS asks for it.";
+        assert_eq!(error(&ytdlp), words);
+        // Without a guard, this is not a Mac.
+        assert!(error(&start(&youtube)).starts_with("brave is not logged in"));
+        assert_eq!(youtube.calls().len(), 2);
+
+        let folder = home.path();
+        let folder = folder.join("Library/Application Support/BraveSoftware/Brave-Browser");
+        std::fs::create_dir_all(folder.join("refused")).unwrap();
+        assert!(error(&ytdlp).starts_with("macOS does not let YTMusicFS read the data of Brave."));
+        // `yt-dlp` would only say that it finds nothing.
+        assert_eq!(youtube.calls().len(), 2);
+
+        // Someone allows it, and it goes on.
+        std::fs::remove_dir(folder.join("refused")).unwrap();
+        youtube.set_cookies(Some(COOKIES));
+        ytdlp.session().unwrap();
+    }
+
+    #[test]
+    fn someone_who_waits_knows_why_macos_asks_for_a_password() {
+        let youtube = YouTube::new();
+        let home = tempfile::tempdir().unwrap();
+        let said = |ytdlp: &YtDlp| logged(|| drop(ytdlp.session().unwrap()));
+        let ytdlp = start(&youtube).with_guard(guard(home.path(), "brave"));
+        assert_eq!(
+            said(&ytdlp),
+            [
+                "Reading cookies from brave. macOS can ask for your password, because it \
+                 has the key to them in your keychain."
+            ]
+        );
+        // It is the same every 20 minutes.
+        age(&ytdlp, COOKIE_MAX_AGE);
+        assert_eq!(said(&ytdlp), ["Reading cookies from brave"]);
+        assert_eq!(said(&start(&youtube)), ["Reading cookies from brave"]);
+        // It has no key.
+        let firefox = start(&youtube).with_guard(guard(home.path(), "firefox"));
+        assert_eq!(said(&firefox), ["Reading cookies from brave"]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The mount that starts when someone logs in: a systemd user service, or a launch agent on a Mac.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -10,13 +10,17 @@ use serde_json::{Value, json};
 
 use crate::cli::{Host, Terminal};
 use crate::config::Config;
-use crate::system::{self, Platform};
+use crate::system::{self, LOGIN_ITEMS, Platform};
 
 const UNIT: &str = ".config/systemd/user/ytmusicfs.service";
 const LINK: &str = ".config/systemd/user/default.target.wants/ytmusicfs.service";
 
 const AGENT: &str = "Library/LaunchAgents/io.github.astrovm.YTMusicFS.mount.plist";
 const LABEL: &str = "io.github.astrovm.YTMusicFS.mount";
+/// Asks macOS about an agent. Two means that someone switched it off in its settings.
+const QUESTION: &str = "ObjC.import('ServiceManagement'); function run(files) { return \
+     $.SMAppService.statusForLegacyURL($.NSURL.fileURLWithPath(files[0])); }";
+const SWITCHED_OFF: &str = "2";
 /// Between looking whether a stopped agent has ended.
 const LOOK: Duration = Duration::from_millis(100);
 
@@ -59,7 +63,42 @@ pub fn report(host: &Host) -> Value {
         "enabled": text.is_some() && is_enabled,
         // For example after an AppImage was moved.
         "broken": program.is_some_and(|program| !program.exists()),
+        "problem": problem(host),
     })
+}
+
+/// Why macOS does not start the mount at login, and what helps.
+fn problem(host: &Host) -> Option<String> {
+    let file = file(host);
+    if host.platform == Platform::Linux || !file.exists() {
+        return None;
+    }
+    // The question takes a while, and it is only open when the agent is not there.
+    let launchctl = system::which("launchctl", &host.path)?;
+    if state(&launchctl).is_some() {
+        return None;
+    }
+    let mut question = Command::new(system::which("osascript", &host.path)?);
+    let question = question.args(["-l", "JavaScript", "-e", QUESTION]);
+    let answer = question.arg(file).output().ok()?.stdout;
+    (String::from_utf8_lossy(&answer).trim() == SWITCHED_OFF)
+        .then(|| format!("macOS does not start YTMusicFS at login. Turn it on in {LOGIN_ITEMS}."))
+}
+
+/// The agent's name for `launchctl`.
+fn target() -> String {
+    format!("{}/{LABEL}", domain())
+}
+
+fn domain() -> String {
+    format!("gui/{}", getuid())
+}
+
+/// What `launchctl` says about the agent. `None` when it does not have it.
+fn state(launchctl: &Path) -> Option<String> {
+    let output = Command::new(launchctl).args(["print", &target()]).output();
+    let output = output.ok().filter(|output| output.status.success())?;
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Makes the mount start at every login from now on.
@@ -79,6 +118,9 @@ pub fn install(host: &Host, terminal: &mut Terminal) -> Result<u8> {
     std::fs::write(&file, text)?;
     terminal.print(format!("Installed {}", file.display()))?;
     if host.platform == Platform::Mac {
+        if let Some(problem) = problem(host) {
+            terminal.print(problem)?;
+        }
         return Ok(0);
     }
     match systemctl(host, "daemon-reload", terminal)? {
@@ -204,13 +246,7 @@ fn launchctl(host: &Host, action: Action, terminal: &mut Terminal) -> Result<u8>
     // While another one restarts it, the new agent would look like one that does not end.
     let config = Config::new(&host.home, None)?;
     let _turn = (action != Action::Status).then(|| config.take_turn("service"));
-    let domain = format!("gui/{}", getuid());
-    let agent = format!("{domain}/{LABEL}");
-    let state = || {
-        let output = Command::new(&program).args(["print", &agent]).output();
-        let output = output.ok().filter(|output| output.status.success())?;
-        Some(String::from_utf8_lossy(&output.stdout).into_owned())
-    };
+    let state = || state(&program);
     let now = state();
     let runs = now
         .as_ref()
@@ -234,7 +270,7 @@ fn launchctl(host: &Host, action: Action, terminal: &mut Terminal) -> Result<u8>
     if now.is_some() {
         // This only asks the mount to end, and it can complain that the end needs time. macOS
         // ends it by force after 5 seconds.
-        let asked = system::run(Command::new(&program).args(["bootout", &agent]));
+        let asked = system::run(Command::new(&program).args(["bootout", &target()]));
         let start = Instant::now();
         while state().is_some() {
             if start.elapsed() > host.timing.shutdown {
@@ -252,7 +288,7 @@ fn launchctl(host: &Host, action: Action, terminal: &mut Terminal) -> Result<u8>
     }
     // Only this reads the file again, which can be new.
     let mut command = Command::new(&program);
-    command.args(["bootstrap", &domain]).arg(file);
+    command.args(["bootstrap", &domain()]).arg(file);
     say(&mut command, "launchctl bootstrap", terminal)
 }
 
@@ -313,7 +349,6 @@ fn agent(program: &str, path: &str) -> String {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     #[test]
     fn a_service_names_its_program() {
