@@ -317,7 +317,7 @@ impl Stage {
         self.deck.status().state
     }
 
-    fn seconds(&self) -> f64 {
+    pub fn seconds(&self) -> f64 {
         self.deck.status().seconds
     }
 
@@ -522,6 +522,121 @@ fn songs_follow_each_other_without_a_gap(cx: &TestAppContext) {
     stage.press(Pane::Main, Act::Play);
     stage.listen(3.5);
     assert_eq!(stage.list(), ">tone mono tone");
+}
+
+#[gpui::test]
+fn the_music_can_stop_after_this_song(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("tone mono tone"), cx);
+    stage.press(Pane::Main, Act::Play);
+    stage.keys("ctrl-shift-v");
+    assert_eq!(stage.words(), "Stops after this song");
+    stage.listen(3.5);
+    assert_eq!(
+        (stage.state(), stage.list()),
+        (State::Stopped, ">tone mono tone".into())
+    );
+    // That was for one song only.
+    stage.press(Pane::Main, Act::Play);
+    stage.listen(3.5);
+    assert_eq!(
+        (stage.state(), stage.list()),
+        (State::Playing, "tone >mono tone".into())
+    );
+    // It can be taken back, and a stop does that too.
+    stage.keys("ctrl-shift-v ctrl-shift-v");
+    assert_eq!(stage.words(), "Goes on after this song");
+    stage.listen(1.);
+    assert_eq!(stage.list(), "tone mono >tone");
+    for stop in [Act::Stop, Act::FadeOut] {
+        stage.perform(Act::StopAfter);
+        assert!(stage.read(|player| player.settings.stops_after));
+        stage.perform(stop);
+        assert!(!stage.read(|player| player.settings.stops_after));
+    }
+}
+
+#[gpui::test]
+fn the_music_stops_after_a_song_that_does_not_play(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a tone"), cx);
+    stage.perform(Act::StopAfter);
+    stage.press(Pane::Main, Act::Play);
+    stage.until("a failure", |player| player.failures == 1);
+    stage.tick(3);
+    assert_eq!(
+        (stage.state(), stage.list()),
+        (State::Stopped, ">a! tone".into())
+    );
+}
+
+#[gpui::test]
+fn the_music_can_stop_slowly(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("tone mono"), cx);
+    stage.press(Pane::Main, Act::Play);
+    stage.listen(0.5);
+    stage.keys("shift-v");
+    stage.listen(1.);
+    assert_eq!(stage.state(), State::Playing);
+    stage.listen(1.2);
+    assert_eq!(
+        (stage.state(), stage.list()),
+        (State::Stopped, ">tone mono".into())
+    );
+}
+
+#[gpui::test]
+fn ten_songs_are_one_step(cx: &TestAppContext) {
+    let songs = ["tone"; 25].join(" ");
+    let mut stage = Stage::new(&settings(&songs), cx);
+    let current = |stage: &Stage| stage.read(|player| player.list.current());
+    // Without music, a song is only chosen.
+    stage.keys("3");
+    assert_eq!((stage.state(), current(&stage)), (State::Stopped, Some(10)));
+    stage.press(Pane::Main, Act::Play);
+    stage.keys("3");
+    assert_eq!(current(&stage), Some(20));
+    stage.keys("3");
+    assert_eq!((stage.state(), current(&stage)), (State::Playing, Some(24)));
+    // At the end, the song goes on.
+    stage.listen(1.);
+    stage.keys("3");
+    assert!(stage.seconds() > 0.9);
+    stage.keys("1");
+    assert_eq!(current(&stage), Some(14));
+    stage.keys("1 1");
+    assert_eq!(current(&stage), Some(0));
+    stage.perform(Act::Songs(5));
+    stage.listen(1.);
+    stage.keys("ctrl-z");
+    assert_eq!(current(&stage), Some(0));
+    assert!(stage.seconds() < 0.1);
+    // Without a current song, it counts from the first one.
+    stage.update(|player, _, _| player.list.set_current(None));
+    stage.keys("1");
+    assert_eq!(current(&stage), Some(0));
+    stage.perform(Act::Clear);
+    stage.keys("1 3 ctrl-z");
+    assert_eq!(stage.list(), "");
+}
+
+#[test]
+fn times_are_understood() {
+    for (words, expected) in [
+        ("90", Some(90.)),
+        (" 1:30 ", Some(90.)),
+        ("0:59", Some(59.)),
+        ("1: 05", Some(65.)),
+        ("1:02:03", Some(3723.)),
+        ("", None),
+        ("1:60", None),
+        ("1:75:00", None),
+        ("1:2:3:4", None),
+        ("a:10", None),
+        ("-5", None),
+        ("99999999:00", None),
+        ("71582788:59", None),
+    ] {
+        assert_eq!(seconds(words), expected, "{words}");
+    }
 }
 
 #[gpui::test]
@@ -1715,6 +1830,23 @@ fn other_windows_open_once(cx: &TestAppContext) {
     stage.other().update(|window, _| window.remove_window());
     stage.keys("l");
     assert_eq!(stage.others().len(), 1);
+    // A window with one question is small, also when it was another one before.
+    let height = |stage: &Stage| {
+        stage
+            .other()
+            .update(|window, _| window.bounds().size.height)
+    };
+    assert_eq!(height(&stage), px(640.));
+    stage.keys("ctrl-j");
+    assert_eq!(height(&stage), px(160.));
+    stage.other().simulate_resize(size(px(500.), px(200.)));
+    stage.perform(Act::Find(Page::Preset));
+    assert_eq!(height(&stage), px(200.));
+    stage.keys("j");
+    assert_eq!(height(&stage), px(640.));
+    stage.other().update(|window, _| window.remove_window());
+    stage.keys("ctrl-j");
+    assert_eq!(height(&stage), px(160.));
     stage.other().update(|window, _| window.remove_window());
 
     stage.update(|player, _, cx| {
@@ -2538,13 +2670,17 @@ fn keys_are_those_of_winamp() {
         ("5", Act::Play),
         ("c", Act::Pause),
         ("v", Act::Stop),
-        ("shift-v", Act::Stop),
+        ("shift-v", Act::FadeOut),
+        ("ctrl-shift-v", Act::StopAfter),
         ("b", Act::Next),
         ("6", Act::Next),
         ("left", Act::Skip(-5)),
         ("7", Act::Skip(-5)),
         ("right", Act::Skip(5)),
         ("9", Act::Skip(5)),
+        ("ctrl-z", Act::First),
+        ("1", Act::Songs(-10)),
+        ("3", Act::Songs(10)),
         ("up", Act::Louder(2)),
         ("8", Act::Louder(2)),
         ("down", Act::Louder(-2)),
@@ -2556,7 +2692,7 @@ fn keys_are_those_of_winamp() {
         ("ctrl-l", Act::Find(Page::Search)),
         ("shift-l", Act::Find(Page::Library)),
         ("j", Act::Find(Page::Jump)),
-        ("ctrl-j", Act::Find(Page::Jump)),
+        ("ctrl-j", Act::Find(Page::Time)),
         ("alt-e", Act::Show(Pane::List)),
         ("alt-g", Act::Show(Pane::Equalizer)),
         ("alt-m", Act::Minimize),

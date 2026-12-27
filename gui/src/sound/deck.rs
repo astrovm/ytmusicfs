@@ -20,6 +20,8 @@ const AHEAD: usize = 2;
 const ENOUGH: u32 = 2;
 /// How exact the time of a block is, in seconds.
 const ROUNDING: f64 = 0.001;
+/// How long the music gets quieter before it stops, in seconds.
+const FADE: f32 = 2.;
 
 /// Where songs come from.
 pub trait Songs: Send + Sync {
@@ -95,6 +97,8 @@ struct Inner {
     volume: f32,
     balance: f32,
     equalizer: Equalizer,
+    /// How much is left of the music that gets quieter, from 1 to 0.
+    fade: Option<f32>,
     /// The last frames that the output took, for the picture, and when it took them.
     taken: VecDeque<Frame>,
     taken_at: Option<Instant>,
@@ -223,6 +227,7 @@ impl Deck {
 
     pub fn pause(&self) {
         let mut inner = self.change();
+        inner.fade = None;
         if inner.status.state == State::Playing {
             inner.status.state = State::Paused;
         }
@@ -236,13 +241,18 @@ impl Deck {
     }
 
     pub fn stop(&self) {
+        self.change().stop();
+    }
+
+    /// Makes the music quieter, and stops it then.
+    pub fn fade_out(&self) {
         let mut inner = self.change();
-        inner.end_session();
-        (inner.next, inner.ahead) = (None, None);
-        inner.status = Status {
-            turn: inner.status.turn,
-            ..Status::default()
-        };
+        if inner.status.state == State::Playing && !inner.status.waits {
+            inner.fade.get_or_insert(1.);
+        } else {
+            // Nobody hears anything.
+            inner.stop();
+        }
     }
 
     /// Goes to a time in the song.
@@ -311,8 +321,15 @@ impl Deck {
         let right = inner.volume * (1. + inner.balance).min(1.);
         let left = inner.volume * (1. - inner.balance).min(1.);
         for frame in frames {
+            // Ears need less than half the sound for half the volume.
+            let part = inner.fade.map_or(1., |rest| rest.max(0.).powi(2));
             let [first, second] = *frame;
-            *frame = [first * left, second * right].map(|sample| sample.clamp(-1., 1.));
+            *frame = [first * left, second * right].map(|sample| (sample * part).clamp(-1., 1.));
+            inner.fade = inner.fade.map(|rest| rest - 1. / (FADE * rate as f32));
+        }
+        if inner.fade.is_some_and(|rest| rest <= 0.) {
+            inner.stop();
+            self.tell(&mut inner);
         }
         Poll::Ready(count)
     }
@@ -406,7 +423,17 @@ impl Deck {
 }
 
 impl Inner {
+    fn stop(&mut self) {
+        self.end_session();
+        (self.next, self.ahead) = (None, None);
+        self.status = Status {
+            turn: self.status.turn,
+            ..Status::default()
+        };
+    }
+
     fn end_session(&mut self) {
+        self.fade = None;
         self.session += 1;
         self.thread += 1;
         self.queue.clear();
@@ -482,9 +509,11 @@ impl Inner {
         self.status.waits = self.end.is_none();
         if let Some((turn, end)) = self.end.take() {
             self.ahead = None;
+            // Someone has already stopped it.
+            let is_wanted = self.fade.take().is_none();
             self.status = Status {
                 turn,
-                end: Some(end),
+                end: is_wanted.then_some(end),
                 ..Status::default()
             };
         }
@@ -1094,6 +1123,75 @@ pub mod tests {
         let frames = hear(&deck, 0.2, 44_100);
         assert_eq!(loudest(&frames, 0), 1.);
         assert!(loudest(&heard(&deck), 0) > 1.5);
+    }
+
+    #[test]
+    fn the_music_gets_quieter_before_it_stops() {
+        let deck = deck();
+        let turn = deck.play(&song("tone"));
+        let full = loudest(&hear(&deck, 0.5, 44_100)[8000..], 0);
+        deck.fade_out();
+        let session = lock(&deck.inner).session;
+        for (seconds, part) in [(0.5, 0.75_f32), (0.5, 0.5), (0.5, 0.25), (0.45, 0.025)] {
+            let frames = hear(&deck, seconds, 44_100);
+            let now = loudest(&frames[frames.len() - 441..], 0) / full;
+            assert!((now - part.powi(2)).abs() < 0.02, "{part}: {now}");
+            // Asking again does not make it longer.
+            deck.fade_out();
+        }
+        assert_eq!(lock(&deck.inner).session, session);
+        // The rest is silent, and nothing comes after it.
+        let frames = hear(&deck, 0.2, 44_100);
+        assert!(loudest(&frames[2300..], 0) < 0.001);
+        let stopped = Status {
+            turn,
+            ..Status::default()
+        };
+        assert_eq!(deck.status(), stopped);
+        assert_ne!(lock(&deck.inner).session, session);
+        // The next song is as loud as always.
+        deck.play(&song("tone"));
+        assert!((loudest(&hear(&deck, 0.5, 44_100)[8000..], 0) / full - 1.).abs() < 0.03);
+    }
+
+    #[test]
+    fn a_pause_ends_the_quieter_part() {
+        let deck = deck();
+        deck.play(&song("tone"));
+        let full = loudest(&hear(&deck, 0.5, 44_100)[8000..], 0);
+        deck.fade_out();
+        hear(&deck, 1., 44_100);
+        deck.pause();
+        deck.resume();
+        let frames = hear(&deck, 0.5, 44_100);
+        assert!((loudest(&frames, 0) / full - 1.).abs() < 0.03);
+    }
+
+    #[test]
+    fn what_nobody_hears_stops_at_once() {
+        let deck = deck();
+        deck.play(&song("tone"));
+        hear(&deck, 0.1, 44_100);
+        deck.pause();
+        deck.fade_out();
+        assert_eq!(deck.status().state, State::Stopped);
+        // This one has not arrived.
+        deck.play(&song("missing"));
+        assert!(deck.status().waits);
+        deck.fade_out();
+        assert_eq!(deck.status().state, State::Stopped);
+    }
+
+    #[test]
+    fn a_song_that_ends_while_it_gets_quieter_has_no_successor() {
+        let deck = deck();
+        deck.play(&song("tone"));
+        hear(&deck, 2.5, 44_100);
+        deck.fade_out();
+        hear(&deck, 1., 44_100);
+        let status = deck.status();
+        assert_eq!((status.state, status.end), (State::Stopped, None));
+        assert_eq!(lock(&deck.inner).fade, None);
     }
 
     #[test]

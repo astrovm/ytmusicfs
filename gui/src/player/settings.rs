@@ -77,6 +77,9 @@ pub struct Settings {
     pub balance: i32,
     pub shuffles: bool,
     pub repeats: bool,
+    /// Stops when the current song is over, once.
+    #[serde(skip)]
+    pub stops_after: bool,
     /// Shows the time that is left.
     pub counts_down: bool,
     /// One of [`SIZES`]. Nothing until someone chose: then it depends on the screen.
@@ -128,6 +131,7 @@ impl Default for Settings {
             balance: 0,
             shuffles: false,
             repeats: false,
+            stops_after: false,
             counts_down: false,
             size: None,
             larger: USUAL,

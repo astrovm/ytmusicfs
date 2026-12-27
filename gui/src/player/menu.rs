@@ -240,8 +240,24 @@ fn groups(menu: Menu, known: &Known) -> Vec<Group> {
             (
                 "",
                 vec![
+                    item("Stop after this song", Act::StopAfter),
+                    item("Fade out and stop", Act::FadeOut),
+                ],
+            ),
+            (
+                "",
+                vec![
                     item("Back 5 seconds", Act::Skip(-5)),
                     item("Forward 5 seconds", Act::Skip(5)),
+                    item("Jump to a time…", Act::Find(Page::Time)),
+                ],
+            ),
+            (
+                "",
+                vec![
+                    item("First song", Act::First),
+                    item("Back 10 songs", Act::Songs(-10)),
+                    item("Forward 10 songs", Act::Songs(10)),
                     item("Jump to a song…", Act::Find(Page::Jump)),
                 ],
             ),
@@ -734,7 +750,7 @@ mod tests {
         let mut known = known(&settings, &[]);
         for (menu, first, items, groups) in [
             (Menu::Main, "Search music…", 14, 3),
-            (Menu::Playback, "Previous song", 11, 3),
+            (Menu::Playback, "Previous song", 17, 5),
             (Menu::Options, "Settings…", 6, 2),
             (Menu::Size, "Larger", 10, 1),
             (Menu::Pictures, "--Show", 12, 4),
@@ -877,7 +893,7 @@ mod tests {
             let found = view::act_in(pane, name).or_else(|| view::act(name, pane));
             assert_eq!(found, Some(act), "{name}");
         }
-        assert_eq!(count, 52);
+        assert_eq!(count, 58);
     }
 
     #[test]

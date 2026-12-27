@@ -33,6 +33,7 @@ use crate::sound::spectrum::{self, Bar, Spectrum};
 use crate::visual::film::{Film, Seen};
 use crate::visual::show::{Start, Step};
 use crate::visual::view::Visual;
+use crate::window::{finder_size, open_finder};
 use controls::{Act, Control, Key, Menu, PANES, Page, Pane, is_shown};
 use list::List;
 use menu::{Found, Known};
@@ -470,7 +471,9 @@ impl Player {
         let Some((_, end)) = ended else {
             return;
         };
+        let stops = std::mem::take(&mut self.settings.stops_after);
         match end {
+            End::Finished if stops => {}
             End::Finished => self.go(true),
             End::NoSound(reason) => self.say(reason),
             End::Failed(reason) => {
@@ -482,7 +485,7 @@ impl Player {
                 self.list.set_failed(id, true);
                 self.say(format!("{name}: {reason}"));
                 self.failures += 1;
-                if self.failures < MOST_FAILURES.min(self.list.entries().len()) {
+                if !stops && self.failures < MOST_FAILURES.min(self.list.entries().len()) {
                     self.go(true);
                 }
             }
@@ -553,7 +556,8 @@ impl Player {
             .list
             .neighbor(true, settings.shuffles, settings.repeats);
         let next = next.and_then(|id| self.list.find(id));
-        let next = next.filter(|_| self.status.state != State::Stopped);
+        let goes_on = self.status.state != State::Stopped && !settings.stops_after;
+        let next = next.filter(|_| goes_on);
         let song = next.map(|entry| entry.song.clone());
         // When the deck is already further, it says so soon, and what comes next is another song.
         if let Some(turn) = self.services.deck.set_next(self.status.turn, song) {
@@ -561,13 +565,18 @@ impl Player {
         }
     }
 
-    /// Goes to the next song or back. Without music, it is only chosen.
+    /// Goes to the next song or back.
     fn go(&mut self, forward: bool) {
         let settings = &self.settings;
-        let is_active = self.status.state != State::Stopped || self.status.end.is_some();
-        let id = self
+        let next = self
             .list
             .neighbor(forward, settings.shuffles, settings.repeats);
+        self.go_to(next);
+    }
+
+    /// Goes to a song in the list. Without music, it is only chosen.
+    fn go_to(&mut self, id: Option<u64>) {
+        let is_active = self.status.state != State::Stopped || self.status.end.is_some();
         match id {
             Some(id) if is_active => self.start(id),
             Some(id) => {
@@ -624,6 +633,21 @@ impl Player {
         song.seconds
             .filter(|seconds| *seconds > 0)
             .map(|seconds| seconds as f64)
+    }
+
+    /// Goes to the time that someone wrote, or says why not.
+    pub fn go_to_time(&mut self, words: &str) -> Result<(), String> {
+        self.follow();
+        let seconds = seconds(words).ok_or("Write a time, for example 1:30")?;
+        if self.status.state == State::Stopped {
+            return Err("No song plays now".into());
+        }
+        if let Some(length) = self.length().filter(|length| seconds > *length) {
+            let length = draw::clock(length as u64);
+            return Err(format!("The song has only {length}"));
+        }
+        self.seek(seconds);
+        Ok(())
     }
 
     /// Goes to a part of the song, from 0 to 1.
@@ -698,7 +722,31 @@ impl Player {
             }
             Act::Pause if self.status.state == State::Paused => self.services.deck.resume(),
             Act::Pause => self.services.deck.pause(),
-            Act::Stop => self.services.deck.stop(),
+            Act::Stop => {
+                self.settings.stops_after = false;
+                self.services.deck.stop();
+            }
+            Act::FadeOut => {
+                self.settings.stops_after = false;
+                self.services.deck.fade_out();
+            }
+            Act::StopAfter => {
+                self.settings.stops_after = !self.settings.stops_after;
+                self.plan();
+                self.say(if self.settings.stops_after {
+                    "Stops after this song"
+                } else {
+                    "Goes on after this song"
+                });
+            }
+            Act::First => self.go_to(self.list.entries().first().map(|entry| entry.id)),
+            Act::Songs(count) => {
+                let current = self.list.current();
+                let row = current.unwrap_or(0).saturating_add_signed(count as isize);
+                let row = row.min(self.list.entries().len().saturating_sub(1));
+                let entry = self.list.entries().get(row);
+                self.go_to(entry.filter(|_| current != Some(row)).map(|entry| entry.id));
+            }
             Act::Skip(seconds) => self.seek(self.status.seconds + f64::from(seconds)),
             Act::Menu(_) | Act::Back => {}
             Act::Louder(step) => {
@@ -1056,6 +1104,9 @@ impl Player {
     fn find(&mut self, page: Page, cx: &mut Context<Self>) {
         let is_open = self.finder.window.is_some_and(|finder| {
             let shown = finder.update(cx, |finder, window, cx| {
+                if finder.page().is_question() != page.is_question() {
+                    window.resize(finder_size(page));
+                }
                 finder.show(page, window, cx);
                 window.activate_window();
             });
@@ -1066,7 +1117,7 @@ impl Player {
         }
         let (music, player) = (self.services.music.clone(), cx.entity());
         cx.spawn(async move |this, cx| {
-            let finder = cx.update(|cx| crate::window::open_finder(page, music, &player, cx));
+            let finder = cx.update(|cx| open_finder(page, music, &player, cx));
             let finder = finder.await;
             this.update(cx, |this, _| {
                 this.finder.is_opening = false;
@@ -1345,6 +1396,19 @@ impl Player {
             time.unwrap_or_default()
         )
     }
+}
+
+/// The seconds of a time like `90`, `1:30` or `1:02:03`.
+fn seconds(words: &str) -> Option<f64> {
+    let mut seconds = 0_u32;
+    for (place, part) in words.trim().split(':').enumerate() {
+        let part: u32 = part.trim().parse().ok()?;
+        if place > 0 && part > 59 || place > 2 {
+            return None;
+        }
+        seconds = seconds.checked_mul(60)?.checked_add(part)?;
+    }
+    Some(seconds.into())
 }
 
 /// "1 song" or "2 songs".

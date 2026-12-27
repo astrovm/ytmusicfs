@@ -134,10 +134,15 @@ The keys are those of Winamp:
 | Key | What it does |
 | --- | --- |
 | `Z` `X` `C` `V` `B` | Previous, play, pause, stop, next |
+| `Shift+V` | Get quieter and stop |
+| `Ctrl+Shift+V` | Stop after this song |
 | `Left` `Right` | 5 seconds back or forward |
+| `Ctrl+J` | Jump to a time in the song |
 | `Up` `Down` | Volume |
 | `L` `Shift+L` | Search, library |
 | `J` | Find a song in the playlist |
+| `Ctrl+Z` | First song of the playlist |
+| `1` `3` | 10 songs back or forward |
 | `S` `R` | Shuffle, repeat |
 | `Alt+G` `Alt+E` | Show or hide the equalizer and the playlist |
 | `Ctrl+T` | Time that is left |

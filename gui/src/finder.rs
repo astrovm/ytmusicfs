@@ -79,6 +79,10 @@ impl Finder {
         finder
     }
 
+    pub const fn page(&self) -> Page {
+        self.page
+    }
+
     /// Goes to a page.
     pub fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.page = page;
@@ -89,6 +93,7 @@ impl Finder {
             Page::Search | Page::Library => "Search for songs, or paste a link",
             Page::Jump => "Find in the playlist",
             Page::Preset => "Name of the preset",
+            Page::Time => "Time in the song, for example 1:30",
         };
         self.field.update(cx, |field, cx| field.reset(name, cx));
         window.focus(&self.field.focus_handle(cx), cx);
@@ -158,6 +163,19 @@ impl Finder {
                     player.settings.presets.insert(words, sliders);
                 });
                 window.remove_window();
+            }
+            Page::Time => {
+                let result = self.player.update(cx, |player, cx| {
+                    cx.notify();
+                    player.go_to_time(&words)
+                });
+                match result {
+                    Ok(()) => window.remove_window(),
+                    Err(error) => {
+                        self.message = Some((error.into(), true));
+                        cx.notify();
+                    }
+                }
             }
             Page::Search | Page::Library => {
                 self.page = Page::Search;
@@ -412,6 +430,7 @@ impl Render for Finder {
             Page::Search | Page::Library => "Search",
             Page::Jump => "Play",
             Page::Preset => "Save",
+            Page::Time => "Go",
         };
         let message = self.message.clone().map(|(words, failed)| {
             let color = if failed { theme.bad } else { theme.muted };
@@ -421,7 +440,7 @@ impl Render for Finder {
                 .aria_label(words.clone());
             let line = announced(id, Live::Polite).text_color(color);
             let line = line.child(words.clone());
-            let help = failed.then(|| {
+            let help = (failed && !page.is_question()).then(|| {
                 let ours = || {
                     let settings = Self::press(cx, |this, _, cx| {
                         this.player.update(cx, |player, cx| player.show_panel(cx));
@@ -440,7 +459,7 @@ impl Render for Finder {
                 .children(help)
         });
         let lines = match (page, &self.opened) {
-            (Page::Preset, _) => Vec::new(),
+            (Page::Preset | Page::Time, _) => Vec::new(),
             (Page::Jump, _) => self.jump(theme, cx),
             (_, Some(opened)) => Self::songs(opened, theme, cx),
             (Page::Library, None) => self.library(theme, cx),
@@ -461,7 +480,7 @@ impl Render for Finder {
             .p(SPACE)
             .bg(theme.background)
             .text_color(theme.text)
-            .when(page != Page::Preset, |body| {
+            .when(!page.is_question(), |body| {
                 let tabs = div().id("tabs").role(Role::TabList).child(row(tabs));
                 body.child(tabs)
             })
@@ -493,7 +512,11 @@ impl Render for Finder {
             |this, event: &KeyDownEvent, window, cx| {
                 let is_writing = this.field.focus_handle(cx).is_focused(window);
                 match key_name(&event.keystroke).as_str() {
-                    "enter" if is_writing => this.submit(window, cx),
+                    "enter" if is_writing => {
+                        // Otherwise it would write a space too.
+                        cx.stop_propagation();
+                        this.submit(window, cx);
+                    }
                     "escape" | "ctrl-w" => window.remove_window(),
                     "ctrl-q" => cx.quit(),
                     "ctrl-=" | "ctrl-+" | "ctrl-shift-=" | "ctrl-shift-+" => {
@@ -849,6 +872,35 @@ mod tests {
         assert_eq!(desk.stage.others().len(), 0);
         let presets = desk.stage.read(|player| player.settings.presets.clone());
         assert_eq!(presets["Loud"].bands, [12.; 10]);
+    }
+
+    #[gpui::test]
+    fn a_time_in_the_song_can_be_written(cx: &TestAppContext) {
+        let mut desk = Desk::new(Page::Time, "tone", cx);
+        assert!(!desk.has("Library") && !desk.has("Play: tone"));
+        let failed = |words: &str| Some((words.to_owned(), true));
+        desk.cx.simulate_input("0:0");
+        desk.keys("backspace enter");
+        assert_eq!(desk.message(), failed("Write a time, for example 1:30"));
+        // The settings have nothing to do with that.
+        assert!(!desk.has("Open the settings"));
+        desk.cx.simulate_input("2");
+        desk.click("Go");
+        assert_eq!(desk.message(), failed("No song plays now"));
+        desk.stage.perform(Act::Play);
+        desk.write("");
+        desk.keys("backspace");
+        desk.cx.simulate_input("4");
+        desk.keys("enter");
+        assert_eq!(desk.message(), failed("The song has only 0:03"));
+        desk.keys("backspace");
+        desk.cx.simulate_input("2");
+        desk.keys("enter");
+        assert_eq!(desk.stage.others().len(), 0);
+        assert_eq!(
+            (desk.stage.state(), desk.stage.seconds()),
+            (State::Playing, 2.)
+        );
     }
 
     #[gpui::test]

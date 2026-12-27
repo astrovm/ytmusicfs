@@ -97,17 +97,33 @@ pub fn open_panel(
     })
 }
 
-/// The size of the window that finds music.
-const FINDER: Size<Pixels> = Size {
-    width: px(640.),
-    height: px(640.),
-};
+/// The size of the window that finds music. It is small when it only asks for something.
+#[must_use]
+pub const fn finder_size(page: Page) -> Size<Pixels> {
+    let (width, height) = if page.is_question() {
+        (480., 160.)
+    } else {
+        (640., 640.)
+    };
+    Size {
+        width: px(width),
+        height: px(height),
+    }
+}
 
 /// The size of the window with MilkDrop.
 const VISUAL: Size<Pixels> = Size {
     width: px(800.),
     height: px(600.),
 };
+
+fn finder_options(page: Page, screen: Bounds<Pixels>) -> WindowOptions {
+    let size = finder_size(page);
+    WindowOptions {
+        window_min_size: Some(size.min(&panel::SMALLEST)),
+        ..options(crate::finder::NAME, size, screen)
+    }
+}
 
 /// Opens the window that finds music.
 pub fn open_finder(
@@ -116,7 +132,7 @@ pub fn open_finder(
     player: &Entity<Player>,
     cx: &mut App,
 ) -> Task<anyhow::Result<WindowHandle<Finder>>> {
-    let options = options(crate::finder::NAME, FINDER, Bounds::maximized(None, cx));
+    let options = finder_options(page, Bounds::maximized(None, cx));
     let player = player.clone();
     cx.open_window(options, move |window, cx| {
         desktop::show(window);
@@ -257,6 +273,22 @@ mod tests {
         assert_eq!(options.window_decorations, Some(WindowDecorations::Server));
         assert_eq!(options.icon.unwrap().dimensions(), (64, 64));
         assert_eq!(options.window_min_size, Some(panel::SMALLEST));
+    }
+
+    #[test]
+    fn a_window_with_one_question_is_small() {
+        let screen = Bounds::new(Point::default(), size(px(1920.), px(1080.)));
+        for (page, usual, smallest) in [
+            (Page::Search, (640., 640.), (360., 400.)),
+            (Page::Time, (480., 160.), (360., 160.)),
+            (Page::Preset, (480., 160.), (360., 160.)),
+        ] {
+            let options = finder_options(page, screen);
+            let size_of = |(width, height)| size(px(width), px(height));
+            let bounds = options.window_bounds.unwrap().get_bounds();
+            assert_eq!(bounds.size, size_of(usual));
+            assert_eq!(options.window_min_size, Some(size_of(smallest)));
+        }
     }
 
     #[test]

@@ -43,8 +43,18 @@ pub enum Page {
     Library,
     /// Songs in the playlist.
     Jump,
+    /// A time in the song.
+    Time,
     /// The name of a new equalizer preset.
     Preset,
+}
+
+impl Page {
+    /// Whether it asks for one thing, and has no list.
+    #[must_use]
+    pub const fn is_question(self) -> bool {
+        matches!(self, Self::Time | Self::Preset)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,9 +102,17 @@ pub enum Act {
     PlaySelected,
     Pause,
     Stop,
+    /// Gets quieter, and stops then.
+    FadeOut,
+    /// Stops when the current song is over.
+    StopAfter,
     Next,
     /// Goes this many seconds forward or back.
     Skip(i32),
+    /// Goes to the first song of the playlist.
+    First,
+    /// Goes this many songs down or up in the playlist.
+    Songs(i32),
     /// Makes it this much louder.
     Louder(i32),
     /// Moves the visible part of the playlist by this many rows.
@@ -759,15 +777,21 @@ impl Act {
             Self::Play => "X",
             Self::Pause => "C",
             Self::Stop => "V",
+            Self::FadeOut => "Shift+V",
+            Self::StopAfter => "Ctrl+Shift+V",
             Self::Next => "B",
             Self::Skip(..0) => "Left",
             Self::Skip(_) => "Right",
+            Self::First => "Ctrl+Z",
+            Self::Songs(..0) => "1",
+            Self::Songs(_) => "3",
             Self::Shuffle => "S",
             Self::Repeat => "R",
             Self::CountDown => "Ctrl+T",
             Self::Find(Page::Search) => "L",
             Self::Find(Page::Library) => "Shift+L",
             Self::Find(Page::Jump) => "J",
+            Self::Find(Page::Time) => "Ctrl+J",
             Self::Find(Page::Preset) | Self::SaveList => "Ctrl+S",
             Self::Paste => "Ctrl+V",
             Self::Show(Pane::Equalizer) => "Alt+G",
@@ -829,6 +853,7 @@ impl Act {
         Some(match self {
             Self::Shuffle => settings.shuffles,
             Self::Repeat => settings.repeats,
+            Self::StopAfter => settings.stops_after,
             Self::CountDown => settings.counts_down,
             Self::Show(Pane::Milkdrop) => settings.has_milkdrop || settings.is_out,
             Self::Show(pane) => is_shown(*pane, settings),
