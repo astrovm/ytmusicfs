@@ -293,7 +293,6 @@ fn the_windows_stay_above_others() {
     const OPEN_SETTINGS: &str = "
         ObjC.import('CoreGraphics');
         function run([program]) {
-            if (!$.CGPreflightPostEventAccess()) throw 'this test needs to press keys';
             for (const isDown of [true, false]) {
                 const comma = $.CGEventCreateKeyboardEvent(null, 43, isDown);
                 $.CGEventSetFlags(comma, $.kCGEventFlagMaskCommand);
@@ -316,7 +315,9 @@ fn the_windows_stay_above_others() {
         settle();
         let alone = ask(LEVELS);
         ask(OPEN_SETTINGS);
-        eventually("the settings", || ask(LEVELS).contains(','));
+        eventually("the settings, if this test may press keys", || {
+            ask(LEVELS).contains(',')
+        });
         settle();
         let both = ask(LEVELS);
         window.kill().unwrap();
