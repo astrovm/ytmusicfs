@@ -45,6 +45,12 @@ pub const fn keys(keys: &'static str) -> SharedString {
     SharedString::new_static(keys)
 }
 
+/// Whether a window is seen from its start.
+pub const IS_SHOWN: bool = true;
+
+/// Shows a window that was not seen from its start.
+pub const fn show(_: &Window) {}
+
 /// Prepares the desktop for the player: only a Mac has a menu bar to fill, for example.
 pub const fn adapt(_: WindowHandle<Player>, _: &mut App) {}
 

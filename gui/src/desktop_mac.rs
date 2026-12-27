@@ -66,6 +66,14 @@ pub fn keep_above(settings: &mut Choices, _: &Window) {
     raise(settings.is_above);
 }
 
+/// GPUI shows a window first and puts it in its place then. macOS would remember the first place,
+/// and return the window to it whenever something fills the screen.
+pub const IS_SHOWN: bool = false;
+
+pub fn show(window: &Window) {
+    window.activate_window();
+}
+
 pub fn adapt(player: WindowHandle<Player>, cx: &mut App) {
     remove_frame();
     // Someone can have closed it already.

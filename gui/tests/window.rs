@@ -290,16 +290,18 @@ impl Drop for Closed {
 }
 
 /// Only the desktop knows this, and only on a Mac anyone can ask it. The settings must not open
-/// behind the player, and it must not cover them when they fill the screen.
+/// behind the player, it must not cover them when they fill the screen, and all must be where they
+/// were after that.
 fn the_windows_stay_above_others() {
-    // The level and the width of each window that can be seen.
+    // The level, the width and the top of each window that can be seen.
     const LOOK: &str = "
         ObjC.import('CoreGraphics');
         function run([program]) {
             const all = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0);
             return ObjC.deepUnwrap(ObjC.castRefToObject(all))
                 .filter(window => window.kCGWindowOwnerPID == program)
-                .map(window => window.kCGWindowLayer + ' ' + Math.round(window.kCGWindowBounds.Width))
+                .map(({kCGWindowLayer, kCGWindowBounds: {Width, Y}}) => [kCGWindowLayer, Width, Y])
+                .map(numbers => numbers.map(Math.round).join(' '))
                 .join('\\n');
         }";
     // Holds Command, and presses the key with this number.
@@ -317,11 +319,11 @@ fn the_windows_stay_above_others() {
     const COMMA: &str = "43";
     const Q: &str = "12";
     const FILL_SCREEN: &str = "
-        function run([program]) {
+        function run([program, isFull]) {
             const programs = Application('System Events').processes;
             const {windows} = programs.whose({unixId: Number(program)})[0];
             const settings = windows.byName('YTMusicFS settings');
-            settings.attributes.byName('AXFullScreen').value = true;
+            settings.attributes.byName('AXFullScreen').value = isFull == 'yes';
         }";
     let user = User::new();
     fs::create_dir_all(user.path(".config/ytmusicfs")).unwrap();
@@ -338,13 +340,18 @@ fn the_windows_stay_above_others() {
             assert!(output.status.success(), "{output:?}");
             String::from_utf8(output.stdout).unwrap()
         };
-        let look = || -> Vec<(u32, u32)> {
-            let seen = ask(LOOK, "");
-            let windows = seen.lines().filter_map(|window| window.split_once(' '));
+        let look = || -> Vec<[i32; 3]> {
+            let mut windows: Vec<_> = ask(LOOK, "")
+                .lines()
+                .map(|window| {
+                    let numbers = window.split(' ').map(|number| number.parse().unwrap());
+                    numbers.collect::<Vec<_>>().try_into().unwrap()
+                })
+                .collect();
+            windows.sort_unstable();
             windows
-                .map(|(level, width)| (level.parse().unwrap(), width.parse().unwrap()))
-                .collect()
         };
+        let is_full = |window: &[i32; 3]| window[1] > 1000;
         eventually("the player", || !look().is_empty());
         settle();
         let alone = look();
@@ -354,24 +361,30 @@ fn the_windows_stay_above_others() {
         });
         settle();
         let both = look();
-        ask(FILL_SCREEN, "");
-        eventually("the large settings", || {
-            look().iter().any(|(_, width)| *width > 1000)
-        });
+        ask(FILL_SCREEN, "yes");
+        eventually("the large settings", || look().iter().any(is_full));
         settle();
         let full = look();
+        ask(FILL_SCREEN, "no");
+        eventually("the usual windows", || {
+            let windows = look();
+            windows.len() == 2 && !windows.iter().any(is_full)
+        });
+        settle();
+        let after = look();
         ask(PRESS, Q);
         assert_eq!(window.0.wait().unwrap().code(), Some(0));
-        let levels = |windows: &[(u32, u32)]| -> Vec<u32> {
-            windows.iter().map(|(level, _)| *level).collect()
+        let levels = |windows: &[[i32; 3]]| -> Vec<i32> {
+            windows.iter().map(|[level, ..]| *level).collect()
         };
         assert_eq!(
             (levels(&alone), levels(&both)),
             (vec![level], vec![level; 2])
         );
-        let is_player = |(_, width): &(u32, u32)| (270..280).contains(width);
+        let is_player = |[_, width, _]: &[i32; 3]| (270..280).contains(width);
         assert!(alone.iter().all(is_player), "{alone:?}");
         assert!(!full.iter().any(is_player), "{full:?}");
+        assert_eq!(after, both);
     }
 }
 

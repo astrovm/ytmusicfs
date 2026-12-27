@@ -48,6 +48,7 @@ fn options(title: &str, usual: Size<Pixels>, screen: Bounds<Pixels>) -> WindowOp
         window_min_size: Some(panel::SMALLEST),
         window_decorations: Some(WindowDecorations::Server),
         icon: ICON_IMAGE.clone(),
+        show: desktop::IS_SHOWN,
         ..WindowOptions::default()
     }
 }
@@ -75,6 +76,7 @@ pub fn open_panel(
 ) -> Task<anyhow::Result<WindowHandle<Panel>>> {
     let options = options(panel::NAME, panel::USUAL, Bounds::maximized(None, cx));
     cx.open_window(options, |window, cx| {
+        desktop::show(window);
         let panel = cx.new(|cx| Panel::new(backend, window, cx));
         let mut known = None;
         let watch = cx.observe(&panel, move |panel, cx| {
@@ -107,6 +109,7 @@ pub fn open_finder(
     let options = options(crate::finder::NAME, FINDER, Bounds::maximized(None, cx));
     let player = player.clone();
     cx.open_window(options, move |window, cx| {
+        desktop::show(window);
         cx.new(|cx| Finder::new(page, music, player, window, cx))
     })
 }
@@ -128,6 +131,7 @@ pub fn open_player(services: Services, cx: &mut App) -> Task<anyhow::Result<Wind
     settings.fit(f32::from(screen.size.height));
     let options = player_options(&settings, screen);
     cx.open_window(options, move |window, cx| {
+        desktop::show(window);
         let player = cx.new(|cx| Player::new(services, settings, window, cx));
         let closing = player.clone();
         window.on_window_should_close(cx, move |_, cx| {
