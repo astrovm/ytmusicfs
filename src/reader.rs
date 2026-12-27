@@ -246,9 +246,12 @@ impl Reader {
         size.or_else(|| self.audio.size(&handle.id(), format.as_deref()))
     }
 
-    /// Notes that a Mac gets the size of an open track now, if someone knows it.
+    /// Notes that a Mac gets the size of an open track now. It asks again after a guess, so that
+    /// one does not count.
     pub fn tell_size(&self, handle: &Handle) {
-        *lock(&handle.told) = self.known_size(handle);
+        if let Some(size) = self.known_size(handle) {
+            *lock(&handle.told) = Some(size);
+        }
     }
 
     /// Refuses to read a track that has another size than a Mac was told, for example because it
@@ -343,7 +346,9 @@ impl Reader {
             return Some(Ok(data));
         }
         let file_size = known_size.unwrap_or(handle.estimated_size);
-        let unused = ours.is_none() && !self.audio.is_downloading(&id);
+        // A Mac would add zeros up to the size it knows, and remember them.
+        let is_told = lock(&handle.told).is_some();
+        let unused = ours.is_none() && !is_told && !self.audio.is_downloading(&id);
         if unused && offset >= MIN_TAIL_START && offset + TAIL >= file_size {
             // Not worth finding a stream for a track nobody is playing yet.
             self.stats.count("probe_eof_skips");
@@ -903,6 +908,21 @@ mod tests {
         );
     }
 
+    /// Whoever reads the end first can play the song after that.
+    #[test]
+    fn a_mac_gets_the_real_end_of_a_track() {
+        let setup = setup();
+        let data = audio(3_000_000, 1);
+        setup.youtube.set_track("a", "141", &data);
+        setup.reader.audio.set_size("a", "141", 3_000_000);
+        let [mac, linux] = [(); 2].map(|()| setup.open());
+        setup.reader.tell_size(&mac);
+        let end = setup.reader.read(&linux, 2_999_000, 1000);
+        assert_eq!(end, Ok(Vec::new()));
+        let end = setup.reader.read(&mac, 2_999_000, 1000).unwrap();
+        assert!(end == data[2_999_000..]);
+    }
+
     #[test]
     fn a_broken_file_is_an_error() {
         let folder = File::open("/").unwrap();
@@ -1171,6 +1191,9 @@ mod tests {
         setup.reader.audio.set_size("a", "141", 9000);
         setup.reader.tell_size(&handle);
         let read = |offset| setup.reader.read(&handle, offset, 3);
+        // Someone else asks while YouTube answers, and gets a guess.
+        setup.reader.audio.keep_format("a", "140");
+        setup.reader.tell_size(&handle);
         assert_eq!(read(0), Err(Errno::EIO));
         assert_eq!(read(6000), Err(Errno::EIO));
         assert_eq!(setup.reader.try_read(&handle, 0, 3), Some(Err(Errno::EIO)));
