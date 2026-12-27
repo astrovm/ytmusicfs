@@ -279,6 +279,16 @@ fn a_package_test_ends_by_itself() {
     );
 }
 
+/// A window that does not stay open when its test fails.
+struct Closed(Child);
+
+impl Drop for Closed {
+    fn drop(&mut self) {
+        // It can have ended already.
+        let _ended = self.0.kill();
+    }
+}
+
 /// Only the desktop knows this, and only on a Mac anyone can ask it. The settings must not open
 /// behind the player, and it must not cover them when they fill the screen.
 fn the_windows_stay_above_others() {
@@ -296,6 +306,8 @@ fn the_windows_stay_above_others() {
     const PRESS: &str = "
         ObjC.import('CoreGraphics');
         function run([program, key]) {
+            const programs = Application('System Events').processes;
+            programs.whose({unixId: Number(program)})[0].frontmost = true;
             for (const isDown of [true, false]) {
                 const event = $.CGEventCreateKeyboardEvent(null, Number(key), isDown);
                 $.CGEventSetFlags(event, $.kCGEventFlagMaskCommand);
@@ -307,7 +319,7 @@ fn the_windows_stay_above_others() {
     const FILL_SCREEN: &str = "
         function run([program]) {
             const programs = Application('System Events').processes;
-            const [{windows}] = programs.whose({unixId: Number(program)})();
+            const {windows} = programs.whose({unixId: Number(program)})[0];
             const settings = windows.byName('YTMusicFS settings');
             settings.attributes.byName('AXFullScreen').value = true;
         }";
@@ -316,8 +328,9 @@ fn the_windows_stay_above_others() {
     for (is_above, level) in [(false, 0), (true, 3)] {
         let saved = format!(r#"{{"is_double": false, "is_above": {is_above}}}"#);
         fs::write(user.path(".config/ytmusicfs/player.json"), saved).unwrap();
-        let (mut window, _output) = user.open("", &[]);
-        let program = window.id().to_string();
+        let (window, _output) = user.open("", &[]);
+        let mut window = Closed(window);
+        let program = window.0.id().to_string();
         let ask = |script: &str, key: &str| {
             let mut ask = Command::new("osascript");
             ask.args(["-l", "JavaScript", "-e", script, &program, key]);
@@ -348,7 +361,7 @@ fn the_windows_stay_above_others() {
         settle();
         let full = look();
         ask(PRESS, Q);
-        assert_eq!(window.wait().unwrap().code(), Some(0));
+        assert_eq!(window.0.wait().unwrap().code(), Some(0));
         let levels = |windows: &[(u32, u32)]| -> Vec<u32> {
             windows.iter().map(|(level, _)| *level).collect()
         };
