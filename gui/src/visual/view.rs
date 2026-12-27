@@ -40,6 +40,8 @@ pub struct Visual {
     artist: Option<Artist>,
     image: Option<Arc<RenderImage>>,
     preset: SharedString,
+    /// The name of the preset and the buttons, to know when one of them has the keyboard.
+    bar: FocusHandle,
     /// Why there are no pictures.
     trouble: Option<SharedString>,
     step: Option<Step>,
@@ -90,6 +92,7 @@ impl Visual {
             artist: None,
             image: None,
             preset: SharedString::default(),
+            bar: cx.focus_handle(),
             trouble: None,
             step: None,
             size: Rc::new(Cell::new(window.viewport_size())),
@@ -226,7 +229,7 @@ impl Visual {
     /// Whether nobody needs the buttons or the pointer now.
     fn is_quiet(&self, window: &Window, cx: &Context<Self>) -> bool {
         let rest = cx.background_executor().now() - self.touched;
-        rest >= REST && self.focus.is_focused(window)
+        rest >= REST && !self.bar.contains_focused(window, cx)
     }
 
     /// Returns whether the key means something here.
@@ -295,6 +298,7 @@ impl Visual {
         let buttons = buttons.into_iter().chain(all).chain([whole]);
         div()
             .id("bar")
+            .track_focus(&self.bar)
             .occlude()
             .on_mouse_move(cx.listener(Self::move_pointer))
             .capture_any_mouse_down(cx.listener(Self::wake))
@@ -380,22 +384,24 @@ impl Render for Visual {
             .bg(rgb(0))
             .track_focus(&self.focus)
             .on_mouse_move(cx.listener(Self::move_pointer))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.type_key(&key_name(&event.keystroke), window, cx) {
-                    cx.stop_propagation();
-                }
-            }))
             .child(picture)
             .children(trouble)
             .child(
                 self.bar(theme, window, cx)
                     .when(is_quiet, |bar| bar.opacity(0.)),
             );
-        if window.is_fullscreen() {
+        let whole = if window.is_fullscreen() {
             window.set_client_inset(px(0.));
-            return div().size_full().child(body);
-        }
-        frame::around(NAME, body, theme, window)
+            div().size_full().child(body)
+        } else {
+            frame::around(NAME, body, theme, window)
+        };
+        // The frame has a button too.
+        whole.on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            if this.type_key(&key_name(&event.keystroke), window, cx) {
+                cx.stop_propagation();
+            }
+        }))
     }
 }
 
@@ -711,6 +717,41 @@ mod tests {
             wall.wait(REST);
             assert!(wall.is_quiet(), "{button:?}");
         }
+    }
+
+    #[gpui::test]
+    fn the_button_of_the_frame_leaves_the_keyboard(cx: &TestAppContext) {
+        let mut wall = Wall::new(&settings(""), cx);
+        let window = wall.cx.update(|window, _| window.window_handle());
+        let tiling = gpui::Tiling::default();
+        let frame = gpui::Decorations::Client { tiling };
+        wall.cx.simulate_window_decorations_change(window, frame);
+        wall.wait(PAUSE);
+        let close = wall.cx.debug_bounds("Close").unwrap().center();
+        let (right, none) = (MouseButton::Right, Modifiers::none());
+        for is_pointer in [true, false] {
+            if is_pointer {
+                wall.cx.simulate_mouse_down(close, right, none);
+                wall.cx.simulate_mouse_up(close, right, none);
+            } else {
+                wall.keys("shift-tab");
+            }
+            wall.wait(REST);
+            assert!(wall.is_quiet());
+            wall.keys("h");
+            assert_eq!(wall.steps(), [Step::Cut]);
+            // The next button is one of the others.
+            wall.keys("tab");
+            wall.wait(REST);
+            assert!(!wall.is_quiet());
+            wall.visual
+                .clone()
+                .update_in(wall.cx, |visual, window, cx| {
+                    visual.focus.focus(window, cx);
+                });
+        }
+        wall.keys("shift-tab enter");
+        assert!(!wall.is_open());
     }
 
     #[gpui::test]
