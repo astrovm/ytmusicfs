@@ -5,7 +5,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # Branch coverage needs a nightly compiler. Pinned, because another one can count differently.
 toolchain=nightly-2026-09-20
 report=target/coverage.json
-packages=(ytmusicfs ytmusicfs-gui)
+packages=(ytmusicfs ytmusicfs-gui milkdrop)
 # Without their names, the report leaves out every package except the main one.
 only_program=("${packages[@]/#/--package=}" --branch --ignore-filename-regex '/tests/')
 mkdir -p target

@@ -14,7 +14,7 @@ pub mod spectrum;
 pub type Frame = [f32; 2];
 
 /// Locks a mutex, also after a panic in another thread: what it holds is still usable.
-fn lock<T: ?Sized>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub fn lock<T: ?Sized>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

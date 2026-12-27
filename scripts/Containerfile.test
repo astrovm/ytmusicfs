@@ -4,9 +4,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl fuse3 git 
 RUN rustup component add clippy rustfmt \
     && rustup toolchain install nightly-2026-09-20 --profile minimal --component llvm-tools-preview
 RUN cargo install --locked cargo-llvm-cov --version 0.9.4 && cargo install cargo-mutants --version 27.1.0
-# The window: what it links with, and a virtual screen with a keyboard for its tests.
-RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libfontconfig-dev \
-    libfreetype-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libxcursor1 libxi6 \
+# The window: what it is built and links with, and a virtual screen with a keyboard for its tests.
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config cmake g++ make \
+    libegl-dev libfontconfig-dev libfreetype-dev libgl-dev libxcb1-dev libxkbcommon-dev \
+    libxkbcommon-x11-dev libxcursor1 libxi6 \
     fonts-dejavu-core libegl1 libgl1-mesa-dri libvulkan1 mesa-vulkan-drivers xdotool xvfb \
     pulseaudio pulseaudio-utils \
     && rm -rf /var/lib/apt/lists/*

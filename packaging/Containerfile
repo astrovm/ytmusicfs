@@ -4,8 +4,8 @@
 FROM docker.io/library/rust:1.100.1-slim AS rust
 FROM docker.io/library/ubuntu:22.04
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    build-essential ca-certificates cmake libfontconfig-dev libfreetype-dev libxcb1-dev libxcursor1 \
-    libxi6 libxkbcommon-dev libxkbcommon-x11-dev musl-tools pkg-config \
+    build-essential ca-certificates cmake libegl-dev libfontconfig-dev libfreetype-dev libgl-dev \
+    libxcb1-dev libxcursor1 libxi6 libxkbcommon-dev libxkbcommon-x11-dev musl-tools pkg-config \
     && rm -rf /var/lib/apt/lists/*
 # musl-gcc only looks for headers here, and one of the libraries needs those of the kernel.
 RUN multiarch=$(uname -m)-linux-gnu musl=/usr/include/$(uname -m)-linux-musl \

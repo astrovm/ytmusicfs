@@ -104,6 +104,8 @@ pub enum Act {
     GetSkin(&'static Original),
     OpenSkin,
     MoreSkins,
+    /// Opens or closes its window.
+    Milkdrop,
     NextPicture,
     Picture(Picture),
     Bars(BarStyle),

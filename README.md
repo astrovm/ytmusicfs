@@ -42,7 +42,7 @@ Or download a file from the [latest release](https://github.com/astrovm/ytmusicf
 | `.tar.gz` | The command alone, for any distribution | `tar xf ytmusicfs-*.tar.gz`, then copy `ytmusicfs` to a folder in your `PATH`, such as `~/.local/bin` |
 
 `x86_64` is for Intel and AMD processors, and `aarch64` for ARM.
-The player needs Ubuntu 22.04, Debian 12, Fedora 36 or newer as an AppImage, and any distribution with Flatpak as a Flatpak.
+The player needs Ubuntu 22.04, Debian 12, Fedora 36 or newer as an AppImage, and any distribution with Flatpak as a Flatpak. The AppImage uses the OpenGL libraries of your distribution (`libGL.so.1` and `libEGL.so.1`), which desktops already have.
 
 **3. Get yt-dlp and Deno.**
 [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) finds the audio streams, and it needs a JavaScript runtime for the high quality ones.
@@ -62,15 +62,15 @@ ytmusicfs setup
 You need Rust from [rustup](https://rustup.rs) and a C compiler (`build-essential` on Debian/Ubuntu, `gcc` on Fedora/RHEL, `base-devel` on Arch Linux).
 
 ```bash
-git clone https://github.com/astrovm/ytmusicfs
+git clone --recurse-submodules https://github.com/astrovm/ytmusicfs
 cd ytmusicfs
 cargo install --locked --path .        # the command
 cargo install --locked --path gui      # the player
 ```
 
-This puts `ytmusicfs` and `ytmusicfs-gui` in `~/.cargo/bin`. The player also needs the development files of libxcb, libxkbcommon, Fontconfig and FreeType: `sudo apt install libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev libfreetype-dev` on Debian/Ubuntu.
+This puts `ytmusicfs` and `ytmusicfs-gui` in `~/.cargo/bin`. The player also needs CMake, a C++ compiler and the development files of libxcb, libxkbcommon, Fontconfig, FreeType, OpenGL and EGL: `sudo apt install cmake libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev libfreetype-dev libgl-dev libegl-dev` on Debian/Ubuntu.
 
-To upgrade after pulling new changes, unmount and install again.
+To upgrade, unmount, run `git pull` and `git submodule update --init --recursive`, and install again.
 
 ### Upgrade from the Python version
 
@@ -103,6 +103,7 @@ The player gets the songs of a playlist or album again when it has them for more
 - **Equalizer.** Ten bands and a preamplifier, with 17 presets. You can save your own, also for a single song. After that song, the sliders go back to where they were.
 - **Playlist.** Select, move, sort and remove songs, and open or save the list as an M3U file. It is still there the next time.
 - **Skins.** The **Skins** menu has the original skin of Winamp 2, and classic versions of the looks of Winamp 3, 5 and 5.5. The first time you choose one, it downloads it from the [Winamp Skin Museum](https://skins.webamp.org/), and then it is on your computer. You can also open any classic skin (`.wsz`) with `Alt+S`, or drop it on the player. It finds the skins of Audacious too.
+- **MilkDrop.** `Ctrl+Shift+K` opens a window with pictures that move with the music. See [MilkDrop](#milkdrop).
 - **Small or large.** `Ctrl+D` doubles the size, and `Ctrl+W` or two clicks on a title show only the title.
 
 The keys are those of Winamp:
@@ -120,6 +121,7 @@ The keys are those of Winamp:
 | `Ctrl+V` | Paste links |
 | `Ctrl+Tab` | Go to the next of the three windows |
 | `Ctrl+Shift+1` `Ctrl+Shift+2` `Ctrl+Shift+3` | Sort by title, artist or length |
+| `Ctrl+Shift+K` | MilkDrop |
 | `Alt+F` `Alt+S` `Ctrl+P` | Menu, skins, settings |
 
 In the playlist, `Enter` plays, `Delete` removes, and `Alt+Up` and `Alt+Down` move the selected songs. In the equalizer, `1` to `0` raise a band and `Q` to `P` lower it.
@@ -131,6 +133,24 @@ In the playlist, `Enter` plays, `Delete` removes, and `Alt+Up` and `Alt+Down` mo
 - The skin that comes with it is new. The skins of Winamp belong to their authors, so you download them from the **Skins** menu.
 - It plays only YouTube Music. There are no plug-ins, and no songs from your disk.
 - Skins do not change the pointer. The modern skins of Winamp 3 and later (`.wal`) do not work, only the classic ones.
+
+### MilkDrop
+
+The window has 150 presets, drawn by [projectM](https://github.com/projectM-visualizer/projectm). They come in another order each time.
+Move the pointer to see the name of the preset and the buttons.
+
+| Key | What it does |
+| --- | --- |
+| `Space` | Blend into the next preset |
+| `H` | Go to the next preset at once |
+| `Backspace` | Previous preset |
+| `Alt+Enter`, `F11` or two clicks | Full screen |
+| `Escape` | Leave the full screen, or close the window |
+
+- **Each for 30 seconds.** Press this button to choose another time, or to keep a preset until you change it.
+- **Do not show again.** This preset does not come back. **Show all again** brings all of them back.
+- The other keys of the player work here too, such as those for the volume and the next song.
+- It draws smaller pictures while your computer is too slow for large ones.
 
 ### The settings
 
@@ -353,7 +373,7 @@ ytmusicfs service {install,uninstall,start,stop,restart,status}
 
 ## Features
 
-- **Classic player.** Plays from YouTube Music with an equalizer, a playlist, a spectrum and Winamp skins.
+- **Classic player.** Plays from YouTube Music with an equalizer, a playlist, a spectrum, MilkDrop and Winamp skins.
 - **Filesystem interface.** Access your YouTube Music library through a standard filesystem.
 - **Traditional player support.** Play songs with any audio player that can read files.
 - **Complete library access.** Browse playlists, liked songs, and albums.
@@ -416,6 +436,7 @@ cargo fmt --all
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked                           # the command
 cargo test --locked --package ytmusicfs-gui   # the player; needs Xvfb, xdotool and PulseAudio
+cargo test --locked --package milkdrop
 ```
 
 Or run the checks in a container, which needs only `podman` and `/dev/fuse`:
@@ -430,6 +451,8 @@ scripts/check-container.sh check    # lint and coverage
 - **`src/`** has one file per part, and each has its tests at its end. Many of them mount a real filesystem.
 - **`gui/`** is the player and its settings. It runs the command for everything, and has no other way to the library.
 - **`gui/src/player/`** has the windows, **`gui/src/skin/`** reads skins, and **`gui/src/sound/`** decodes and plays songs.
+- **`gui/src/visual/`** is the window with MilkDrop, and **`gui/assets/milkdrop/`** has its presets.
+- **`milkdrop/`** draws the presets with projectM, which is in `third_party/projectm/`. This is the only package with unsafe code. `CMakeLists.txt` has our changes to projectM.
 - **`gui/tests/window.rs`** uses the real windows on a virtual screen, and records what they play.
 - **`gui/tests/pictures/`** has pictures of the windows. After a change on purpose, `UPDATE_PICTURES=1 cargo test --package ytmusicfs-gui --lib draw` writes them again.
 - **`scripts/default-skin.py`** draws the skin that comes with the player.
@@ -453,3 +476,9 @@ CI does that for every pull request, for both kinds of processor, and `scripts/t
 To release, set the version in `Cargo.toml`, `gui/Cargo.toml` and the metainfo file in `packaging/`, merge, and push a tag such as `v0.2.0`.
 
 </details>
+
+## Credits
+
+- [projectM](https://github.com/projectM-visualizer/projectm) (LGPL 2.1 or later) draws MilkDrop, which [Ryan Geiss](https://www.geisswerks.com/milkdrop/) made for Winamp.
+- The presets and their textures belong to their authors. The name of a preset usually says who they are. They come from the packs of projectM and state no license.
+- [All licenses of MilkDrop and what it uses](milkdrop/LICENSES.txt).

@@ -111,12 +111,25 @@ pub fn around(
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests {
+pub mod tests {
     use super::*;
     use gpui::{
         Context, Modifiers, MouseMoveEvent, Render, TestAppContext, VisualTestContext,
         WindowAppearance, point, size,
     };
+
+    /// Gives a window its own frame, and the keyboard to the button there.
+    pub fn focus_the_frame(cx: &mut VisualTestContext) {
+        let window = cx.update(|window, _| window.window_handle());
+        let tiling = Tiling::default();
+        cx.simulate_window_decorations_change(window, Decorations::Client { tiling });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let close = cx.debug_bounds("Close").unwrap().center();
+        // The left one closes the window.
+        cx.simulate_mouse_down(close, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(close, MouseButton::Right, Modifiers::none());
+    }
 
     struct Body {
         presses: usize,

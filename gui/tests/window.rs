@@ -325,7 +325,7 @@ fn a_person_plays_music() {
     screen.point(14, 36, "click 1");
     screen.press("alt+m");
     // A menu leads to the settings.
-    let to_settings = "alt+f Down Down Down Down Down Down Down Down Down Return";
+    let to_settings = "alt+f Down Down Down Down Down Down Down Down Down Down Return";
     user.open_settings(&screen, to_settings);
     screen.press("ctrl+w");
     screen.focus("YTMusicFS");
@@ -336,6 +336,25 @@ fn a_person_plays_music() {
     // One click on a title only moves the window.
     let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
     assert_eq!(saved["shades"], serde_json::json!([false, false, false]));
+
+    // MilkDrop opens and closes with the same keys, and it has the keys of the player.
+    let mut window = user.open_and_wait(&screen);
+    screen.press("ctrl+shift+k");
+    screen.focus("MilkDrop");
+    screen.press("space F11");
+    settle();
+    screen.press("ctrl+shift+k");
+    screen.focus("YTMusicFS");
+    screen.press("ctrl+shift+k");
+    screen.focus("MilkDrop");
+    // A preset that loads keeps the graphics busy.
+    screen.press("h");
+    screen.press("ctrl+q");
+    assert_eq!(window.wait().unwrap().code(), Some(0));
+    let left = fs::read_dir(user.home.path()).unwrap();
+    let left = left.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    let left: Vec<_> = left.filter(|name| name.starts_with(".tmp")).collect();
+    assert_eq!(left, [""; 0]);
 
     // The other window can end the program too.
     let mut window = user.open_and_wait(&screen);

@@ -40,7 +40,7 @@ jobs:
           scan=true
           if [[ -n $PR ]]; then
             files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename')
-            grep -E '^((gui/)?src/.*|build)\.rs$|^(gui/)?Cargo\.(toml|lock)$|^rust-toolchain\.toml$|^\.github/(workflows|actions)/|(^|/)action\.ya?ml$' <<<"$files" || scan=false
+            grep -E '^((gui/|milkdrop/)?src/.*|(milkdrop/)?build)\.rs$|^(gui/|milkdrop/)?Cargo\.(toml|lock)$|^rust-toolchain\.toml$|^\.github/(workflows|actions)/|(^|/)action\.ya?ml$' <<<"$files" || scan=false
           fi
           echo "scan=$scan" >> "$GITHUB_OUTPUT"
 
@@ -62,6 +62,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # It asks the build scripts what they make.
+          submodules: recursive
       - name: Set up CodeQL
         uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:

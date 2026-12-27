@@ -944,7 +944,7 @@ pub(super) fn act_in(pane: Pane, name: &str) -> Option<Act> {
 }
 
 /// The keys of Winamp.
-pub(super) fn act(name: &str, active: Pane) -> Option<Act> {
+pub fn act(name: &str, active: Pane) -> Option<Act> {
     Some(match name {
         "z" | "4" => Act::Previous,
         "x" | "5" => Act::Play,
@@ -967,6 +967,7 @@ pub(super) fn act(name: &str, active: Pane) -> Option<Act> {
         "ctrl-d" => Act::DoubleSize,
         "ctrl-w" => Act::Shade(active),
         "ctrl-t" => Act::CountDown,
+        "ctrl-shift-k" => Act::Milkdrop,
         "ctrl-p" => Act::Preferences,
         "ctrl-f1" => Act::About,
         "ctrl-v" => Act::Paste,

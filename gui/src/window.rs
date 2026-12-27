@@ -21,6 +21,8 @@ use crate::player::{Places, Player, Services};
 use crate::sound::deck::Deck;
 use crate::sound::music::Music;
 use crate::sound::output;
+use crate::visual::show;
+use crate::visual::view::{self, Visual};
 
 /// The name of the desktop file, which gives the window its icon.
 pub const APP_ID: &str = "io.github.astrovm.YTMusicFS";
@@ -91,6 +93,12 @@ const FINDER: Size<Pixels> = Size {
     height: px(640.),
 };
 
+/// The size of the window with MilkDrop.
+const VISUAL: Size<Pixels> = Size {
+    width: px(800.),
+    height: px(600.),
+};
+
 /// Opens the window that finds music.
 pub fn open_finder(
     page: Page,
@@ -102,6 +110,19 @@ pub fn open_finder(
     let player = player.clone();
     cx.open_window(options, move |window, cx| {
         cx.new(|cx| Finder::new(page, music, player, window, cx))
+    })
+}
+
+/// Opens the window with MilkDrop.
+pub fn open_visual(
+    player: Entity<Player>,
+    main: WindowHandle<Player>,
+    services: Services,
+    cx: &mut App,
+) -> Task<anyhow::Result<WindowHandle<Visual>>> {
+    let options = options(view::NAME, VISUAL, Bounds::maximized(None, cx));
+    cx.open_window(options, move |window, cx| {
+        cx.new(|cx| Visual::new(player, main, &services, window, cx))
     })
 }
 
@@ -141,6 +162,7 @@ pub fn run(backend: Backend, only_once: bool) -> ExitCode {
         music,
         deck: Arc::clone(&deck),
         places: Places::new(|name| std::env::var_os(name).map(PathBuf::from)),
+        artist: Arc::new(show::start),
     };
     let sound = Arc::clone(&deck);
     let sound = std::thread::spawn(move || output::play(&sound));
@@ -151,6 +173,11 @@ pub fn run(backend: Backend, only_once: bool) -> ExitCode {
         // GPUI panics when there is no display at the start.
         .with_windowing(WindowingRequest::Headless)
         .run(move |cx| {
+            cx.on_app_quit(|_| {
+                show::end();
+                std::future::ready(())
+            })
+            .detach();
             cx.spawn(async move |cx| {
                 match open(cx, services).await {
                     Ok(window) if only_once => match wait_until_ready(cx, window).await {
@@ -177,8 +204,8 @@ pub fn run(backend: Backend, only_once: bool) -> ExitCode {
     }
 }
 
-/// Waits until the command answers and the player is on the screen. The one who started this
-/// decides how long that may take.
+/// Waits until the command answers, MilkDrop starts and the player is on the screen. The one who
+/// started this decides how long that may take.
 async fn wait_until_ready(cx: &mut AsyncApp, window: WindowHandle<Player>) -> Result<(), String> {
     let closed = |_| "The player was closed".to_owned();
     let report = window.read_with(cx, |player, cx| player.check(cx));
@@ -294,6 +321,14 @@ mod tests {
         cx.executor().advance_clock(FRAME);
         cx.run_until_parked();
         assert_eq!(ready.now_or_never(), Some(Ok(())));
+
+        *stage.easel.trouble.lock().unwrap() = Some("No graphics");
+        let ready = wait();
+        cx.run_until_parked();
+        assert_eq!(
+            ready.now_or_never(),
+            Some(Err("MilkDrop does not start: No graphics".into()))
+        );
 
         stage
             .fake

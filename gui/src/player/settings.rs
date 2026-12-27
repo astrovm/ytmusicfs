@@ -1,6 +1,6 @@
 //! What the player remembers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -42,6 +42,15 @@ pub enum WaveStyle {
 pub const MOST_COLUMNS: i32 = 40;
 pub const MOST_ROWS: i32 = 60;
 
+/// How many seconds each preset of MilkDrop can stay, or forever.
+pub const STAYS: [(Option<u16>, &str); 5] = [
+    (Some(10), "Each for 10 seconds"),
+    (Some(30), "Each for 30 seconds"),
+    (Some(60), "Each for 1 minute"),
+    (Some(300), "Each for 5 minutes"),
+    (None, "Each until I change it"),
+];
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -73,6 +82,10 @@ pub struct Settings {
     pub wave: WaveStyle,
     pub has_thin_bars: bool,
     pub has_peaks: bool,
+    /// One of [`STAYS`].
+    pub stay: Option<u16>,
+    /// The names of presets of MilkDrop that do not come again.
+    pub hidden_presets: BTreeSet<String>,
     pub skin: Option<PathBuf>,
     pub songs: Vec<Song>,
     /// The row of the current song.
@@ -103,6 +116,8 @@ impl Default for Settings {
             wave: WaveStyle::default(),
             has_thin_bars: false,
             has_peaks: true,
+            stay: Some(30),
+            hidden_presets: BTreeSet::new(),
             skin: None,
             songs: Vec::new(),
             current: None,
@@ -120,6 +135,9 @@ impl Settings {
         settings.balance = settings.balance.clamp(-100, 100);
         settings.columns = settings.columns.clamp(0, MOST_COLUMNS);
         settings.rows = settings.rows.clamp(0, MOST_ROWS);
+        if STAYS.iter().all(|(stay, _)| *stay != settings.stay) {
+            settings.stay = Self::default().stay;
+        }
         let presets = settings.presets.values_mut();
         let presets = presets.chain(settings.songs_presets.values_mut());
         for sliders in presets.chain([&mut settings.sliders]) {
@@ -164,6 +182,8 @@ mod tests {
             skin: Some("/skins/one.wsz".into()),
             songs: vec![Song::default()],
             current: Some(0),
+            stay: None,
+            hidden_presets: BTreeSet::from(["Ana - Blue".into()]),
             ..Settings::default()
         };
         settings.presets.insert("Mine".into(), Sliders::default());
@@ -197,12 +217,14 @@ mod tests {
         let far = r#"{"preamp": 99, "bands": [-99, 0, 0, 0, 0, 0, 0, 0, 0, 0]}"#;
         let text = format!(
             r#"{{"volume": 101, "balance": -101, "columns": -1, "rows": 999, "sliders": {far},
-                "presets": {{"a": {far}}}, "songs_presets": {{"b": {far}}}, "unknown": 1}}"#
+                "presets": {{"a": {far}}}, "songs_presets": {{"b": {far}}}, "stay": 31,
+                "unknown": 1}}"#
         );
         std::fs::write(&path, text).unwrap();
         let settings = Settings::load(&path);
         assert_eq!((settings.volume, settings.balance), (100, -100));
         assert_eq!((settings.columns, settings.rows), (0, MOST_ROWS));
+        assert_eq!(settings.stay, Some(30));
         for sliders in [
             settings.sliders,
             settings.presets["a"],
