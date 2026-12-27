@@ -366,6 +366,10 @@ fn the_panel_has_a_menu(cx: &TestAppContext) {
             Some(Menu::Milkdrop)
         );
     };
+    open(&mut stage);
+    // The first group has a name, and nothing above it.
+    assert_eq!(super::lines(&stage), [3, 8]);
+    stage.keys("escape");
     let pick = |stage: &mut Stage, name| {
         open(stage);
         stage.pick(name);

@@ -2046,6 +2046,23 @@ fn menus_have_a_way_back(cx: &TestAppContext) {
     assert_eq!((open(&stage), stage.others().len()), (None, 0));
 }
 
+/// The rows of the open menu that have a line above them.
+fn lines(stage: &Stage) -> Vec<usize> {
+    let menu = stage.other();
+    let has_line = |row: &usize| menu.debug_bounds(format!("line {row}").leak()).is_some();
+    (0..20).filter(has_line).collect()
+}
+
+#[gpui::test]
+fn lines_are_between_the_groups_of_a_menu(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    stage.keys("alt-f");
+    assert_eq!(lines(&stage), [3, 6, 11]);
+    // The way back is a group too.
+    stage.pick("Options");
+    assert_eq!(lines(&stage)[0], 1);
+}
+
 #[gpui::test]
 fn the_player_has_many_sizes(cx: &TestAppContext) {
     let mut stage = Stage::new(&settings("a"), cx);

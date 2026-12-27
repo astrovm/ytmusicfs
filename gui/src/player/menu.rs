@@ -689,8 +689,11 @@ impl Render for View {
                 });
             let line = item.above.map(|title| {
                 let line = div().border_t_1().border_color(theme.border);
+                let line = line.debug_selector(|| format!("line {index}"));
+                // The first group has nothing to be separated from.
+                let line = (index > 0).then_some(line);
                 let space = div().h(px(item.height() - ROW)).pt_1();
-                space.child(line).when(!title.is_empty(), |line| {
+                space.children(line).when(!title.is_empty(), |line| {
                     let title = div().px_3().pt_2().text_xs().truncate().child(title);
                     line.child(title.text_color(theme.muted))
                 })
