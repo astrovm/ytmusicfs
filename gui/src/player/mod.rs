@@ -33,7 +33,7 @@ use crate::sound::spectrum::{self, Bar, Spectrum};
 use crate::visual::film::{Film, Seen};
 use crate::visual::show::{Start, Step};
 use crate::visual::view::Visual;
-use crate::window::{finder_size, open_finder};
+use crate::window::open_finder;
 use controls::{Act, Control, Key, Menu, PANES, Page, Pane, is_shown};
 use list::List;
 use menu::{Found, Known};
@@ -1104,10 +1104,7 @@ impl Player {
     fn find(&mut self, page: Page, cx: &mut Context<Self>) {
         let is_open = self.finder.window.is_some_and(|finder| {
             let shown = finder.update(cx, |finder, window, cx| {
-                if finder.page().is_question() != page.is_question() {
-                    window.resize(finder_size(page));
-                }
-                finder.show(page, window, cx);
+                finder.turn_to(page, window, cx);
                 window.activate_window();
             });
             shown.is_ok()

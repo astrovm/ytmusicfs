@@ -44,6 +44,15 @@ impl TextSize {
     }
 }
 
+/// How many times larger a text is than another one.
+impl std::ops::Div for TextSize {
+    type Output = f32;
+
+    fn div(self, other: Self) -> f32 {
+        self.0 / other.0
+    }
+}
+
 /// Asks the control that has the keyboard where it is.
 #[derive(Clone, Debug, Default, PartialEq, gpui::Action)]
 #[action(namespace = ytmusicfs, no_json)]

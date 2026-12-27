@@ -16,6 +16,7 @@ use crate::theme::Theme;
 use crate::widgets::{
     Press, SPACE, TextSize, announced, button, choice, row, settings_button, text,
 };
+use crate::window::finder_size;
 
 /// The title of the window.
 pub const NAME: &str = "YTMusicFS music";
@@ -79,8 +80,24 @@ impl Finder {
         finder
     }
 
-    pub const fn page(&self) -> Page {
-        self.page
+    /// Goes to a page that someone wants from outside. The window gets the size for it.
+    pub fn turn_to(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        let was_question = self.page.is_question();
+        self.show(page, window, cx);
+        if page.is_question() != was_question {
+            self.fit(window);
+        }
+    }
+
+    /// Gives the window the size for this page.
+    fn fit(&self, window: &mut Window) {
+        let text = if self.page.is_question() {
+            // Nothing in it scrolls, so it grows with its text.
+            self.text_size / TextSize::USUAL
+        } else {
+            1.
+        };
+        window.resize(finder_size(self.page).map(|side| side * text));
     }
 
     /// Goes to a page.
@@ -321,8 +338,11 @@ impl Finder {
         lines.collect()
     }
 
-    fn resize_text(&mut self, size: TextSize, cx: &mut Context<Self>) {
+    fn resize_text(&mut self, size: TextSize, window: &mut Window, cx: &mut Context<Self>) {
         self.text_size = size;
+        if self.page.is_question() {
+            self.fit(window);
+        }
         cx.notify();
     }
 
@@ -436,6 +456,7 @@ impl Render for Finder {
             let color = if failed { theme.bad } else { theme.muted };
             let id = div()
                 .id("message")
+                .debug_selector(|| "message".into())
                 .role(Role::Status)
                 .aria_label(words.clone());
             let line = announced(id, Live::Polite).text_color(color);
@@ -520,10 +541,10 @@ impl Render for Finder {
                     "escape" | "ctrl-w" => window.remove_window(),
                     "ctrl-q" => cx.quit(),
                     "ctrl-=" | "ctrl-+" | "ctrl-shift-=" | "ctrl-shift-+" => {
-                        this.resize_text(this.text_size.larger(), cx);
+                        this.resize_text(this.text_size.larger(), window, cx);
                     }
-                    "ctrl--" => this.resize_text(this.text_size.smaller(), cx),
-                    "ctrl-0" => this.resize_text(TextSize::USUAL, cx),
+                    "ctrl--" => this.resize_text(this.text_size.smaller(), window, cx),
+                    "ctrl-0" => this.resize_text(TextSize::USUAL, window, cx),
                     "shift-tab" => window.focus_prev(cx),
                     "tab" => window.focus_next(cx),
                     _ => {}
@@ -541,7 +562,7 @@ mod tests {
     use crate::player::controls::Act;
     use crate::player::tests::{Stage, nodes, settings};
     use crate::sound::deck::State;
-    use gpui::{KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext};
+    use gpui::{KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext, size};
     use serde_json::{Value, json};
     use ytmusicfs::system::FILES_AND_FOLDERS;
 
@@ -745,6 +766,41 @@ mod tests {
         for name in ["Search", "Library", "Playlist"] {
             let place = desk.cx.debug_bounds(name).unwrap();
             assert!(place.right() <= window.width, "{name}: {place:?}");
+        }
+        assert_eq!(window, size(px(640.), px(640.)));
+    }
+
+    #[gpui::test]
+    fn a_small_window_grows_with_its_text(cx: &TestAppContext) {
+        let mut desk = Desk::new(Page::Time, "tone", cx);
+        let fit = |desk: &mut Desk| {
+            let wanted = desk.cx.update(|window, _| window.bounds().size);
+            desk.cx.simulate_resize(wanted);
+            wanted
+        };
+        desk.keys("ctrl-=");
+        assert_eq!(fit(&mut desk), size(px(540.), px(180.)));
+        for _ in 0..20 {
+            desk.keys("ctrl-=");
+        }
+        desk.cx.simulate_input("a");
+        desk.keys("enter");
+        assert!(desk.message().is_some());
+        let whole = fit(&mut desk);
+        assert_eq!(whole, size(px(960.), px(320.)));
+        for name in ["Go", "message"] {
+            let place = desk.cx.debug_bounds(name).unwrap();
+            let is_inside = place.right() <= whole.width && place.bottom() <= whole.height;
+            assert!(is_inside, "{name}: {place:?}");
+        }
+        // A page with a list scrolls, and the other question needs the same.
+        for (page, expected) in [
+            (Page::Search, 640.),
+            (Page::Preset, 320.),
+            (Page::Time, 320.),
+        ] {
+            desk.stage.perform(Act::Find(page));
+            assert_eq!(fit(&mut desk).height, px(expected));
         }
     }
 
