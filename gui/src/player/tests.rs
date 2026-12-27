@@ -2276,13 +2276,11 @@ fn a_first_menu_has_no_way_back(cx: &TestAppContext) {
     stage.update(|player, window, cx| player.pick(Act::Back, window, cx));
     assert_eq!(stage.others().len(), 0);
     // The menu bar of a Mac shows what a menu has, which has no way back either.
-    let (names, back) = stage.update(|player, _, cx| {
-        let items = player.menu_items(Menu::Song, cx);
-        let is_back = |item: &menu::Item| item.act == Act::Back;
-        (items.len(), items.iter().any(is_back))
-    });
-    assert!(names > 1);
-    assert!(!back);
+    for menu in [Menu::Song, Menu::Milkdrop] {
+        let items = stage.update(|player, _, cx| player.menu_items(menu, cx));
+        assert!(items.len() > 1);
+        assert!(!items.iter().any(|item| item.act == Act::Back));
+    }
 }
 
 #[gpui::test]
