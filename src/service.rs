@@ -65,6 +65,11 @@ pub fn report(host: &Host) -> Value {
 /// Makes the mount start at every login from now on.
 pub fn install(host: &Host, terminal: &mut Terminal) -> Result<u8> {
     let file = file(host);
+    // Here macOS shows an app that was never moved after its download, until the next start.
+    if host.program.iter().any(|name| name == "AppTranslocation") {
+        terminal.complain("Move YTMusicFS to the Applications folder first.")?;
+        return Ok(1);
+    }
     let (program, path) = (host.program.to_string_lossy(), host.path.to_string_lossy());
     let text = match host.platform {
         Platform::Linux => unit(&program, &path),
@@ -203,38 +208,28 @@ fn launchctl(host: &Host, action: Action, terminal: &mut Terminal) -> Result<u8>
         let output = output.ok().filter(|output| output.status.success())?;
         Some(String::from_utf8_lossy(&output.stdout).into_owned())
     };
-    let state_now = state();
-    let mut command = Command::new(&program);
-    let name = match (action, &state_now) {
-        (Action::Status, Some(text)) if text.contains("state = running") => {
-            terminal.print("The service runs.")?;
-            return Ok(0);
-        }
-        (Action::Status, _) => {
-            terminal.print("The service does not run.")?;
-            return Ok(1);
-        }
-        (Action::Stop, None) => {
-            terminal.print("The service does not run.")?;
-            return Ok(0);
-        }
-        (Action::Stop, Some(_)) => {
-            command.args(["bootout", &agent]);
-            "bootout"
-        }
-        (_, None) => {
-            command.args(["bootstrap", &domain]).arg(file(host));
-            "bootstrap"
-        }
-        (_, Some(_)) => {
-            command.arg("kickstart");
-            command.args((action == Action::Restart).then_some("-k"));
-            command.arg(&agent);
-            "kickstart"
-        }
+    let now = state();
+    let runs = now
+        .as_ref()
+        .is_some_and(|text| text.contains("state = running"));
+    let is_done = match action {
+        Action::Start => runs,
+        Action::Stop => now.is_none(),
+        Action::Restart => false,
+        Action::Status => true,
     };
-    let code = say(&mut command, &format!("launchctl {name}"), terminal)?;
-    if action == Action::Stop && code == 0 {
+    if is_done {
+        let text = if runs { "runs" } else { "does not run" };
+        terminal.print(format!("The service {text}."))?;
+        return Ok(u8::from(action == Action::Status && !runs));
+    }
+    if now.is_some() {
+        let mut command = Command::new(&program);
+        command.args(["bootout", &agent]);
+        let code = say(&mut command, "launchctl bootout", terminal)?;
+        if code != 0 {
+            return Ok(code);
+        }
         // It only asks the mount to end.
         for _ in 0..LOOKS {
             if state().is_none() {
@@ -243,7 +238,13 @@ fn launchctl(host: &Host, action: Action, terminal: &mut Terminal) -> Result<u8>
             std::thread::sleep(LOOK);
         }
     }
-    Ok(code)
+    if action == Action::Stop {
+        return Ok(0);
+    }
+    // Only this reads the file again, which can be new.
+    let mut command = Command::new(&program);
+    command.args(["bootstrap", &domain]).arg(file(host));
+    say(&mut command, "launchctl bootstrap", terminal)
 }
 
 /// The program that our agent starts.

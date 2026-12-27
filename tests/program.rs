@@ -15,6 +15,7 @@ use nix::unistd::Pid;
 use serde_json::json;
 use tempfile::TempDir;
 use ytmusicfs::store::Store;
+use ytmusicfs::system::{Platform, active_mounts};
 
 const ORIGIN: &str = "YTMUSICFS_TEST_ORIGIN";
 
@@ -22,7 +23,7 @@ fn main() -> ExitCode {
     if let Ok(origin) = std::env::var(ORIGIN) {
         return ytmusicfs::cli::main(&origin, &origin);
     }
-    let tests: [(&str, fn()); 11] = [
+    let tests: [(&str, fn()); 12] = [
         ("the_installed_program_works", the_installed_program_works),
         ("a_background_mount", a_background_mount),
         ("a_mount_that_fails", a_mount_that_fails),
@@ -36,6 +37,7 @@ fn main() -> ExitCode {
             a_mount_outlives_its_first_reader,
         ),
         ("a_signal_unmounts", a_signal_unmounts),
+        ("a_mount_after_a_crash", a_mount_after_a_crash),
         ("an_ignored_signal", an_ignored_signal),
         ("a_signal_while_repair_asks", a_signal_while_repair_asks),
         ("a_signal_before_the_mount", a_signal_before_the_mount),
@@ -341,6 +343,46 @@ fn a_signal_unmounts() {
         assert_eq!(user.cookie_folders(), 0);
         assert_eq!(user.log().contains("Mounting at"), writes_log);
     }
+}
+
+/// launchd starts a mount that crashed again, while the old one is still in the mount table.
+fn a_mount_after_a_crash() {
+    let user = User::new();
+    let is_mac = Platform::HERE == Platform::Mac;
+    // Looking into the folder would wait for the program that is gone.
+    let is_mounted =
+        || !active_mounts(Platform::HERE, Path::new(Platform::HERE.mounts())).is_empty();
+    let end = |pid: u32| kill(Pid::from_raw(pid.cast_signed()), Signal::SIGKILL).unwrap();
+    let start = || {
+        let mut command = user.command(&["mount", "-f", "-m", "music", "-b", "brave"]);
+        command.stdout(Stdio::null()).spawn().unwrap()
+    };
+    let mut child = start();
+    eventually("the mount", || user.is_mounted());
+    end(child.id());
+    child.wait().unwrap();
+    if !is_mac {
+        // Nothing unmounts it there.
+        user.succeed(&["unmount"]);
+    }
+    let mut child = start();
+    let track = user.path("music/playlists/Mix/Artist - One.m4a");
+    eventually("the next mount", || {
+        fs::read(&track).is_ok_and(|bytes| bytes == audio(700_000, 1))
+    });
+    if is_mac {
+        // The part of the program that unmounts when the rest is gone.
+        let pid = child.id().to_string();
+        let parts = Command::new("/usr/bin/pgrep").args(["-P", &pid]).output();
+        let parts = String::from_utf8(parts.unwrap().stdout).unwrap();
+        assert_eq!(parts.lines().count(), 1, "{parts}");
+        end(parts.trim().parse().unwrap());
+    }
+    end(child.id());
+    child.wait().unwrap();
+    assert!(is_mounted());
+    user.succeed(&["unmount", "-m", "music"]);
+    assert!(!is_mounted());
 }
 
 /// For example `ytmusicfs mount | head -1`.

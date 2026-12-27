@@ -6,9 +6,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use fuser::{Config, MountOption, Session, SessionUnmounter};
+use fuser::{BackgroundSession, Config, MountOption, Session, SessionUnmounter};
 use log::info;
 use nix::unistd::{dup2_stderr, dup2_stdin, dup2_stdout, setsid};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -22,6 +22,8 @@ use crate::util::lock;
 /// The kernel keeps a mount alive for files that are still open. After a signal, their users
 /// get this long to close them.
 const GRACE: Duration = Duration::from_secs(2);
+/// How long to wait for a folder that is busy.
+const BUSY_TIME: Duration = Duration::from_secs(5);
 
 struct Mount {
     unmounter: SessionUnmounter,
@@ -67,6 +69,25 @@ impl SignalWatch {
         Ok(watch)
     }
 
+    fn mount(
+        &self,
+        core: &Arc<Core>,
+        mount_point: &Path,
+        ended: &Sender<io::Result<()>>,
+    ) -> io::Result<BackgroundSession> {
+        // A signal that arrives now waits until there is something to unmount.
+        let mut mount = lock(&self.mount);
+        let filesystem = Fuse::new(Arc::clone(core), Platform::HERE);
+        let mut session = Session::new(filesystem, mount_point, &config())?;
+        *mount = Some(Mount {
+            unmounter: session.unmount_callable(),
+            ended: ended.clone(),
+        });
+        drop(mount);
+        // A Mac needs answers from the session before the folder is there. This waits for it.
+        session.spawn()
+    }
+
     /// Mounts, calls `ready`, and serves requests until the mount ends.
     pub fn serve(
         &self,
@@ -75,19 +96,7 @@ impl SignalWatch {
         ready: impl FnOnce(),
     ) -> io::Result<()> {
         let (ended, end) = mpsc::channel();
-        let session = {
-            // A signal that arrives now waits until there is something to unmount.
-            let mut mount = lock(&self.mount);
-            let filesystem = Fuse::new(Arc::clone(core), Platform::HERE);
-            let mut session = Session::new(filesystem, mount_point, &config())?;
-            *mount = Some(Mount {
-                unmounter: session.unmount_callable(),
-                ended: ended.clone(),
-            });
-            session
-        };
-        // A Mac needs answers from the session before the folder is there. This waits for it.
-        let session = session.spawn()?;
+        let session = when_free(BUSY_TIME, || self.mount(core, mount_point, &ended))?;
         std::thread::Builder::new()
             .name("fuse".into())
             .spawn(move || {
@@ -120,6 +129,24 @@ pub fn config() -> Config {
         MountOption::CUSTOM("actimeo=0".into()),
     ]);
     config
+}
+
+/// Mounts, and tries again for a while as long as the folder is busy. On a Mac it can be, right
+/// after the last mount there has ended.
+fn when_free<T>(patience: Duration, mut mount: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let start = Instant::now();
+    loop {
+        match mount() {
+            // `mount_nfs` ends with the number of the error.
+            Err(error)
+                if error.to_string().contains("(exit status: 16)")
+                    && start.elapsed() < patience =>
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
 }
 
 /// A Mac keeps a mount that someone uses, and unmounts it by force when this program ends.
@@ -234,7 +261,7 @@ pub mod tests {
             let program = system::unmount_program(Platform::HERE, &path).unwrap();
             // A program that another test is starting can hold it for a moment.
             fake_youtube::eventually("the unmount", || {
-                system::unmount(Platform::HERE, &program, self.folder.path()).is_ok()
+                system::unmount(Platform::HERE, &program, self.folder.path(), false).is_ok()
             });
             self.server.take().unwrap().join().unwrap().unwrap();
         }
@@ -252,6 +279,29 @@ pub mod tests {
         assert_eq!(std::fs::read_dir(&path).unwrap().count(), 4);
         drop(mounted);
         assert!(!is_active());
+    }
+
+    #[test]
+    fn a_busy_folder_gets_some_time() {
+        let failed = |code: i32| {
+            let text = format!("mount_nfs failed (exit status: {code}): it cannot");
+            Err(io::Error::other(text))
+        };
+        let try_all = |patience, results: Vec<io::Result<i32>>| {
+            let mut results = results.into_iter();
+            let result = when_free(patience, || results.next().unwrap());
+            (result.map_err(|error| error.to_string()), results.count())
+        };
+        let long = Duration::from_secs(60);
+        let results = || vec![failed(16), failed(16), Ok(1), Ok(2)];
+        assert_eq!(try_all(long, results()), (Ok(1), 1));
+        let (result, left) = try_all(Duration::ZERO, results());
+        assert!(result.unwrap_err().ends_with("16): it cannot"));
+        assert_eq!(left, 3);
+        // Waiting does not help here.
+        let (result, left) = try_all(long, vec![failed(1), Ok(1)]);
+        assert!(result.is_err());
+        assert_eq!(left, 1);
     }
 
     #[test]

@@ -14,7 +14,7 @@ if [[ $(uname -s) == Darwin ]]; then
     export TMPDIR
     ulimit -n 8192
     others=$(grep -rL 'target_os = "macos"' --include '*.rs' src gui/src | grep -v '_mac\.rs$')
-    ignored+="|/($(paste -sd '|' - <<<"$others"))$"
+    ignored+="|^$PWD/($(paste -sd '|' - <<<"$others"))$"
 fi
 # Without their names, the report leaves out every package except the main one.
 only_program=("${packages[@]/#/--package=}" --branch --ignore-filename-regex "$ignored")

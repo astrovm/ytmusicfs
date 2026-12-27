@@ -193,9 +193,18 @@ pub fn fuse_install_command(os_release: &str) -> Option<&'static str> {
     })
 }
 
-/// Unmounts with what [`unmount_program`] found.
-pub fn unmount(platform: Platform, program: &Path, mount_point: &Path) -> Result<()> {
-    let option = (platform == Platform::Linux).then_some("-u");
+/// Unmounts with what [`unmount_program`] found. macOS asks the program of the mount first, and
+/// waits for minutes when it `is_dead`.
+pub fn unmount(
+    platform: Platform,
+    program: &Path,
+    mount_point: &Path,
+    is_dead: bool,
+) -> Result<()> {
+    let option = match platform {
+        Platform::Linux => Some("-u"),
+        Platform::Mac => is_dead.then_some("-f"),
+    };
     run(Command::new(program).args(option).arg(mount_point))
 }
 
@@ -426,7 +435,7 @@ mod tests {
         let youtube = fake_youtube::YouTube::new();
         youtube.add_program("fusermount3");
         let program = unmount_program(Platform::Linux, youtube.programs().as_os_str()).unwrap();
-        let unmount = || unmount(Platform::Linux, &program, Path::new("/my music"));
+        let unmount = || unmount(Platform::Linux, &program, Path::new("/my music"), true);
         unmount().unwrap();
         assert_eq!(youtube.calls(), ["fusermount3 -u /my music"]);
         youtube.fail_program("fusermount3", "busy");

@@ -236,7 +236,10 @@ mod tests {
         assert_eq!(options.window_min_size, None);
         let bounds = options.window_bounds.unwrap().get_bounds();
         assert_eq!(bounds.size, size(px(275.), px(406.)));
-        assert_eq!(options.titlebar.unwrap().title.unwrap(), "YTMusicFS");
+        // A Mac draws one in the window, unless it is asked not to.
+        let titlebar = options.titlebar.unwrap();
+        assert!(titlebar.appears_transparent);
+        assert_eq!(titlebar.title.unwrap(), "YTMusicFS");
     }
 
     /// The command looks only at its start which browser to use.

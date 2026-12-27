@@ -6,10 +6,13 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use log::{error, info};
+use nix::sys::signal::kill;
+use nix::unistd::Pid;
 use serde_json::{Value, json};
 
 use crate::config::{self, BROWSER, Config, MOUNT_POINT};
@@ -23,9 +26,10 @@ use crate::{audio, browsers, logging, player, skins, store, system};
 
 const JS_RUNTIMES: [&str; 4] = ["node", "bun", "deno", "qjs"];
 const MOUNT_HINT: &str = "ytmusicfs mount --mount-point ~/Music/ytmusic --browser brave";
-/// Exists while the service starts at login, inside the home folder.
 /// A background mount prints this once it works. The command that started it then ends.
 const READY: &str = "ytmusicfs: ready";
+/// Between looking whether an old mount is gone.
+const MOUNT_POLL: Duration = Duration::from_millis(100);
 
 /// The computer a command runs on. Tests use a pretend one.
 #[derive(Clone, Debug)]
@@ -420,6 +424,22 @@ impl Host {
         self.active_mounts().into_iter().next()
     }
 
+    /// The mount that a new one would meet. On a Mac, a folder goes away a moment after its
+    /// program, and launchd can start the next one before that.
+    fn lasting_mount(&self, config: &Config) -> Option<PathBuf> {
+        let start = Instant::now();
+        loop {
+            let active = self.active_mount()?;
+            if self.platform == Platform::Linux
+                || is_served(config) == Some(true)
+                || start.elapsed() > self.timing.shutdown
+            {
+                return Some(active);
+            }
+            std::thread::sleep(MOUNT_POLL);
+        }
+    }
+
     fn core(&self, config: &Config, browser: &str) -> Result<Arc<Core>> {
         let ytdlp = system::which("yt-dlp", &self.path)
             .context("Missing yt-dlp in PATH. Run: ytmusicfs setup")?;
@@ -432,6 +452,13 @@ impl Host {
             timing: self.timing.clone(),
         })
     }
+}
+
+/// Whether the program that mounted the library still runs, when it said which one it is.
+fn is_served(config: &Config) -> Option<bool> {
+    let number = config.load_mount().get("pid")?.as_i64()?;
+    let program = Pid::from_raw(number.try_into().ok()?);
+    Some(kill(program, None).is_ok())
 }
 
 /// Starts the mount as another process, shows what it prints, and ends once it works.
@@ -470,7 +497,7 @@ fn mount(
     let (Some(mount_point), Some(browser)) = (mount_point, browser) else {
         bail!("Missing mount settings. Run: {MOUNT_HINT}");
     };
-    if let Some(active) = host.active_mount() {
+    if let Some(active) = host.lasting_mount(config) {
         bail!(
             "YTMusicFS is already mounted at {}. Run: ytmusicfs unmount",
             active.display()
@@ -515,7 +542,14 @@ fn unmount(host: &Host, config: &Config, mount_point: Option<PathBuf>) -> Result
     let active = host.active_mounts();
     let forget = |path: &Path| config.clear_mount("mount_point", &json!(path.to_string_lossy()));
     let mount_point = match mount_point {
-        Some(path) => host.resolve(&path),
+        Some(path) => {
+            // Looking into a folder that nobody serves would wait for minutes on a Mac.
+            let parts = path.parent().zip(path.file_name());
+            let given = parts.map(|(folder, name)| host.resolve(folder).join(name));
+            given
+                .filter(|given| active.contains(given))
+                .unwrap_or_else(|| host.resolve(&path))
+        }
         None => {
             let saved = config::text(&config.load_mount(), "mount_point").map(PathBuf::from);
             let (saved, ended): (Vec<_>, Vec<_>) =
@@ -533,7 +567,8 @@ fn unmount(host: &Host, config: &Config, mount_point: Option<PathBuf>) -> Result
         Platform::Linux => "Missing fusermount or fusermount3 in PATH.",
         Platform::Mac => "Missing umount in PATH.",
     })?;
-    system::unmount(host.platform, &program, &mount_point).context("Unmount failed")?;
+    let is_dead = is_served(config) == Some(false);
+    system::unmount(host.platform, &program, &mount_point, is_dead).context("Unmount failed")?;
     forget(&mount_point);
     info!("Unmounted {}", mount_point.display());
     Ok(0)
@@ -917,7 +952,6 @@ mod tests {
     use crate::fs::tests::quick;
     use crate::tools::tests::sha256;
     use fake_youtube::{Answer, READ_ONLY, YouTube, playlist, search};
-    use std::time::Duration;
     use tempfile::TempDir;
 
     struct Computer {
@@ -2080,7 +2114,7 @@ case $1 in
     print)
         [ -f state ] || exit 113
         cat state
-        if [ -f ends ]; then mv state ended; fi
+        if [ -f ends ]; then rm state ends; fi
         ;;
     bootstrap) echo "state = running" >state ;;
     bootout) echo "state = SIGTERMed" >state; : >ends ;;
@@ -2134,24 +2168,18 @@ esac"#;
         let started = "launchctl bootstrap: ok\n";
         calls("service start", 0, started, &[&print, &bootstrap]);
         calls("service status", 0, "The service runs.\n", &[&print]);
-        let started = "launchctl kickstart: ok\n";
-        let kickstart = format!("kickstart {agent}");
-        calls("service start", 0, started, &[&print, &kickstart]);
-        let kickstart = format!("kickstart -k {agent}");
-        calls("service restart", 0, started, &[&print, &kickstart]);
-        // It waits for the end.
+        calls("service start", 0, "The service runs.\n", &[&print]);
+        // It waits for the end. Then macOS reads the file again.
         let bootout = format!("bootout {agent}");
+        let restarted = "launchctl bootout: ok\nlaunchctl bootstrap: ok\n";
+        let restart = [&print, &bootout, &print, &print, &bootstrap].map(String::as_str);
+        calls("service restart", 0, restarted, &restart);
         let stopped = "launchctl bootout: ok\n";
-        calls(
-            "service stop",
-            0,
-            stopped,
-            &[&print, &bootout, &print, &print],
-        );
-        std::fs::remove_file(folder.join("ends")).unwrap();
+        calls("service stop", 0, stopped, &restart[..4]);
         // The mount ended by itself.
         std::fs::write(folder.join("state"), "state = not running\n").unwrap();
         calls("service status", 1, nothing, &[&print]);
+        calls("service start", 0, restarted, &restart);
         std::fs::remove_file(folder.join("state")).unwrap();
         let started = "launchctl bootstrap: ok\n";
         calls("service restart", 0, started, &[&print, &bootstrap]);
@@ -2169,9 +2197,83 @@ esac"#;
         let script = "case $1 in bootout) echo 'not now' >&2; exit 5;; esac";
         let program = computer.youtube.programs().join("launchctl");
         fake_youtube::write_program(&program, script);
-        let (code, output, errors) = computer.run("service stop");
+        for action in ["stop", "restart"] {
+            let (code, output, errors) = computer.run(&format!("service {action}"));
+            assert_eq!((code, output.as_str()), (Ok(1), ""));
+            assert_eq!(errors, "launchctl bootout failed: not now\n");
+        }
+    }
+
+    /// macOS starts such an app from a folder that is gone after the next start of the Mac.
+    #[test]
+    fn a_mac_starts_nothing_from_a_folder_that_goes_away() {
+        let mut computer = Computer::mac("27.0");
+        computer.print("config set mount-point music");
+        computer.print("config set browser brave");
+        computer.host.program = "/private/var/AppTranslocation/1/d/YTMusicFS.app/ytmusicfs".into();
+        let (code, output, errors) = computer.run("service install");
         assert_eq!((code, output.as_str()), (Ok(1), ""));
-        assert_eq!(errors, "launchctl bootout failed: not now\n");
+        assert_eq!(errors, "Move YTMusicFS to the Applications folder first.\n");
+        assert!(!computer.path("Library").exists());
+    }
+
+    /// Saves a mount whose program has this number.
+    fn save_mount_of(computer: &Computer, folder: &str, pid: u32) {
+        let config = computer.config();
+        config.save_mount(&computer.path(folder), "brave").unwrap();
+        let file = computer.path(".cache/ytmusicfs/mount.json");
+        let text = std::fs::read_to_string(file).unwrap();
+        let pid = format!("\"pid\": {pid}");
+        let text = text.replace(&format!("\"pid\": {}", std::process::id()), &pid);
+        assert!(text.contains(&pid), "{text}");
+        computer.write(".cache/ytmusicfs/mount.json", &text);
+    }
+
+    /// Higher than any number that macOS and Linux give.
+    const NOBODY: u32 = 0x7fff_fff0;
+
+    #[test]
+    fn a_mac_waits_for_the_folder_of_a_program_that_ended() {
+        let mut computer = Computer::mac("27.0");
+        // Without yt-dlp, a mount ends right after it looked for others.
+        computer.host.path = OsString::new();
+        let music = computer.display("music");
+        let table = format!("</tmp/fuser-1/nfs>:/ytmusicfs on {music} (nfs, nodev)\n");
+        computer.set_mac_mounts(&table);
+        let line = "mount -f -m music -b brave";
+        let active = format!("YTMusicFS is already mounted at {music}. Run: ytmusicfs unmount");
+        // This test runs, so its mount stays.
+        save_mount_of(&computer, "music", std::process::id());
+        let start = Instant::now();
+        assert_eq!(computer.error(line), active);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        for is_saved in [true, false] {
+            if is_saved {
+                save_mount_of(&computer, "music", NOBODY);
+            } else {
+                std::fs::remove_file(computer.path(".cache/ytmusicfs/mount.json")).unwrap();
+            }
+            computer.set_mac_mounts(&table);
+            std::thread::scope(|scope| {
+                let waits = scope.spawn(|| computer.error(line));
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(!waits.is_finished());
+                computer.set_mac_mounts("");
+                let error = waits.join().unwrap();
+                assert_eq!(error, "Missing yt-dlp in PATH. Run: ytmusicfs setup");
+            });
+        }
+        // Not forever.
+        computer.set_mac_mounts(&table);
+        computer.host.timing.shutdown = Duration::from_millis(200);
+        assert_eq!(computer.error(line), active);
+        // Nothing unmounts it on Linux.
+        computer.host.timing.shutdown = Duration::from_secs(60);
+        computer.host.platform = Platform::Linux;
+        computer.host.mounts = computer.path("mountinfo");
+        computer.set_mounted("music");
+        save_mount_of(&computer, "music", NOBODY);
+        assert_eq!(computer.error(line), active);
     }
 
     #[test]
@@ -2197,7 +2299,13 @@ esac"#;
         assert_eq!(computer.error("unmount"), "Missing umount in PATH.");
         computer.youtube.add_program("umount");
         assert_eq!(computer.print("unmount"), "");
-        assert_eq!(computer.youtube.calls(), [format!("umount {music}")]);
+        save_mount_of(&computer, "my music", std::process::id());
+        assert_eq!(computer.print("unmount"), "");
+        // Nobody would answer when macOS asks to unmount.
+        save_mount_of(&computer, "my music", NOBODY);
+        assert_eq!(computer.print("unmount"), "");
+        let [plain, forced] = ["umount", "umount -f"].map(|name| format!("{name} {music}"));
+        assert_eq!(computer.youtube.calls(), [plain.clone(), plain, forced]);
     }
 
     #[test]

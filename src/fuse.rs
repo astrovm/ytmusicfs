@@ -510,9 +510,11 @@ mod tests {
         assert!(fs::read(&track).unwrap() == data);
         // Nothing has to be learned the second time.
         assert!(setup.core.stats.get("read") > read);
-        let requests = setup.youtube.calls_about("a1");
+        let time_to_read = || setup.core.stats.report().0["read_total_ms"].clone();
+        let (requests, time) = (setup.youtube.calls_about("a1"), time_to_read());
         drop(File::open(&track).unwrap());
         assert_eq!(setup.youtube.calls_about("a1"), requests);
+        assert_eq!(time_to_read(), time);
         assert!(!fs::read(path(".ytmusicfs/status.json")).unwrap().is_empty());
 
         let time = |name: &str| fs::metadata(path(name)).unwrap().modified().unwrap();

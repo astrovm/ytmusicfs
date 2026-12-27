@@ -33,7 +33,7 @@ Then open **YTMusicFS**, press `Command+P`, and **Download** the two programs th
 
 macOS asks you before YTMusicFS can read the cookies of your browser:
 
-- **Chrome, Brave, Edge and others like them.** It asks for the password of your Mac, to use the browser's key in your keychain. **Always Allow** asks only once.
+- **Chrome, Brave, Edge and others like them.** It asks for the password of your Mac, to use the browser's key in your keychain. **Allow** asks again when YTMusicFS reads the cookies again, about every 20 minutes while you use it. **Always Allow** asks only once, but it allows the program `security` of macOS, so other programs that you run can read this key too.
 - **Firefox** needs nothing.
 - **Safari** is not offered, because it needs more. Give **YTMusicFS** access in **System Settings** > **Privacy & Security** > **Full Disk Access**, and run `ytmusicfs config set browser safari`.
 
@@ -314,11 +314,13 @@ Install and manage an optional user service, of systemd on Linux and of launchd 
 It uses the saved mount settings, so run one successful `ytmusicfs mount --mount-point ... --browser ...` first.
 It also keeps the `PATH` of the shell you install it from, so install it again if you move your own `yt-dlp` or JavaScript runtime.
 **Mount at login** in the settings of the player does the same.
+On a Mac, run `ytmusicfs service stop` and `ytmusicfs service uninstall` before you uninstall YTMusicFS. If it does not start at login, look for it in **System Settings** > **General** > **Login Items & Extensions**.
 
 ```bash
 ytmusicfs service install
 ytmusicfs service start
 ytmusicfs service stop
+ytmusicfs service restart
 ytmusicfs service status
 ytmusicfs service uninstall
 ```

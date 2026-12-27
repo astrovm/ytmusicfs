@@ -105,9 +105,6 @@ jobs:
             runner: macos-26
           - arch: x86_64
             runner: macos-26-intel
-    env:
-      MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
-      MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Rust toolchain
@@ -117,8 +114,11 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Prepare the certificate
-        if: env.MACOS_SIGNING_P12 != ''
-        run: scripts/mac-certificate.sh
+        env:
+          # Only here, because the build runs the code of others.
+          MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
+          MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+        run: '[[ -z $MACOS_SIGNING_P12 ]] || scripts/mac-certificate.sh'
       - name: Build the app
         run: scripts/package.sh mac
       - name: Try it
