@@ -18,6 +18,17 @@
   <url type="bugtracker">https://github.com/astrovm/ytmusicfs/issues</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.4.0" date="2026-12-27">
+      <description>
+        <p>A player where everything is easier to find.</p>
+        <ul>
+          <li>Each part of the player has its own menu, with groups, the current choices and the keys</li>
+          <li>The player has any size from 100% to 400%, and always fits on the screen</li>
+          <li>MilkDrop is a panel in the frame of the skin, and can still have its own window or the whole screen</li>
+          <li>More of Winamp: tips on all buttons, stop after this song, fade out and stop, and jump to a time</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-12-26">
       <description>
         <p>A player like Winamp 2, which plays directly from YouTube Music.</p>

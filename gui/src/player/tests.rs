@@ -23,6 +23,9 @@ use std::sync::atomic::Ordering;
 
 mod milkdrop;
 
+/// What the player says while nothing plays.
+const TITLE: &str = concat!("YTMusicFS ", env!("CARGO_PKG_VERSION"));
+
 /// A player with songs that it can play: `tone` lasts three seconds and `mono` one second. Others
 /// do not exist. A test takes the sound from the deck.
 pub struct Stage {
@@ -399,10 +402,7 @@ fn the_title_says_what_happens(cx: &TestAppContext) {
     let mut stage = Stage::new(&settings(""), cx);
     assert_eq!(stage.words(), "YTMusicFS: press L to find music");
     stage.update(|player, _, cx| player.add(vec![song("tone")], false, cx));
-    assert_eq!(
-        stage.words(),
-        format!("YTMusicFS {}", env!("CARGO_PKG_VERSION"))
-    );
+    assert_eq!(stage.words(), TITLE);
     stage.shelf.is_slow.store(true, Ordering::Relaxed);
     stage.press(Pane::Main, Act::Play);
     assert_eq!(stage.words(), "[Loading] 1. tone");
@@ -886,7 +886,7 @@ fn sliders_say_their_value_while_they_are_held(cx: &TestAppContext) {
         assert_eq!(stage.words(), words);
         // The message is there only while the slider is held.
         stage.up();
-        assert_eq!(stage.words(), "YTMusicFS 0.3.0", "{words}");
+        assert_eq!(stage.words(), TITLE, "{words}");
     }
     let sliders = stage.read(|player| player.settings.sliders);
     assert_eq!((sliders.preamp, sliders.bands[0]), (-12., 0.));
@@ -908,12 +908,11 @@ fn a_song_goes_on_where_the_knob_is_left(cx: &TestAppContext) {
     let mut stage = Stage::new(&settings("tone"), cx);
     // Nothing plays.
     stage.hold_slider(Slider::Position, 0.5);
-    let title = format!("YTMusicFS {}", env!("CARGO_PKG_VERSION"));
-    assert_eq!(stage.words(), title);
+    assert_eq!(stage.words(), TITLE);
     stage.up();
     assert_eq!(
         (stage.state(), stage.words()),
-        (State::Stopped, "YTMusicFS 0.3.0".into())
+        (State::Stopped, TITLE.into())
     );
     stage.press(Pane::Main, Act::Play);
     stage.listen(1.);
@@ -1748,8 +1747,7 @@ fn dialogs_can_be_closed_or_missing(cx: &TestAppContext) {
     stage.perform(Act::SaveList);
     stage.cx.simulate_new_path_selection(|_| None);
     stage.settle();
-    let title = format!("YTMusicFS {}", env!("CARGO_PKG_VERSION"));
-    assert_eq!(stage.words(), title);
+    assert_eq!(stage.words(), TITLE);
     stage.update(|player, _, _| {
         assert_eq!(player.chosen::<u8, _>(Err("the dialog is gone")), None);
         assert!(player.message.is_none());
@@ -3417,8 +3415,7 @@ fn a_slider_says_its_value_itself(cx: &TestAppContext) {
     focus(&mut stage, Pane::Main, Slider::Position);
     stage.update(|player, _, _| player.message = None);
     stage.keys("up");
-    let title = format!("YTMusicFS {}", env!("CARGO_PKG_VERSION"));
-    assert_eq!(stage.words(), title);
+    assert_eq!(stage.words(), TITLE);
     focus(&mut stage, Pane::Main, Slider::Volume);
     stage.keys("up");
     assert_eq!(stage.words(), "Volume: 87%");
