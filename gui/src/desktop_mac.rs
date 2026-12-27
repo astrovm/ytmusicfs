@@ -336,7 +336,7 @@ mod tests {
             [
                 ("YTMusicFS", 9),
                 ("Music", 3),
-                ("Playback", 14),
+                ("Playback", 22),
                 ("Playlist", 7),
                 ("Equalizer", 20),
                 ("View", 13),
