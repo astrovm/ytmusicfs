@@ -14,7 +14,9 @@ use serde_json::{Value, json};
 use crate::api::Api;
 use crate::audio::AudioCache;
 use crate::browsers::Guard;
-use crate::library::{ALBUMS, Folder, Kind, Library, Listing, PLAYLISTS, Track, parent_and_name};
+use crate::library::{
+    ALBUMS, Folder, Kind, LIKED_SONGS, Library, Listing, PLAYLISTS, Track, parent_and_name,
+};
 use crate::reader::{Handle, Reader};
 use crate::repair::Repairer;
 use crate::stats::{Operation, Stats};
@@ -293,12 +295,12 @@ impl Core {
 
     /// Starts the background work of a mount.
     pub fn start(self: &Arc<Self>, refresh_folders: bool) {
-        self.spawn_refresh(refresh_folders, false);
+        self.spawn_refresh(refresh_folders);
         let core = Arc::clone(self);
         self.tasks.spawn(Pool::Service, move || {
             while core.tasks.sleep(core.timing().trigger_poll) {
                 if core.apply_triggers() {
-                    core.spawn_refresh(true, true);
+                    core.spawn_refresh(true);
                 }
             }
         });
@@ -691,7 +693,7 @@ impl Core {
     }
 
     /// Starts a refresh, which ends an earlier one.
-    fn spawn_refresh(self: &Arc<Self>, refresh_folders: bool, asked: bool) {
+    fn spawn_refresh(self: &Arc<Self>, refresh_folders: bool) {
         let number = {
             let mut refresh = lock(&self.refresh);
             refresh.number += 1;
@@ -702,7 +704,7 @@ impl Core {
             if refresh_folders && let Err(error) = core.library.refresh_folders() {
                 warn!("Failed to refresh the library: {error:#}");
             }
-            if !core.refresh_when_idle(number, asked) {
+            if !core.refresh_when_idle(number) {
                 core.set_refresh(number, |refresh| {
                     refresh.running = false;
                     refresh.phase = "idle";
@@ -723,18 +725,17 @@ impl Core {
         current
     }
 
-    /// Fetches the large lists once the mount is quiet. Until someone who asked for a refresh
-    /// has the liked songs again, there are none, so those do not wait. Returns false when it
-    /// has to end early.
-    fn refresh_when_idle(&self, number: u64, asked: bool) -> bool {
+    /// Fetches the large lists once the mount is quiet. Without saved liked songs, their folder
+    /// is empty and looks broken, so those do not wait. Returns false when it has to end early.
+    fn refresh_when_idle(&self, number: u64) -> bool {
         self.set_refresh(number, |refresh| {
             refresh.phase = "scheduled";
             refresh.last_result = Some("waiting for idle filesystem".into());
         });
-        let (delay, idle) = if asked {
-            (Duration::ZERO, Duration::ZERO)
-        } else {
+        let (delay, idle) = if self.library.peek(LIKED_SONGS).is_some() {
             (self.timing().refresh_delay, self.timing().refresh_idle)
+        } else {
+            (Duration::ZERO, Duration::ZERO)
         };
         let start = Instant::now() + delay;
         if !self.wait_for_quiet(number, start, idle) {
@@ -1412,6 +1413,7 @@ pub mod tests {
         let mut timing = quick();
         timing.refresh_idle = NEVER;
         let setup = setup(timing);
+        setup.core.library.listing(&Folder::liked_songs()).unwrap();
         setup.core.start(false);
         eventually("two pauses", || {
             status(&setup.core)["refresh"]["backoffs"].as_u64() > Some(1)
@@ -1422,7 +1424,7 @@ pub mod tests {
             refresh["last_result"],
             "backing off for filesystem activity"
         );
-        assert_eq!(setup.youtube.calls_about("LM"), 0);
+        assert_eq!(setup.youtube.calls_about("LM"), 1);
         setup.core.stop();
         let refresh = status(&setup.core)["refresh"].clone();
         assert_eq!(refresh["phase"], "idle");
@@ -1435,6 +1437,7 @@ pub mod tests {
         let mut timing = quick();
         timing.refresh_delay = NEVER;
         let setup = setup(timing);
+        setup.core.library.listing(&Folder::liked_songs()).unwrap();
         setup.core.start(false);
         eventually("the schedule", || {
             status(&setup.core)["refresh"]["last_result"] == "waiting for idle filesystem"
@@ -1443,7 +1446,7 @@ pub mod tests {
         assert_eq!(status(&setup.core)["refresh"]["running"], false);
         let lines = logged(|| setup.core.stop());
         assert_eq!(lines, ["Shutting down"]);
-        assert_eq!(setup.youtube.calls_about("LM"), 0);
+        assert_eq!(setup.youtube.calls_about("LM"), 1);
     }
 
     #[test]
@@ -1507,18 +1510,32 @@ pub mod tests {
     }
 
     #[test]
+    fn the_first_liked_songs_do_not_wait_for_a_quiet_mount() {
+        let mut timing = quick();
+        timing.refresh_delay = NEVER;
+        timing.refresh_idle = NEVER;
+        let setup = setup(timing);
+        setup.core.start(false);
+        eventually("the liked songs", || {
+            names(&setup.core, LIKED_SONGS) == ["Artist - One.m4a"]
+        });
+        setup.core.stop();
+    }
+
+    #[test]
     fn a_request_does_not_wait_for_a_quiet_mount() {
         let mut timing = quick();
         timing.refresh_idle = NEVER;
         let setup = setup(timing);
         let core = &setup.core;
+        core.library.listing(&Folder::liked_songs()).unwrap();
         core.start(false);
         setup.youtube.set_playlist("PL2", &[]);
         setup.youtube.set_track("a4", "141", b"");
         eventually("the first refresh", || {
             status(core)["refresh"]["backoffs"].as_u64() > Some(0)
         });
-        assert_eq!(setup.youtube.calls_about("LM"), 0);
+        assert_eq!(setup.youtube.calls_about("LM"), 1);
         // More requests than there are threads.
         for number in 0..8 {
             let name = format!("New {number}");
@@ -1567,7 +1584,7 @@ pub mod tests {
             core.library
                 .mark_unavailable(id, "/somewhere/else.m4a", "gone");
         }
-        assert!(core.refresh_when_idle(0, false));
+        assert!(core.refresh_when_idle(0));
         assert_eq!(names(core, "/liked_songs"), ["Artist - One.m4a"]);
         assert_eq!(names(core, "/playlists/Mix").len(), 2);
         assert_eq!(setup.youtube.requests("search").len(), 2);
@@ -1579,12 +1596,12 @@ pub mod tests {
         let core = &setup.core;
         lock(&core.refresh).number = 2;
         assert!(!core.set_refresh(1, |refresh| refresh.running = true));
-        assert!(!core.refresh_when_idle(1, false));
+        assert!(!core.refresh_when_idle(1));
         assert_eq!(status(core)["refresh"]["running"], false);
-        assert!(core.refresh_when_idle(2, false));
+        assert!(core.refresh_when_idle(2));
         assert_eq!(status(core)["refresh"]["last_result"], "ok");
         core.stop();
-        assert!(!core.refresh_when_idle(2, false));
+        assert!(!core.refresh_when_idle(2));
     }
 
     #[test]
@@ -1613,7 +1630,7 @@ pub mod tests {
         core.library
             .mark_unavailable("a1", "/liked_songs/Artist - One.m4a", "gone");
         core.tasks.stop(LONG);
-        assert!(!core.refresh_when_idle(0, false));
+        assert!(!core.refresh_when_idle(0));
         assert!(!core.repair(0, Instant::now()));
         assert!(!core.prefetch(0, Instant::now()));
         assert!(setup.youtube.requests("search").is_empty());
@@ -1777,7 +1794,7 @@ pub mod tests {
         }
         library.mark_unavailable("a1", "/playlists/Mix/Artist - One.m4a", "gone");
         let failures = |text: &str| {
-            let logged = logged(|| assert!(setup.core.refresh_when_idle(0, false)));
+            let logged = logged(|| assert!(setup.core.refresh_when_idle(0)));
             logged.iter().filter(|line| line.contains(text)).count()
         };
         setup.youtube.set_ytdlp("a1", &["ERROR: no".into()]);
@@ -1804,10 +1821,10 @@ pub mod tests {
             duration: None,
         };
         library.replace_track("a1", &song);
-        assert!(setup.core.refresh_when_idle(0, false));
+        assert!(setup.core.refresh_when_idle(0));
         assert_eq!(library.replacement("a1"), Some(song));
         age(&setup.folder, 31.0 * DAY);
-        assert!(setup.core.refresh_when_idle(0, false));
+        assert!(setup.core.refresh_when_idle(0));
         assert_eq!(library.replacement("a1"), None);
     }
 
@@ -1819,7 +1836,7 @@ pub mod tests {
         core.library
             .mark_unavailable("a1", "/playlists/Mix/Artist - One.m4a", "gone");
         assert_eq!(names(core, "/playlists/Mix"), ["Artist - Two.m4a"]);
-        assert!(core.refresh_when_idle(0, false));
+        assert!(core.refresh_when_idle(0));
         assert_eq!(names(core, "/playlists/Mix").len(), 2);
         assert!(setup.youtube.requests("search").is_empty());
     }

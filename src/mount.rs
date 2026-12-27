@@ -117,17 +117,31 @@ impl Drop for SignalWatch {
     }
 }
 
+/// The size of a track can change when it opens, and it must be right at once. Finder asks about
+/// each folder again for every song in it, so a Mac remembers folders and missing names for some
+/// seconds.
+#[cfg(target_os = "macos")]
+const MAC_OPTIONS: [&str; 7] = [
+    "acregmin=0",
+    "acregmax=0",
+    "acdirmin=5",
+    "acdirmax=5",
+    "acrootdirmin=5",
+    "acrootdirmax=5",
+    "negnamecache",
+];
+
 /// How this system mounts the library.
 pub fn config() -> Config {
     let mut config = Config::default();
     config.mount_options = vec![MountOption::FSName("ytmusicfs".into()), MountOption::RO];
     #[cfg(target_os = "macos")]
-    config.mount_options.extend([
+    {
         // The mount would stay for minutes, and everything that looks at it would wait.
-        MountOption::AutoUnmount,
-        // The size of a track can change when it opens, and it must be right at once.
-        MountOption::CUSTOM("actimeo=0".into()),
-    ]);
+        config.mount_options.push(MountOption::AutoUnmount);
+        let options = MAC_OPTIONS.map(|option| MountOption::CUSTOM(option.into()));
+        config.mount_options.extend(options);
+    }
     config
 }
 
