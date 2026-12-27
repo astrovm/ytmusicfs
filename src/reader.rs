@@ -29,9 +29,11 @@ const DOWNLOAD_AFTER: u64 = 512 * 1024;
 /// File managers and players look for tags at the end of a file.
 const TAIL: u64 = 512 * 1024;
 const MIN_TAIL_START: u64 = 1024 * 1024;
-/// How long a track that failed is not tried again. A program that got a guess instead of the size
-/// reads the track at once, and must not get it then.
+/// How long a track that failed is not tried again.
 const FAILURE: Duration = Duration::from_secs(10);
+/// A program that got a guess instead of the size reads the track at once, and must not get it
+/// for so long.
+const GUESS: Duration = Duration::from_secs(2);
 const RECENT_HANDLES: usize = 100;
 const RECORDED_RANGES: usize = 12;
 
@@ -62,8 +64,10 @@ struct State {
     format: Option<String>,
     file: Option<File>,
     stream: Option<Arc<Stream>>,
-    /// Why this handle does not read, and since when.
+    /// Why this handle does not read, and until when.
     failure: Option<(Errno, Instant)>,
+    /// YouTube has another file for the track now than the one that this handle has read.
+    is_outdated: bool,
     buffers: VecDeque<Buffer>,
     window: u64,
     streamed: u64,
@@ -82,7 +86,7 @@ pub struct Handle {
     estimated_size: u64,
     /// The size in the format that this handle reads, once it is known. Another handle can
     /// read the track in another format.
-    size: OnceLock<u64>,
+    size: Mutex<Option<u64>>,
     /// What has to change on this computer before the track can be read.
     problem: OnceLock<String>,
     /// When its folder was fetched.
@@ -110,7 +114,7 @@ impl Handle {
             id: id.to_owned(),
             replacement: OnceLock::new(),
             estimated_size,
-            size: OnceLock::new(),
+            size: Mutex::default(),
             problem: OnceLock::new(),
             time,
             opened: Instant::now(),
@@ -119,6 +123,7 @@ impl Handle {
                 file: None,
                 stream: None,
                 failure: None,
+                is_outdated: false,
                 buffers: VecDeque::new(),
                 window: 0,
                 streamed: 0,
@@ -131,10 +136,9 @@ impl Handle {
     }
 
     fn remember_size(&self, size: Option<u64>) {
-        if let Some(size) = size {
-            // The first one stays.
-            let _known = self.size.set(size);
-        }
+        let mut known = lock(&self.size);
+        // The first one stays.
+        *known = known.or(size);
     }
 
     fn id(&self) -> &str {
@@ -143,6 +147,13 @@ impl Handle {
 
     pub fn problem(&self) -> Option<&str> {
         self.problem.get().map(String::as_str)
+    }
+
+    /// Notes that what this handle has read is not the track anymore, and neither is its size.
+    fn outdate(&self, state: &mut State, error: Errno) -> Errno {
+        state.is_outdated = true;
+        *lock(&self.size) = None;
+        error
     }
 }
 
@@ -155,11 +166,24 @@ impl State {
         }
     }
 
-    /// The failure that whoever has the track open gets, too. On a Mac, all programs share one
-    /// handle, so a track that failed has to work again without being closed.
-    fn recent_failure(&self) -> Option<Errno> {
-        let recent = self.failure.filter(|(_, time)| time.elapsed() < FAILURE);
-        recent.map(|(error, _)| error)
+    /// Why nobody can read here now. On a Mac, all programs share one handle, so a track that
+    /// failed has to work again without being closed.
+    fn refusal(&self, offset: u64) -> Option<Errno> {
+        let (error, until) = self.failure?;
+        // Whoever reads on would get the end of another file.
+        let reads_on = self.is_outdated && offset > 0;
+        (reads_on || Instant::now() < until).then_some(error)
+    }
+
+    /// Lets someone begin with the file that YouTube has now.
+    fn renew(&mut self) {
+        if std::mem::take(&mut self.is_outdated) {
+            self.format = None;
+            self.file = None;
+            self.failure = None;
+            self.buffers.clear();
+            self.downloading = false;
+        }
     }
 
     /// How much to ask for: more while the player reads on, less after it jumps.
@@ -206,7 +230,7 @@ impl Reader {
     }
 
     fn known_size(&self, handle: &Handle) -> Option<u64> {
-        let known = handle.size.get().copied();
+        let known = *lock(&handle.size);
         known.or_else(|| self.audio.size(handle.id()))
     }
 
@@ -214,14 +238,22 @@ impl Reader {
     /// time: whoever believes a guess would cut the end of the track off, or add zeros to it.
     pub fn learn_size(&self, handle: &Handle) {
         let mut state = lock(&handle.state);
-        if self.knows_size(handle) || state.recent_failure().is_some() {
+        let now = Instant::now();
+        if let Some((_, until)) = &mut state.failure
+            && now < *until
+        {
+            *until = (*until).max(now + GUESS);
+            return;
+        }
+        state.renew();
+        if self.knows_size(handle) {
             return;
         }
         // The start can be on disk while nobody knows the size, so this asks for it again.
         let result = self.read_remote(handle, &mut state, 0, 1);
         if !self.knows_size(handle) {
             let error = result.err().unwrap_or(Errno::EIO);
-            state.failure = Some((error, Instant::now()));
+            state.failure = Some((error, Instant::now() + FAILURE));
         }
     }
 
@@ -252,11 +284,12 @@ impl Reader {
         offset: u64,
         size: usize,
     ) -> Option<Result<Vec<u8>, Errno>> {
-        if let Some(error) = state.recent_failure() {
+        if let Some(error) = state.refusal(offset) {
             return Some(Err(error));
         }
+        state.renew();
         let known_size = if state.format.is_some() {
-            handle.size.get().copied()
+            *lock(&handle.size)
         } else {
             self.audio.size(handle.id())
         };
@@ -340,7 +373,7 @@ impl Reader {
         }
         let found = self.find_stream(handle, state);
         let error = found.as_ref().err().copied();
-        state.failure = error.map(|error| (error, Instant::now()));
+        state.failure = error.map(|error| (error, Instant::now() + FAILURE));
         state.stream = found.as_ref().ok().cloned();
         found
     }
@@ -360,12 +393,15 @@ impl Reader {
         let mut stream = self.streams.get(handle.id());
         if let Err(StreamError::Unavailable(reason)) = &stream {
             self.library.mark_unavailable(handle.id(), path, reason);
-            let replacement = self.replace(handle.id(), path);
-            let Some(id) = replacement.filter(|_| state.format.is_none()) else {
+            let Some(id) = self.replace(handle.id(), path) else {
                 return Err(Errno::ENOENT);
             };
             info!("Playing {id} instead of {} for {path}", handle.id());
-            stream = self.streams.get(handle.replacement.get_or_init(|| id));
+            let id = handle.replacement.get_or_init(|| id);
+            if state.format.is_some() {
+                return Err(handle.outdate(state, Errno::ENOENT));
+            }
+            stream = self.streams.get(id);
         }
         let stream = stream.map_err(|error| {
             if let StreamError::Here(problem) = error {
@@ -374,16 +410,12 @@ impl Reader {
             }
             Errno::EIO
         })?;
-        match &state.format {
-            Some(format) if *format != stream.format => {
-                warn!(
-                    "{path} is cached in format {format} and streams in {}; starting over",
-                    stream.format
-                );
-                self.audio.drop_pieces(handle.id());
-                return Err(Errno::EIO);
-            }
-            _ => state.format = Some(stream.format.clone()),
+        self.audio.keep_format(handle.id(), &stream.format);
+        let old = state.format.replace(stream.format.clone());
+        if let Some(old) = old.filter(|old| *old != stream.format) {
+            let new = &stream.format;
+            warn!("{path} is cached in format {old} and streams in {new}; starting over");
+            return Err(handle.outdate(state, Errno::EIO));
         }
         Ok(stream)
     }
@@ -696,7 +728,7 @@ mod tests {
         // Someone downloads it in another format.
         setup.youtube.set_track("a", "140", &small);
         setup.reader.streams.forget("a");
-        setup.reader.audio.drop_pieces("a");
+        setup.reader.audio.keep_format("a", "140");
         assert!(setup.reader.precache("a", PATH));
         setup.youtube.set_track("a", "141", &large);
         assert_eq!(setup.reader.size(&handle), 3_000_000);
@@ -903,7 +935,97 @@ mod tests {
     /// Lets time pass since a track failed.
     fn age_failure(handle: &Handle, time: Duration) {
         let mut state = lock(&handle.state);
-        state.failure = state.failure.map(|(error, then)| (error, then - time));
+        state.failure = state.failure.map(|(error, until)| (error, until - time));
+    }
+
+    #[test]
+    fn a_guess_is_not_believed_for_long() {
+        let setup = setup();
+        setup.youtube.set_ytdlp("a", &["ERROR: no".into()]);
+        let handle = setup.open();
+        setup.reader.learn_size(&handle);
+        setup.youtube.set_track("a", "141", &audio(5000, 1));
+        let second = Duration::from_secs(1);
+        let fails = || setup.reader.try_read(&handle, 0, 1) == Some(Err(Errno::EIO));
+        // Someone gets a guess at the last moment.
+        age_failure(&handle, FAILURE - second);
+        setup.reader.learn_size(&handle);
+        age_failure(&handle, second);
+        assert!(fails());
+        age_failure(&handle, second);
+        assert!(!fails());
+        // An early one changes nothing.
+        lock(&handle.state).failure = Some((Errno::EIO, Instant::now() + FAILURE));
+        setup.reader.learn_size(&handle);
+        age_failure(&handle, FAILURE - second);
+        assert!(fails());
+        age_failure(&handle, second);
+        assert!(!fails());
+    }
+
+    /// On a Mac, whoever opens the track now gets the handle of someone who has read other bytes.
+    #[test]
+    fn a_handle_begins_again_with_another_file() {
+        for (is_dead, learns) in [(false, false), (false, true), (true, false), (true, true)] {
+            let setup = setup();
+            let data = audio(5000, 1);
+            if is_dead {
+                let results = search(&[("new", "One", "Artist", 61)]);
+                let results = vec![Answer::Json(results)];
+                setup.youtube.set_answers("search", results);
+                setup.youtube.set_track("new", "141", &data);
+            } else {
+                setup.youtube.set_track("a", "141", &data);
+            }
+            setup.reader.audio.keep("a", "140", 0, b"abc");
+            setup.reader.audio.set_size("a", 9000);
+            let handle = setup.open();
+            assert_eq!(setup.reader.read(&handle, 0, 3).unwrap(), b"abc");
+            assert_eq!(setup.reader.size(&handle), 9000);
+            let error = if is_dead { Errno::ENOENT } else { Errno::EIO };
+            assert_eq!(setup.reader.read(&handle, 3, 3), Err(error));
+            assert_eq!(setup.reader.read(&handle, 0, 3), Err(error));
+            // The old size would cut the new file off, or add zeros to it.
+            assert!(!setup.reader.knows_size(&handle));
+            age_failure(&handle, FAILURE);
+            // Whoever read the old one gets nothing of the new one.
+            assert_eq!(setup.reader.read(&handle, 3, 3), Err(error));
+            if learns {
+                setup.reader.learn_size(&handle);
+                assert_eq!(setup.reader.size(&handle), 5000);
+            }
+            assert!(setup.reader.read(&handle, 0, 3).unwrap() == data[..3]);
+            assert_eq!(setup.reader.size(&handle), 5000);
+            assert!(setup.reader.read(&handle, 3, 3).unwrap() == data[3..6]);
+        }
+    }
+
+    #[test]
+    fn a_replacement_that_someone_else_found_is_another_file() {
+        let setup = setup();
+        let data = audio(5000, 1);
+        setup.youtube.set_track("new", "140", &data);
+        setup.reader.audio.keep("a", "140", 0, b"abc");
+        let handle = setup.open();
+        assert_eq!(setup.reader.read(&handle, 0, 3).unwrap(), b"abc");
+        let song = search_song("new");
+        setup.reader.library.replace_track("a", &song);
+        assert_eq!(setup.reader.read(&handle, 3, 3), Err(Errno::ENOENT));
+        age_failure(&handle, FAILURE);
+        assert!(setup.reader.read(&handle, 0, 3).unwrap() == data[..3]);
+    }
+
+    /// The size and the pieces of a track have to be about the same format.
+    #[test]
+    fn a_track_is_not_cut_off_when_its_format_changed() {
+        let setup = setup();
+        let data = audio(5000, 1);
+        setup.youtube.set_track("a", "140", &data);
+        setup.reader.audio.keep("a", "141", 0, &audio(9000, 2));
+        setup.reader.learn_size(&setup.open());
+        let handle = setup.open();
+        assert_eq!(setup.reader.size(&handle), 5000);
+        assert!(setup.reader.read(&handle, 0, 9000).unwrap() == data);
     }
 
     #[test]

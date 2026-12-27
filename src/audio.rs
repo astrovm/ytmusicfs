@@ -361,19 +361,42 @@ impl AudioCache {
         }
     }
 
-    /// Forgets the pieces of a track, because its stream is now in another format.
-    pub fn drop_pieces(&self, id: &str) {
+    /// Forgets what is saved of a track in other formats than the one in which it streams now.
+    /// Another handle would put them together with the size in this one.
+    pub fn keep_format(&self, id: &str, format: &str) {
+        if self.forget_others(id, format) {
+            // Without the lock, because another process can keep the database busy.
+            self.store.delete(&size_key(id));
+        }
+    }
+
+    /// Returns whether the size has to be forgotten too.
+    fn forget_others(&self, id: &str, format: &str) -> bool {
         let mut state = lock(&self.state);
-        state.pieces.remove(id);
-        for format in FORMATS {
-            remove_folder(&self.pieces_folder(id, format));
+        let all = state
+            .pieces
+            .entry(id.to_owned())
+            .or_insert_with(|| self.find_pieces(id));
+        let mut has_others = false;
+        for other in all.iter_mut().filter(|pieces| pieces.format != format) {
+            has_others |= !other.pieces.is_empty();
+            // When another process downloads it, this one can still play the stream.
+            other.pieces.clear();
+        }
+        if !has_others {
+            return false;
+        }
+        for other in FORMATS.into_iter().filter(|other| *other != format) {
+            remove_folder(&self.pieces_folder(id, other));
         }
         if state.downloads.contains_key(id) || state.complete.contains_key(id) {
-            return;
+            return false;
         }
-        // It was the size in the other format.
         state.sizes.remove(id);
-        self.store.delete(&size_key(id));
+        let status = self.status_file(id);
+        if read_status(&status).is_some_and(|(_, saved)| saved == format) {
+            return true;
+        }
         // The lock ends with the file.
         let file = OpenOptions::new()
             .write(true)
@@ -381,24 +404,17 @@ impl AudioCache {
             .open(self.audio_file(id));
         if let Ok(file) = file {
             if is_locked(&file) {
-                // Another process downloads it. Without its start, this one can play the stream.
-                let nothing = |format: &str| Pieces {
-                    format: format.to_owned(),
-                    pieces: Vec::new(),
-                };
-                state
-                    .pieces
-                    .insert(id.to_owned(), FORMATS.map(nothing).to_vec());
-                return;
+                return true;
             }
             if let Some((format, size)) = self.finished(&file, id) {
                 self.finish(state, id, format, size);
-                return;
+                return false;
             }
             // Not deleted, because another process can be about to write into it.
             let _emptied = file.set_len(0);
         }
-        let _removed = std::fs::remove_file(self.status_file(id));
+        let _removed = std::fs::remove_file(status);
+        true
     }
 
     /// Notes that all of a track is on disk.
@@ -1305,7 +1321,7 @@ mod tests {
         setup.cache.download("a", &setup.stream("141")).unwrap();
         setup.cache.keep("a", "141", 0, b"streamed");
         assert!(!setup.path("ranges").exists());
-        setup.cache.drop_pieces("a");
+        setup.cache.keep_format("a", "140");
         setup.youtube.hold_audio(None);
         thread.join().unwrap().unwrap();
         setup.has(&data, "141");
@@ -1391,7 +1407,7 @@ mod tests {
             second.set_size("a", 9000);
             assert!(open(&setup.folder).is_complete("a"));
             if is_dropped {
-                second.drop_pieces("a");
+                second.keep_format("a", "141");
             } else {
                 second.download("a", &setup.stream(format)).unwrap();
             }
@@ -1410,7 +1426,7 @@ mod tests {
         let second = open(&setup.folder);
         let (data, first) = start(&setup);
         assert_eq!(second.read("a", None, 0, 100).unwrap().1, "141");
-        second.drop_pieces("a");
+        second.keep_format("a", "140");
         // It starts again in its own format, without that file.
         assert_eq!(second.read("a", None, 0, 100), None);
         second.keep("a", "140", 0, b"streamed");
@@ -1441,7 +1457,7 @@ mod tests {
                 setup.cache.store.set("filesize:a", size);
                 setup.serve(vec![Answer::Audio(data.clone())]);
                 if is_dropped {
-                    setup.cache.drop_pieces("a");
+                    setup.cache.keep_format("a", "139");
                     assert!(!setup.cache.is_complete("a"), "{status}");
                 }
                 setup.cache.download("a", &setup.stream("141")).unwrap();
@@ -1641,7 +1657,7 @@ mod tests {
         setup.write("audio/a.status", b"partial:140");
         assert!(setup.cache.read("a", None, 0, 3).is_some());
         setup.cache.set_size("a", 3);
-        setup.cache.drop_pieces("a");
+        setup.cache.keep_format("a", "141");
         assert_eq!(setup.cache.read("a", None, 0, 3), None);
         // The other format has another size.
         assert_eq!(setup.cache.size("a"), None);
@@ -1655,13 +1671,44 @@ mod tests {
         setup.write("audio/b.m4a", b"abc");
         setup.write("audio/b.status", b"complete:140");
         setup.cache.reload();
-        setup.cache.drop_pieces("b");
+        setup.cache.keep_format("b", "141");
         assert_eq!(setup.cache.size("b"), Some(3));
         assert!(setup.cache.open("b").is_some());
         assert_eq!(std::fs::read(setup.path("audio/b.m4a")).unwrap(), b"abc");
         // Nothing to keep for a finished track.
         setup.cache.keep("b", "140", 0, b"abc");
         assert_eq!(setup.cache.stats.get("range_cache_writes"), 0);
+    }
+
+    #[test]
+    fn pieces_of_the_same_format_stay() {
+        let setup = setup();
+        let read = |format| setup.cache.read("a", Some(format), 0, 3).is_some();
+        setup.cache.keep("a", "140", 0, b"abc");
+        setup.cache.set_size("a", 3);
+        setup.cache.keep_format("a", "140");
+        assert!(read("140"));
+        assert_eq!(setup.cache.size("a"), Some(3));
+        // The size can be about any of them.
+        setup.cache.keep("a", "141", 0, b"abcd");
+        setup.cache.keep_format("a", "140");
+        assert!(read("140") && !read("141"));
+        assert!(setup.path("ranges/140/a").exists());
+        assert!(!setup.path("ranges/141/a").exists());
+        assert_eq!(setup.cache.size("a"), None);
+        assert!(setup.cache.store.get("filesize:a").is_none());
+
+        // The same is true for the start of a track.
+        setup.write("ranges/141/b/0-3.part", b"abc");
+        setup.write("audio/b.m4a", b"abc");
+        setup.write("audio/b.status", b"partial:140");
+        setup.cache.set_size("b", 9);
+        setup.cache.keep_format("b", "140");
+        assert_eq!(setup.cache.size("b"), None);
+        assert!(!setup.path("ranges/141/b").exists());
+        assert!(setup.cache.read("b", Some("140"), 0, 3).is_some());
+        assert_eq!(std::fs::read(setup.path("audio/b.m4a")).unwrap(), b"abc");
+        assert!(setup.path("audio/b.status").exists());
     }
 
     #[test]
