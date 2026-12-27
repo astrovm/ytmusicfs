@@ -15,7 +15,7 @@ use super::controls::{
 };
 use super::draw::{self, Scene, WORDS};
 use super::list::{Choice, Order};
-use super::settings::{MOST_COLUMNS, MOST_ROWS, ORIGINAL};
+use super::settings::ORIGINAL;
 use super::{BLINK, Player};
 use crate::desktop;
 use crate::skin::can_write;
@@ -533,14 +533,9 @@ impl Player {
     }
 
     /// Gives the playlist or MilkDrop this many steps more than the smallest size.
-    fn stretch(&mut self, pane: Pane, (columns, rows): (i32, i32), window: &mut Window) {
-        let steps = (columns.clamp(0, MOST_COLUMNS), rows.clamp(0, MOST_ROWS));
-        if pane == Pane::Milkdrop {
-            self.settings.panel = Some(steps);
-        } else {
-            (self.settings.columns, self.settings.rows) = steps;
-            self.scroll_to(self.first_row as i64);
-        }
+    fn stretch(&mut self, pane: Pane, steps: (i32, i32), window: &mut Window) {
+        self.settings.stretch(pane, steps);
+        self.scroll_to(self.first_row as i64);
         self.fit(window);
     }
 
@@ -611,7 +606,10 @@ impl Player {
             self.show_menu(menu, place, window, cx);
             return true;
         }
-        if let Some((right, down)) = more_steps(self.active, &name) {
+        let more = more_steps(self.active, &name);
+        // Nobody would see it on a title.
+        let more = more.filter(|_| !is_shaded(self.active, &self.settings));
+        if let Some((right, down)) = more {
             let (columns, rows) = controls::steps(self.active, &self.settings);
             self.stretch(self.active, (columns + right, rows + down), window);
             cx.notify();

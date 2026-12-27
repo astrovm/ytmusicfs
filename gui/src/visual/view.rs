@@ -130,7 +130,7 @@ impl Visual {
     }
 
     /// Fills the screen, or not anymore.
-    fn fill_screen(&self, window: &mut Window) {
+    pub fn fill_screen(&self, window: &mut Window) {
         if self.is_for_whole && window.is_fullscreen() {
             window.remove_window();
         } else {

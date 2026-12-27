@@ -170,12 +170,14 @@ async fn open(cx: &mut AsyncApp, services: Services) -> anyhow::Result<WindowHan
 }
 
 /// The size of the first screen. Wayland does not say which one that is, so it can also be the
-/// largest one.
-fn largest(
+/// last one with the player, or the largest one.
+fn known(
     first: Option<Size<Pixels>>,
+    last: Option<Size<Pixels>>,
     others: impl Iterator<Item = Size<Pixels>>,
 ) -> Option<Size<Pixels>> {
-    first.or_else(|| others.reduce(|one, other| one.max(&other)))
+    let largest = || others.reduce(|one, other| one.max(&other));
+    first.or(last).or_else(largest)
 }
 
 /// Opens the player as it was left.
@@ -183,10 +185,9 @@ pub fn open_player(services: Services, cx: &mut App) -> Task<anyhow::Result<Wind
     panel::setup(cx);
     let screen = Bounds::maximized(None, cx);
     let mut settings = Settings::load(&services.places.settings);
-    let size = |display: Rc<dyn PlatformDisplay>| display.bounds().size;
+    let size = |display: Rc<dyn PlatformDisplay>| display.visible_bounds().size;
     let others = cx.displays().into_iter().map(size);
-    let known = largest(cx.primary_display().map(size), others);
-    settings.set_size(settings.fitting(settings.size(), known));
+    settings.screen = known(cx.primary_display().map(size), settings.screen, others);
     let options = player_options(&settings, screen);
     cx.open_window(options, move |window, cx| {
         desktop::show(window);
@@ -312,9 +313,11 @@ mod tests {
     fn the_largest_screen_counts_when_none_is_the_first() {
         let one = |width: f32, height: f32| size(px(width), px(height));
         let others = || [one(1., 4.), one(3., 2.)].into_iter();
-        assert_eq!(largest(Some(one(1., 1.)), others()), Some(one(1., 1.)));
-        assert_eq!(largest(None, others()), Some(one(3., 4.)));
-        assert_eq!(largest(None, std::iter::empty()), None);
+        let (first, last) = (Some(one(1., 1.)), Some(one(2., 2.)));
+        assert_eq!(known(first, last, others()), first);
+        assert_eq!(known(None, last, others()), last);
+        assert_eq!(known(None, None, others()), Some(one(3., 4.)));
+        assert_eq!(known(None, None, std::iter::empty()), None);
     }
 
     #[gpui::test]
@@ -325,9 +328,9 @@ mod tests {
                 ..Settings::default()
             };
             let stage = Stage::new(&before, cx);
-            let now = stage.read(|player| (player.settings.size, player.settings.larger));
-            let larger = if fitting > 100 { fitting } else { 200 };
-            assert_eq!(now, (Some(fitting), larger));
+            let now = stage.read(|player| (player.settings.size, player.settings.size()));
+            // A larger screen can come later.
+            assert_eq!(now, (chosen, fitting));
         }
     }
 

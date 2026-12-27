@@ -120,9 +120,23 @@ fn is_packed(skin: &Path) -> bool {
         .is_some_and(|kind| kind.eq_ignore_ascii_case("wsz") || kind.eq_ignore_ascii_case("zip"))
 }
 
-/// How large the screen with this window is. Not every desktop says it.
-fn screen_of(window: &Window, cx: &gpui::App) -> Option<Size<Pixels>> {
-    window.display(cx).map(|display| display.bounds().size)
+/// The part of the screen with this window that is free for windows. Not every desktop says it.
+fn screen_of(window: &Window, cx: &gpui::App) -> Option<Bounds<Pixels>> {
+    let bounds = window.display(cx)?.visible_bounds();
+    let is_wayland = cx.compositor_name() == "Wayland";
+    let scale = if is_wayland {
+        window.scale_factor()
+    } else {
+        1.
+    };
+    Some(real(bounds, scale))
+}
+
+/// How large a screen of Wayland really is. Wayland rounds its scale up to a whole number, and only
+/// a window knows the real one.
+fn real(screen: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
+    let factor = scale.ceil() / scale;
+    screen.map(|length| length * factor)
 }
 
 fn skin_name(skin: &Path) -> String {
@@ -268,8 +282,12 @@ impl Player {
             .and_then(|path| Skin::load(path).ok());
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        cx.observe_window_activation(window, |_, window, cx| {
-            if !window.is_window_active() {
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                // It can be on another screen now.
+                this.learn_screen(window, cx);
+                this.fit(window);
+            } else {
                 desktop::follow();
                 Self::leave(window.window_handle(), cx);
             }
@@ -707,6 +725,8 @@ impl Player {
     pub fn perform(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
         // The next song can have begun since the last tick.
         self.follow();
+        self.learn_screen(window, cx);
+        let mut before = self.settings.size();
         match act {
             Act::Previous => self.go(false),
             Act::Next => self.go(true),
@@ -772,8 +792,7 @@ impl Player {
             Act::Find(page) => self.find(page, cx),
             Act::Preferences => self.show_panel(cx),
             Act::Show(Pane::Milkdrop) if act.is_on(&self.settings) == Some(false) => {
-                self.settings.has_milkdrop = true;
-                self.settings.fit_panel(screen_of(window, cx));
+                self.settings.show_milkdrop();
             }
             Act::Show(Pane::Milkdrop) | Act::CloseMilkdrop => {
                 self.settings.has_milkdrop = false;
@@ -781,7 +800,20 @@ impl Player {
                 self.settings.is_out = false;
                 self.close_visual(cx);
             }
+            Act::OwnWindow if self.settings.is_out => {
+                self.settings.show_milkdrop();
+                self.close_visual(cx);
+            }
             Act::OwnWindow => self.show_visual(false, window, cx),
+            Act::FillScreen if self.settings.is_out => {
+                if let Some(visual) = self.visual {
+                    // One that is gone cannot fill anything.
+                    let _gone = visual.update(cx, |visual, window, _| {
+                        window.activate_window();
+                        visual.fill_screen(window);
+                    });
+                }
+            }
             Act::FillScreen => self.show_visual(true, window, cx),
             Act::Step(step) => self.step(step, cx),
             Act::HidePreset => {
@@ -817,8 +849,14 @@ impl Player {
                 self.save();
                 cx.quit();
             }
-            Act::Large | Act::Size(_) | Act::Grow(_) => self.resize(&act, screen_of(window, cx)),
+            Act::Large | Act::Size(_) | Act::Grow(_) => {
+                before = 0;
+                self.resize(&act);
+            }
             act => self.change(act, window),
+        }
+        if self.settings.size() < before {
+            self.say_size(before);
         }
         if !is_shown(self.active, &self.settings) {
             self.active = Pane::Main;
@@ -891,8 +929,14 @@ impl Player {
         self.scroll_to(self.first_row as i64);
     }
 
+    /// Finds out how large the player can be.
+    fn learn_screen(&mut self, window: &Window, cx: &App) {
+        let screen = screen_of(window, cx).map(|screen| screen.size);
+        self.settings.screen = screen.or(self.settings.screen);
+    }
+
     /// Changes the size of all windows. They stay on the screen.
-    fn resize(&mut self, act: &Act, screen: Option<Size<Pixels>>) {
+    fn resize(&mut self, act: &Act) {
         let settings = &mut self.settings;
         let wanted = match act {
             Act::Size(size) => *size,
@@ -900,8 +944,13 @@ impl Player {
             _ if settings.size() > ORIGINAL => ORIGINAL,
             _ => settings.larger,
         };
-        let size = settings.fitting(wanted, screen);
-        settings.set_size(size);
+        settings.set_size(settings.fitting(wanted));
+        self.say_size(wanted);
+    }
+
+    /// Says how large the player is, and why when it should be larger.
+    fn say_size(&mut self, wanted: u16) {
+        let size = self.settings.size();
         self.say(if size < wanted {
             format!("Size: {size}%, the largest for this screen")
         } else {
@@ -1240,7 +1289,8 @@ impl Player {
     fn take_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.visual = None;
         self.settings.is_out = false;
-        if is_shown(Pane::Milkdrop, &self.settings) {
+        if self.settings.has_milkdrop {
+            self.settings.show_milkdrop();
             // Its keys go on there.
             self.active = Pane::Milkdrop;
         }
@@ -1256,7 +1306,6 @@ impl Player {
             skins: &self.skins,
             folder: self.services.places.new_skins(),
             song: self.list.playing().map(|entry| entry.song.id.as_str()),
-            screen: None,
             preset: self.film.as_ref().map_or("", |film| film.read(cx).preset),
             parent: None,
         }
@@ -1321,8 +1370,8 @@ impl Player {
         if menu == Menu::Skins {
             self.look_for_skins();
         }
+        self.learn_screen(window, cx);
         let known = Known {
-            screen: screen_of(window, cx),
             parent: trail.last().copied(),
             ..self.known(cx)
         };

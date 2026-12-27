@@ -2115,9 +2115,24 @@ fn the_player_has_many_sizes(cx: &TestAppContext) {
     // Buttons are where they look to be.
     stage.press(Pane::Main, Act::Shuffle);
     assert!(stage.read(|player| player.settings.shuffles));
+    // There is no place for a third window in a size that two just fill.
+    stage.perform(Act::Show(Pane::Equalizer));
+    stage.perform(Act::Size(300));
+    assert_eq!(stage.words(), "Size: 300%");
+    stage.perform(Act::Show(Pane::Equalizer));
+    assert_eq!(sizes(&mut stage), largest);
+    assert_eq!(stage.words(), "Size: 250%, the largest for this screen");
+    stage.perform(Act::Shade(Pane::Equalizer));
+    assert_eq!(sizes(&mut stage).0, 300);
+    stage.perform(Act::Shade(Pane::Equalizer));
+    assert_eq!(sizes(&mut stage).0, 250);
+    // Neither is there for a longer playlist.
+    stage.keys("ctrl-tab ctrl-tab ctrl-shift-down");
+    assert_eq!(sizes(&mut stage), largest);
     // Graphics cards do not show more than this.
     stage.update(|player, _, cx| {
         player.settings.columns = 40;
+        player.settings.screen = None;
         cx.notify();
     });
     let list = stage.read(|player| player.shown[2].image.as_ref().unwrap().size(0));
@@ -2537,11 +2552,9 @@ fn the_playlist_can_be_larger(cx: &TestAppContext) {
     assert_eq!(wide, size(px(325.), px(232. + 203.)));
     stage.drag(Pane::List, (-900, -900));
     assert_eq!(extra(&stage), (0, 0, 2));
+    // Another row would be below the edge of the screen.
     stage.drag(Pane::List, (9000, 9000));
-    assert_eq!(
-        extra(&stage),
-        (settings::MOST_COLUMNS, settings::MOST_ROWS, 0)
-    );
+    assert_eq!(extra(&stage), (settings::MOST_COLUMNS, 25, 0));
     stage.up();
     stage.drag(Pane::List, (0, 0));
     assert_eq!(extra(&stage).0, settings::MOST_COLUMNS);
@@ -2742,9 +2755,55 @@ fn the_keyboard_can_pull_the_corners(cx: &TestAppContext) {
     assert_eq!(steps(&stage), ((0, 3), (1, 1)));
     stage.keys("ctrl-tab ctrl-shift-left ctrl-shift-down");
     assert_eq!(steps(&stage), ((0, 3), (0, 2)));
+    // Nobody sees how long a playlist is that shows only its title.
+    stage.keys("ctrl-tab ctrl-tab ctrl-tab ctrl-w ctrl-shift-down ctrl-w");
+    assert_eq!(steps(&stage), ((0, 3), (0, 2)));
     // A letter with the same keys means something else.
     stage.keys("ctrl-shift-k");
     assert!(!stage.read(|player| player.settings.has_milkdrop));
+}
+
+/// The desktop can move the player to another screen while nobody uses it.
+#[gpui::test]
+fn the_player_fits_on_the_screen_that_it_comes_to(cx: &TestAppContext) {
+    let songs = Settings {
+        size: Some(250),
+        ..settings("a")
+    };
+    let mut stage = Stage::new(&songs, cx);
+    let small = size(px(1366.), px(768.));
+    stage.update(|player, window, cx| {
+        assert_eq!(player.settings.size(), 250);
+        // As if the last screen had been this one.
+        player.settings.screen = Some(small);
+        player.perform(Act::Shuffle, window, cx);
+        assert_eq!(player.settings.size(), 250);
+        player.settings.screen = Some(small);
+        player.fit(window);
+    });
+    let height = |stage: &mut Stage| stage.cx.update(|window, _| window.viewport_size().height);
+    assert_eq!(height(&mut stage), px(711.));
+    stage.cx.deactivate_window();
+    assert_eq!(height(&mut stage), px(711.));
+    stage.cx.update(|window, _| window.activate_window());
+    stage.settle();
+    assert_eq!(height(&mut stage), px(1015.));
+}
+
+#[test]
+fn wayland_rounds_the_scale_of_a_screen_up() {
+    let screen = |x: f32, width: f32| Bounds::new(point(px(x), px(0.)), size(px(width), px(540.)));
+    assert_eq!(
+        real(screen(960., 960.), 1.25).size,
+        size(px(1536.), px(864.))
+    );
+    assert_eq!(
+        real(screen(960., 960.), 1.25).origin,
+        point(px(1536.), px(0.))
+    );
+    for scale in [1., 2.] {
+        assert_eq!(real(screen(1., 960.), scale), screen(1., 960.));
+    }
 }
 
 #[test]

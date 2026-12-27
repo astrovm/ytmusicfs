@@ -238,6 +238,11 @@ fn milkdrop_can_have_its_own_window(cx: &TestAppContext) {
         player.perform(Act::OwnWindow, window, cx);
         player.perform(Act::OwnWindow, window, cx);
     });
+    assert_eq!(stage.milkdrops(), (true, false));
+    stage.update(|player, window, cx| {
+        player.perform(Act::OwnWindow, window, cx);
+        player.perform(Act::FillScreen, window, cx);
+    });
     assert_eq!(stage.others().len(), 1);
     assert_eq!(stage.milkdrops(), (false, true));
     let is_whole = stage.other().update(|window, _| window.is_fullscreen());
@@ -279,6 +284,65 @@ fn milkdrop_can_have_its_own_window(cx: &TestAppContext) {
     other.simulate_keystrokes("ctrl-shift-k");
     stage.settle();
     assert_eq!(stage.milkdrops(), (false, false));
+}
+
+/// The menu of the player and the menu bar of a Mac are still there.
+#[gpui::test]
+fn the_menu_reaches_the_window_of_milkdrop(cx: &TestAppContext) {
+    let mut stage = Stage::new(&with_panel("a"), cx);
+    let is_whole = |stage: &mut Stage| stage.other().update(|window, _| window.is_fullscreen());
+    let names = |stage: &Stage| {
+        let items = stage
+            .cx
+            .read(|cx| stage.player.read(cx).menu_items(Menu::Milkdrop, cx));
+        let names = items.into_iter().map(|item| item.name);
+        names.rev().take(3).collect::<Vec<_>>()
+    };
+    stage.perform(Act::OwnWindow);
+    let there = ["Close MilkDrop", "Show in the player", "Full screen"];
+    assert_eq!(names(&stage), there);
+    for expected in [true, false] {
+        stage.perform(Act::FillScreen);
+        assert_eq!(stage.milkdrops(), (false, true));
+        assert_eq!(is_whole(&mut stage), expected);
+    }
+    stage.perform(Act::OwnWindow);
+    assert_eq!(stage.milkdrops(), (true, false));
+    assert!(stage.wishes().len() >= 2);
+    let back = ["Close MilkDrop", "In its own window", "Full screen"];
+    assert_eq!(names(&stage), back);
+    // One that is only there to fill the screen goes back.
+    stage.perform(Act::FillScreen);
+    assert!(is_whole(&mut stage));
+    stage.perform(Act::FillScreen);
+    assert_eq!(stage.milkdrops(), (true, false));
+}
+
+/// A wide playlist leaves less space than MilkDrop had before it left.
+#[gpui::test]
+fn milkdrop_comes_back_as_wide_as_the_screen_allows(cx: &TestAppContext) {
+    let songs = Settings {
+        size: Some(200),
+        panel: Some((9, 5)),
+        ..settings("a")
+    };
+    let mut stage = Stage::new(&songs, cx);
+    stage.perform(Act::OwnWindow);
+    stage.update(|player, window, cx| {
+        player.settings.columns = 14;
+        player.perform(Act::OwnWindow, window, cx);
+    });
+    // The playlist is 625 wide, and the screen 1920.
+    let now = |stage: &Stage| {
+        stage.read(|player| (player.settings.panel.unwrap(), player.settings.size()))
+    };
+    assert_eq!(now(&stage), ((2, 5), 200));
+    stage.perform(Act::OwnWindow);
+    stage.update(|player, _, _| player.settings.columns = 15);
+    // The button in the window of MilkDrop does the same as the menu.
+    stage.update(|player, _, _| player.settings.has_milkdrop = true);
+    stage.close_other();
+    assert_eq!(now(&stage), ((1, 5), 200));
 }
 
 #[gpui::test]
@@ -324,13 +388,15 @@ fn closing_the_panel_does_not_change_its_size(cx: &TestAppContext) {
     let panel = |stage: &Stage| stage.read(|player| player.settings.panel);
     // It is higher than the screen, but not wider.
     stage.update(|player, _, _| {
-        player.settings.set_size(300);
-        player.settings.panel = Some((9, 9));
+        player.settings.set_size(200);
+        player.settings.panel = Some((20, 20));
     });
     stage.keys("ctrl-shift-k");
-    assert_eq!(panel(&stage), Some((9, 9)));
+    assert_eq!(panel(&stage), Some((20, 20)));
     stage.keys("ctrl-shift-k");
-    assert_eq!(panel(&stage), Some((3, 9)));
+    assert_eq!(panel(&stage), Some((16, 20)));
+    // Everything is smaller instead.
+    assert_eq!(stage.read(|player| player.settings.size()), 150);
 }
 
 #[gpui::test]
@@ -399,6 +465,7 @@ fn the_panel_has_a_menu(cx: &TestAppContext) {
     pick(&mut stage, "In its own window");
     assert_eq!(stage.milkdrops(), (false, true));
     stage.close_other();
+    assert_eq!(stage.milkdrops(), (false, false));
     stage.keys("ctrl-shift-k");
     pick(&mut stage, "Close MilkDrop");
     assert_eq!(stage.milkdrops(), (false, false));

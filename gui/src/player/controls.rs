@@ -402,24 +402,19 @@ fn places_at(settings: &Settings, zoom: f32) -> impl Iterator<Item = (Pane, Boun
 /// The size of all visible windows together.
 #[must_use]
 pub fn whole(settings: &Settings) -> gpui::Size<Pixels> {
-    whole_at(settings, zoom(settings))
+    whole_in(settings, settings.size())
 }
 
-fn whole_at(settings: &Settings, zoom: f32) -> gpui::Size<Pixels> {
-    let places = places_at(settings, zoom);
+/// The same in another size, in percent.
+#[must_use]
+pub fn whole_in(settings: &Settings, size: u16) -> gpui::Size<Pixels> {
+    let places = places_at(settings, f32::from(size) / 100.);
     places.fold(gpui::Size::default(), |whole, (_, place)| {
         gpui::size(
             whole.width.max(place.right()),
             whole.height.max(place.bottom()),
         )
     })
-}
-
-/// Whether everything would be on the screen in this size, in percent.
-#[must_use]
-pub fn fits(settings: &Settings, size: u16, screen: gpui::Size<Pixels>) -> bool {
-    let whole = whole_at(settings, f32::from(size) / 100.);
-    whole.width <= screen.width && whole.height <= screen.height
 }
 
 /// Where the songs of the playlist are.

@@ -10,7 +10,7 @@ use gpui::{
 };
 
 use super::Player;
-use super::controls::{self, Act, Menu, Page, Pane};
+use super::controls::{Act, Menu, Page, Pane};
 use super::list::Order;
 use super::settings::{BarStyle, ORIGINAL, Picture, SIZES, STAYS, Settings, WaveStyle};
 use crate::desktop;
@@ -94,7 +94,6 @@ pub struct Known<'a> {
     pub folder: &'a Path,
     /// The ID of the current song.
     pub song: Option<&'a str>,
-    pub screen: Option<Size<Pixels>>,
     /// The preset that MilkDrop shows, if there is one.
     pub preset: &'static str,
     /// The menu that opened this one.
@@ -295,10 +294,9 @@ fn groups(menu: Menu, known: &Known) -> Vec<Group> {
         }
         Menu::Size => {
             let sizes = SIZES.map(|size| {
-                let is_large = |screen| !controls::fits(settings, size, screen);
                 Item::new(format!("{size}%"), Act::Size(size)).hint(if size == ORIGINAL {
                     "Like Winamp"
-                } else if known.screen.is_some_and(is_large) {
+                } else if settings.fitting(size) < size {
                     "Larger than the screen"
                 } else {
                     ""
@@ -411,9 +409,14 @@ fn milkdrop(known: &Known) -> Vec<Group> {
     if !known.settings.hidden_presets.is_empty() {
         presets.push(Item::new("Show all again", Act::ShowPresets));
     }
+    let other = if known.settings.is_out {
+        "Show in the player"
+    } else {
+        "In its own window"
+    };
     let mut places = vec![
         Item::new("Full screen", Act::FillScreen),
-        Item::new("In its own window", Act::OwnWindow),
+        Item::new(other, Act::OwnWindow),
     ];
     if Act::Show(Pane::Milkdrop).is_on(known.settings) == Some(true) {
         places.push(Item::new("Close MilkDrop", Act::CloseMilkdrop));
@@ -539,7 +542,7 @@ impl Open {
         cx: &App,
     ) -> Task<anyhow::Result<WindowHandle<View>>> {
         let owner = parent.window_handle();
-        let screen = parent.display(cx).map(|display| display.bounds());
+        let screen = super::screen_of(parent, cx);
         let height = self.items.iter().map(Item::height).sum();
         let (wanted, corner) = area(height, self.place, parent.bounds().origin, screen);
         let anchored = WindowKind::AnchoredPopup(popup::PopupOptions {
@@ -743,7 +746,6 @@ mod tests {
             skins,
             folder: Path::new("/skins"),
             song: None,
-            screen: None,
             preset: "",
             parent: None,
         }
@@ -840,33 +842,37 @@ mod tests {
             picture: Picture::Wave,
             ..Settings::default()
         };
-        let mut known = known(&settings, &[]);
+        let known = known(&settings, &[]);
         let hint = |menu, known: &Known, act: Act| {
             let items = items(menu, known);
             let item = items.iter().find(|item| item.act == act).unwrap();
             (item.hint.to_string(), item.mark(), item.end())
         };
-        let hints = |known: &Known| SIZES.map(|size| hint(Menu::Size, known, Act::Size(size)).0);
+        let hints = |screen| {
+            let settings = Settings {
+                screen,
+                ..settings.clone()
+            };
+            let known = Known {
+                settings: &settings,
+                ..known
+            };
+            SIZES.map(|size| hint(Menu::Size, &known, Act::Size(size)).0)
+        };
         for (menu, expected) in [(Menu::Size, "150%"), (Menu::Pictures, "Wave")] {
             let hint = hint(Menu::Main, &known, Act::Menu(menu));
             assert_eq!(hint, (expected.into(), "", "›"));
         }
-        let size = hint(Menu::Size, &known, Act::Size(150));
-        assert_eq!(size, (String::new(), "✓", ""));
-        assert_eq!(hints(&known), ["Like Winamp", "", "", "", "", "", "", ""]);
-        known.screen = Some(size_of(1000., 811.));
+        let chosen = hint(Menu::Size, &known, Act::Size(150));
+        assert_eq!(chosen, (String::new(), "✓", ""));
+        assert_eq!(hints(None), ["Like Winamp", "", "", "", "", "", "", ""]);
         let large = "Larger than the screen";
         assert_eq!(
-            hints(&known),
+            hints(Some(size(px(1000.), px(811.)))),
             ["Like Winamp", "", "", "", large, large, large, large]
         );
         // Even the original one can be too large.
-        known.screen = Some(size_of(1., 1.));
-        assert_eq!(hints(&known)[0], "Like Winamp");
-    }
-
-    fn size_of(width: f32, height: f32) -> Size<Pixels> {
-        size(px(width), px(height))
+        assert_eq!(hints(Some(size(px(1.), px(1.))))[0], "Like Winamp");
     }
 
     /// The menus say which keys do the same, so they have to be right.
