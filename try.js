@@ -16,7 +16,7 @@ function run(a) {
   } else if (a[0] == 'key') {
     for (const down of [true, false]) { const e = $.CGEventCreateKeyboardEvent(null, +a[1], down); if (a[2] == 'cmd') $.CGEventSetFlags(e, $.kCGEventFlagMaskCommand); if (a[2] == 'none' || !a[2]) $.CGEventSetFlags(e, 0); post(e); }
   } else {
-    const list = ObjC.deepUnwrap($.CFBridgingRelease ? $.CFBridgingRelease($.CGWindowListCopyWindowInfo(1, 0)) : ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1, 0)));
+const list = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1, 0)));
     return list.filter(w => /ytmusicfs/i.test(w.kCGWindowOwnerName)).map(w => [w.kCGWindowNumber, w.kCGWindowLayer, w.kCGWindowName, JSON.stringify(w.kCGWindowBounds)].join(' ')).join('\n');
   }
 }
