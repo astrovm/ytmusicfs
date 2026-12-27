@@ -6,14 +6,14 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # Branch coverage needs a nightly compiler. Pinned, because another one can count differently.
 toolchain=nightly-2026-09-20
 report=target/coverage.json
-packages=(ytmusicfs ytmusicfs-gui)
+packages=(ytmusicfs ytmusicfs-gui milkdrop)
 ignored=/tests/
 if [[ $(uname -s) == Darwin ]]; then
     # The usual folder is behind a link, and tests compare paths. They also mount many folders.
     TMPDIR=$(cd "${TMPDIR:-/tmp}" && pwd -P)
     export TMPDIR
     ulimit -n 8192
-    others=$(grep -rL 'target_os = "macos"' --include '*.rs' src gui/src | grep -v '_mac\.rs$')
+    others=$(grep -rL 'target_os = "macos"' --include '*.rs' src gui/src milkdrop/src | grep -v '_mac\.rs$')
     ignored+="|^$PWD/($(paste -sd '|' - <<<"$others"))$"
 fi
 # Without their names, the report leaves out every package except the main one.

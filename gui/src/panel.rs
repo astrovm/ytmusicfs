@@ -981,13 +981,18 @@ impl Render for Panel {
             .role(Role::Application)
             .aria_label(NAME)
             .track_focus(&self.focus)
-            .key_context("Panel")
             .size_full()
             .flex()
             .flex_col()
             .bg(theme.background)
             .text_color(theme.text)
             .text_base()
+            .child(self.tabs(theme, cx))
+            .child(content)
+            .children(self.notice(theme, cx));
+        // The frame has a button too.
+        frame::around(NAME, page, theme, window)
+            .key_context("Panel")
             .on_action(cx.listener(|this, Scroll(pages): &Scroll, _, cx| {
                 this.scroll_by(this.scroll.bounds().size.height * *pages, cx);
             }))
@@ -1003,10 +1008,6 @@ impl Render for Panel {
             .on_action(cx.listener(|this, _: &UsualText, _, cx| {
                 this.resize_text(TextSize::USUAL, cx);
             }))
-            .child(self.tabs(theme, cx))
-            .child(content)
-            .children(self.notice(theme, cx));
-        frame::around(NAME, page, theme, window)
     }
 }
 
@@ -1028,6 +1029,7 @@ pub const USUAL: gpui::Size<Pixels> = gpui::Size {
 mod tests {
     use super::*;
     use crate::backend::tests::{Fake, PLAN};
+    use crate::frame::tests::focus_the_frame;
     use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
     use serde_json::{Value, json};
     use std::cell::RefCell;
@@ -1754,6 +1756,24 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(fake.calls(), ["config set browser firefox"]);
+    }
+
+    #[gpui::test]
+    fn the_button_of_the_frame_leaves_the_keyboard(cx: &mut TestAppContext) {
+        let fake = Fake::default();
+        let (panel, cx) = open_view(&fake, cx);
+        focus_the_frame(cx);
+        assert_eq!(focused(cx), "Close");
+        cx.simulate_keystrokes("ctrl-=");
+        assert_eq!(panel.read_with(cx, |panel, _| panel.text_size.0), 18.);
+        for (key, name) in [("tab", "Home"), ("shift-tab", "Close"), ("tab", "Home")] {
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            assert_eq!(focused(cx), name);
+        }
+        focus_the_frame(cx);
+        cx.simulate_keystrokes("ctrl-w");
+        assert_eq!(cx.cx.windows().len(), 0);
     }
 
     #[gpui::test]

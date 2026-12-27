@@ -460,22 +460,6 @@ impl Render for Finder {
             .p(SPACE)
             .bg(theme.background)
             .text_color(theme.text)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let is_writing = this.field.focus_handle(cx).is_focused(window);
-                match key_name(&event.keystroke).as_str() {
-                    "enter" if is_writing => this.submit(window, cx),
-                    "escape" | "ctrl-w" => window.remove_window(),
-                    "ctrl-q" => cx.quit(),
-                    "ctrl-=" | "ctrl-+" | "ctrl-shift-=" | "ctrl-shift-+" => {
-                        this.resize_text(this.text_size.larger(), cx);
-                    }
-                    "ctrl--" => this.resize_text(this.text_size.smaller(), cx),
-                    "ctrl-0" => this.resize_text(TextSize::USUAL, cx),
-                    "shift-tab" => window.focus_prev(cx),
-                    "tab" => window.focus_next(cx),
-                    _ => {}
-                }
-            }))
             .when(page != Page::Preset, |body| {
                 let tabs = div().id("tabs").role(Role::TabList).child(row(tabs));
                 body.child(tabs)
@@ -503,7 +487,25 @@ impl Render for Finder {
                     .children(lines),
             )
             .children(below);
-        frame::around(NAME, body, theme, window)
+        // The frame has a button too.
+        frame::around(NAME, body, theme, window).on_key_down(cx.listener(
+            |this, event: &KeyDownEvent, window, cx| {
+                let is_writing = this.field.focus_handle(cx).is_focused(window);
+                match key_name(&event.keystroke).as_str() {
+                    "enter" if is_writing => this.submit(window, cx),
+                    "escape" | "ctrl-w" => window.remove_window(),
+                    "ctrl-q" => cx.quit(),
+                    "ctrl-=" | "ctrl-+" | "ctrl-shift-=" | "ctrl-shift-+" => {
+                        this.resize_text(this.text_size.larger(), cx);
+                    }
+                    "ctrl--" => this.resize_text(this.text_size.smaller(), cx),
+                    "ctrl-0" => this.resize_text(TextSize::USUAL, cx),
+                    "shift-tab" => window.focus_prev(cx),
+                    "tab" => window.focus_next(cx),
+                    _ => {}
+                }
+            },
+        ))
     }
 }
 
@@ -511,6 +513,7 @@ impl Render for Finder {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::frame::tests::focus_the_frame;
     use crate::player::controls::Act;
     use crate::player::tests::{Stage, nodes, settings};
     use crate::sound::deck::State;
@@ -829,6 +832,19 @@ mod tests {
         assert_eq!(desk.stage.others().len(), 0);
         let presets = desk.stage.read(|player| player.settings.presets.clone());
         assert_eq!(presets["Loud"].bands, [12.; 10]);
+    }
+
+    #[gpui::test]
+    fn the_button_of_the_frame_leaves_the_keyboard(cx: &TestAppContext) {
+        let mut desk = Desk::new(Page::Search, "", cx);
+        focus_the_frame(desk.cx);
+        assert!((0..5).any(|_| {
+            desk.keys("tab");
+            desk.is_writing()
+        }));
+        focus_the_frame(desk.cx);
+        desk.keys("escape");
+        assert_eq!(desk.stage.others().len(), 0);
     }
 
     #[gpui::test]

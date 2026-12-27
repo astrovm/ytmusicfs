@@ -14,7 +14,9 @@ async-channel = "2.5.0"
 futures = "0.3.32"
 gpui = { version = "0.3.0", default-features = false }
 gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
+include_dir = "0.7.4"
 image = { version = "0.25.10", default-features = false, features = ["bmp", "png"] }
+milkdrop = { path = "../milkdrop" }
 rustfft = "6.4.1"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

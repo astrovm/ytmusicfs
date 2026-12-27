@@ -14,6 +14,8 @@ on:
     paths:
       - src/**
       - gui/**
+      - milkdrop/**
+      - third_party/**
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
@@ -32,6 +34,9 @@ on:
     paths:
       - '**/Cargo.toml'
       - Cargo.lock
+      - milkdrop/CMakeLists.txt
+      - milkdrop/build.rs
+      - third_party/**
       - rust-toolchain.toml
       - .github/workflows/mutants.yml
   schedule:
@@ -65,6 +70,7 @@ jobs:
         with:
           # The merge commit and its first parent, the base branch.
           fetch-depth: 2
+          submodules: recursive
       - name: Set up Rust toolchain
         run: rustup show
       - name: Install cargo-mutants
@@ -94,6 +100,7 @@ jobs:
         with:
           # The merge commit and its first parent, the base branch.
           fetch-depth: 2
+          submodules: recursive
       - name: Set up Rust toolchain
         run: rustup show
       # Pull requests can only restore caches saved on main: the cache job saves this one.
@@ -111,9 +118,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fuse3 \
-            libfontconfig-dev libfreetype-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            fonts-dejavu-core libegl1 libgl1-mesa-dri mesa-vulkan-drivers pulseaudio \
-            pulseaudio-utils xdotool xvfb
+            libegl-dev libfontconfig-dev libfreetype-dev libgl-dev libxcb1-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev fonts-dejavu-core libegl1 libgl1-mesa-dri mesa-vulkan-drivers \
+            pulseaudio pulseaudio-utils xdotool xvfb
       - name: Mutate the changed code
         # Missed mutants (2) and timeouts (3) are findings for the comment.
         # Anything else is a broken run.
@@ -191,6 +198,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
       - name: Set up Rust toolchain
         run: rustup show
       # Saves at the end of the job, unless this exact build is already there. It never starts from
@@ -207,8 +216,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libfontconfig-dev libfreetype-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
-          cargo test --no-run --profile mutants --package ytmusicfs --package ytmusicfs-gui --locked
+            libegl-dev libfontconfig-dev libfreetype-dev libgl-dev libxcb1-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev
+          cargo test --no-run --profile mutants --locked \
+            --package ytmusicfs --package ytmusicfs-gui --package milkdrop
 
   plan:
     name: Mutants / Plan
@@ -241,6 +252,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
       - name: Set up Rust toolchain
         run: rustup show
       - name: Cache Rust build
@@ -257,9 +270,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fuse3 \
-            libfontconfig-dev libfreetype-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            fonts-dejavu-core libegl1 libgl1-mesa-dri mesa-vulkan-drivers pulseaudio \
-            pulseaudio-utils xdotool xvfb
+            libegl-dev libfontconfig-dev libfreetype-dev libgl-dev libxcb1-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev fonts-dejavu-core libegl1 libgl1-mesa-dri mesa-vulkan-drivers \
+            pulseaudio pulseaudio-utils xdotool xvfb
       - name: Mutate part ${{ matrix.part }}
         # Missed mutants (2) and timeouts (3) are the findings; the report
         # job lists them. Anything else is a broken run.

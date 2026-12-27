@@ -42,6 +42,7 @@ copy_licenses() {
         echo
         cat "$crates"symphonia-0.*/LICENSE
     } >"$folder/SYMPHONIA-LICENSE"
+    cp milkdrop/LICENSES.txt "$folder/MILKDROP-LICENSES"
 }
 
 # Every size of the icon, in the file that a Mac wants.
@@ -118,7 +119,8 @@ case "${1:-}" in
         cp packaging/AppRun "$app/"
         cp "$programs"/ytmusicfs{,-gui} "$app/usr/bin/"
         cp -r "$programs/lib" "$app/usr/"
-        cp LICENSE "$programs"/{GPUI,SYMPHONIA}-LICENSE "$share/licenses/ytmusicfs/"
+        cp LICENSE "$programs"/{GPUI-LICENSE,SYMPHONIA-LICENSE,MILKDROP-LICENSES} \
+            "$share/licenses/ytmusicfs/"
         install -Dm644 -t "$share/metainfo" "packaging/$id.metainfo.xml"
         install -Dm644 -t "$share/applications" "packaging/$id.desktop"
         install -Dm644 gui/assets/icon.svg "$share/icons/hicolor/scalable/apps/$id.svg"
