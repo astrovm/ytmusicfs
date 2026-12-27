@@ -958,9 +958,8 @@ impl Player {
             this.update_in(cx, |this, window, cx| {
                 let screen = screen_of(window, cx).map(|screen| screen.size);
                 let now = this.size;
-                if let Some(place) = screen.map(|screen| screen.min(&now))
-                    && place != now
-                {
+                let place = screen.map_or(now, |screen| screen.min(&now));
+                if place != now {
                     this.settings.use_screen(screen);
                     this.settings.place = Some(place);
                     this.fit(window);
