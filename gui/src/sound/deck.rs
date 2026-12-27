@@ -1169,17 +1169,19 @@ pub mod tests {
 
     #[test]
     fn what_nobody_hears_stops_at_once() {
-        let deck = deck();
+        let shelf = Arc::new(Shelf::default());
+        let deck = Deck::new(Arc::clone(&shelf) as Arc<dyn Songs>);
         deck.play(&song("tone"));
         hear(&deck, 0.1, 44_100);
         deck.pause();
         deck.fade_out();
         assert_eq!(deck.status().state, State::Stopped);
-        // This one has not arrived.
-        deck.play(&song("missing"));
+        shelf.is_slow.store(true, Ordering::Relaxed);
+        deck.play(&song("tone"));
         assert!(deck.status().waits);
         deck.fade_out();
         assert_eq!(deck.status().state, State::Stopped);
+        shelf.is_slow.store(false, Ordering::Relaxed);
     }
 
     #[test]
