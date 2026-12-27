@@ -409,6 +409,7 @@ impl Render for Visual {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::frame::tests::focus_the_frame;
     use crate::player::controls::Act;
     use crate::player::tests::{Stage, nodes, settings};
     use gpui::{KeyUpEvent, Keystroke, Modifiers, MouseButton, TestAppContext, VisualTestContext};
@@ -722,34 +723,15 @@ mod tests {
     #[gpui::test]
     fn the_button_of_the_frame_leaves_the_keyboard(cx: &TestAppContext) {
         let mut wall = Wall::new(&settings(""), cx);
-        let window = wall.cx.update(|window, _| window.window_handle());
-        let tiling = gpui::Tiling::default();
-        let frame = gpui::Decorations::Client { tiling };
-        wall.cx.simulate_window_decorations_change(window, frame);
-        wall.wait(PAUSE);
-        let close = wall.cx.debug_bounds("Close").unwrap().center();
-        let (right, none) = (MouseButton::Right, Modifiers::none());
-        for is_pointer in [true, false] {
-            if is_pointer {
-                wall.cx.simulate_mouse_down(close, right, none);
-                wall.cx.simulate_mouse_up(close, right, none);
-            } else {
-                wall.keys("shift-tab");
-            }
-            wall.wait(REST);
-            assert!(wall.is_quiet());
-            wall.keys("h");
-            assert_eq!(wall.steps(), [Step::Cut]);
-            // The next button is one of the others.
-            wall.keys("tab");
-            wall.wait(REST);
-            assert!(!wall.is_quiet());
-            wall.visual
-                .clone()
-                .update_in(wall.cx, |visual, window, cx| {
-                    visual.focus.focus(window, cx);
-                });
-        }
+        focus_the_frame(wall.cx);
+        wall.wait(REST);
+        assert!(wall.is_quiet());
+        wall.keys("h");
+        assert_eq!(wall.steps(), [Step::Cut]);
+        // The next button is one of the others.
+        wall.keys("tab");
+        wall.wait(REST);
+        assert!(!wall.is_quiet());
         wall.keys("shift-tab enter");
         assert!(!wall.is_open());
     }
