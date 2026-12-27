@@ -195,6 +195,8 @@ pub struct Clicked {
     size: u16,
     /// The smallest place on the screen at one of several clicks.
     place: Option<Size<Pixels>>,
+    /// How many steps MilkDrop was wider than the smallest one, if it was there.
+    panel: Option<i32>,
 }
 
 /// What someone chose about how large everything is.
@@ -256,10 +258,11 @@ impl Settings {
         };
         let before = Layout::new(self, size, clicked.place);
         let steps = |now: Steps, before: Steps| (now.0.min(before.0), now.1.min(before.1));
+        let panel = steps(now.panel, before.panel);
         Layout {
             size: now.size,
             list: steps(now.list, before.list),
-            panel: steps(now.panel, before.panel),
+            panel: steps(panel, (clicked.panel.unwrap_or(panel.0), panel.1)),
         }
     }
 
@@ -271,9 +274,12 @@ impl Settings {
     /// Someone clicks on the player, and maybe again.
     pub fn hold(&mut self) {
         let before = self.clicked.and_then(|clicked| clicked.place);
+        let now = self.layout();
+        let has_panel = controls::is_shown(Pane::Milkdrop, self);
         self.clicked = Some(Clicked {
-            size: self.size(),
+            size: now.size,
             place: least([before, self.space()]),
+            panel: has_panel.then_some(now.panel.0),
         });
     }
 
@@ -328,19 +334,20 @@ impl Settings {
             _ => wish.list,
         };
         let (before, size) = (controls::steps(pane, self), self.size());
+        let clicked = self.clicked.take();
         let columns = columns.clamp(0, MOST_COLUMNS);
         let columns = self.last_fitting(size, pane, (before.0, columns), |to| (to, before.1));
         let rows = rows.clamp(0, MOST_ROWS);
         let rows = self.last_fitting(size, pane, (before.1, rows), |to| (columns, to));
         if (columns, rows) == before {
             self.set_wish(wish);
+            self.clicked = clicked;
             return;
         }
         // It can be smaller than what someone chose, and only one direction has changed.
         let keep = |new, before, chosen| if new == before { chosen } else { new };
         let columns = keep(columns, before.0, chosen.0);
         self.set_steps(pane, (columns, keep(rows, before.1, chosen.1)));
-        self.clicked = None;
         if self.size() != size {
             self.most = Some(size);
         }
@@ -743,6 +750,32 @@ mod tests {
         assert_eq!(settings.layout(), small);
         settings.clicked = None;
         assert_eq!(settings.layout(), large);
+    }
+
+    /// In a smaller size, there is place for more of it.
+    #[test]
+    fn a_click_does_not_make_milkdrop_wider() {
+        let mut settings = on_screen(1280., 1024.);
+        settings.show_milkdrop();
+        assert_eq!((settings.size(), settings.layout().panel.0), (200, 3));
+        settings.hold();
+        settings.place = Some(gpui::size(px(1366.), px(768.)));
+        settings.screen = settings.place;
+        let seen = settings.layout();
+        assert_eq!((seen.size, seen.panel.0), (175, 3));
+        settings.hold();
+        assert_eq!(settings.layout(), seen);
+        // Someone who pulls its corner wants that, or lets it go where it was.
+        let mut pulled = settings.clone();
+        pulled.stretch(Pane::Milkdrop, seen.panel);
+        assert_eq!(pulled, settings);
+        pulled.stretch(Pane::Milkdrop, (9, seen.panel.1));
+        assert_eq!((pulled.size(), pulled.layout().panel.0), (175, 9));
+        // One that was not there comes as large as it can be.
+        settings.has_milkdrop = false;
+        settings.hold();
+        settings.show_milkdrop();
+        assert_eq!(settings.layout().panel.0, 5);
     }
 
     #[test]

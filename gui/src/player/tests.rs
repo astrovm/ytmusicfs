@@ -3027,6 +3027,36 @@ fn sizes_change_from_what_someone_sees_after_a_click(cx: &TestAppContext) {
     }
 }
 
+/// The size after a click that nobody has seen yet.
+#[gpui::test]
+fn only_a_smaller_size_is_said(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    let words = |stage: &Stage| {
+        stage.read(|player| player.message.as_ref().map(|message| message.words.clone()))
+    };
+    stage.perform(Act::Size(400));
+    assert_eq!(size_of(&stage), 250);
+    stage.press(Pane::Main, Act::Show(Pane::Equalizer));
+    stage.update(|player, _, _| player.message = None);
+    stage.keys("alt-g");
+    assert_eq!((size_of(&stage), words(&stage)), (250, None));
+    // Someone has seen the larger one now.
+    stage.press(Pane::Main, Act::Show(Pane::Equalizer));
+    wait(&mut stage);
+    assert_eq!((size_of(&stage), words(&stage)), (300, None));
+    stage.keys("alt-g");
+    let expected = "Size: 250%, the largest for this screen";
+    assert_eq!(words(&stage).unwrap(), expected);
+    // Another screen makes it smaller, and not the key.
+    stage.update(|player, _, _| {
+        player.message = None;
+        player.settings.screen = Some(size(px(9000.), px(9000.)));
+    });
+    assert_eq!(size_of(&stage), 400);
+    stage.keys("alt-g");
+    assert_eq!((size_of(&stage), words(&stage)), (300, None));
+}
+
 /// The player is in front again after a small screen, and there is place for its size now.
 fn come_back(stage: &mut Stage) {
     stage.cx.deactivate_window();

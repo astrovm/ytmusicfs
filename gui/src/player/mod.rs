@@ -764,7 +764,7 @@ impl Player {
         // The next song can have begun since the last tick.
         self.follow();
         self.learn_screen(window, cx);
-        let mut before = self.settings.size();
+        let mut before = self.settings.size().min(seen);
         match act {
             Act::Previous => self.go(false),
             Act::Next => self.go(true),
