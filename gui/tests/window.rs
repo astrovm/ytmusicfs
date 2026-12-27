@@ -292,15 +292,18 @@ fn the_windows_stay_above_others() {
                 .map(window => window.kCGWindowLayer + ' ' + Math.round(window.kCGWindowBounds.Width))
                 .join('\\n');
         }";
-    const OPEN_SETTINGS: &str = "
+    // Holds Command, and presses the key with this number.
+    const PRESS: &str = "
         ObjC.import('CoreGraphics');
-        function run([program]) {
+        function run([program, key]) {
             for (const isDown of [true, false]) {
-                const comma = $.CGEventCreateKeyboardEvent(null, 43, isDown);
-                $.CGEventSetFlags(comma, $.kCGEventFlagMaskCommand);
-                $.CGEventPostToPid(program, comma);
+                const event = $.CGEventCreateKeyboardEvent(null, Number(key), isDown);
+                $.CGEventSetFlags(event, $.kCGEventFlagMaskCommand);
+                $.CGEventPostToPid(program, event);
             }
         }";
+    const COMMA: &str = "43";
+    const Q: &str = "12";
     const FILL_SCREEN: &str = "
         function run([program]) {
             const programs = Application('System Events').processes;
@@ -314,15 +317,16 @@ fn the_windows_stay_above_others() {
         let saved = format!(r#"{{"is_double": false, "is_above": {is_above}}}"#);
         fs::write(user.path(".config/ytmusicfs/player.json"), saved).unwrap();
         let (mut window, _output) = user.open("", &[]);
-        let ask = |script: &str| {
+        let program = window.id().to_string();
+        let ask = |script: &str, key: &str| {
             let mut ask = Command::new("osascript");
-            ask.args(["-l", "JavaScript", "-e", script, &window.id().to_string()]);
+            ask.args(["-l", "JavaScript", "-e", script, &program, key]);
             let output = ask.output().unwrap();
             assert!(output.status.success(), "{output:?}");
             String::from_utf8(output.stdout).unwrap()
         };
         let look = || -> Vec<(u32, u32)> {
-            let seen = ask(LOOK);
+            let seen = ask(LOOK, "");
             let windows = seen.lines().filter_map(|window| window.split_once(' '));
             windows
                 .map(|(level, width)| (level.parse().unwrap(), width.parse().unwrap()))
@@ -331,20 +335,20 @@ fn the_windows_stay_above_others() {
         eventually("the player", || !look().is_empty());
         settle();
         let alone = look();
-        ask(OPEN_SETTINGS);
+        ask(PRESS, COMMA);
         eventually("the settings, if this test may press keys", || {
             look().len() == 2
         });
         settle();
         let both = look();
-        ask(FILL_SCREEN);
+        ask(FILL_SCREEN, "");
         eventually("the large settings", || {
             look().iter().any(|(_, width)| *width > 1000)
         });
         settle();
         let full = look();
-        window.kill().unwrap();
-        window.wait().unwrap();
+        ask(PRESS, Q);
+        assert_eq!(window.wait().unwrap().code(), Some(0));
         let levels = |windows: &[(u32, u32)]| -> Vec<u32> {
             windows.iter().map(|(level, _)| *level).collect()
         };

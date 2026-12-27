@@ -6,7 +6,7 @@ use gpui::{
 };
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
-    NSApplication, NSFloatingWindowLevel, NSNormalWindowLevel, NSPanel, NSWindowCollectionBehavior,
+    NSApplication, NSFloatingWindowLevel, NSNormalWindowLevel, NSWindowCollectionBehavior,
     NSWindowStyleMask,
 };
 
@@ -121,10 +121,6 @@ pub fn follow() {
         .filter(|window| usual.contains(&window.level()))
     {
         window.setLevel(level);
-        if window.downcast_ref::<NSPanel>().is_some() {
-            // Dialogs are as macOS makes them.
-            continue;
-        }
         // Without this, a window above the others would cover one that fills the screen, and could
         // not fill it itself.
         let mut behavior = NSWindowCollectionBehavior::Managed;
