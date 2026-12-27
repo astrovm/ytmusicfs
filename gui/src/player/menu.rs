@@ -97,8 +97,8 @@ pub struct Known<'a> {
     pub screen: Option<Size<Pixels>>,
     /// The preset that MilkDrop shows, if there is one.
     pub preset: &'static str,
-    /// Another menu opened this one.
-    pub has_parent: bool,
+    /// The menu that opened this one.
+    pub parent: Option<Menu>,
 }
 
 type Group = (&'static str, Vec<Item>);
@@ -115,7 +115,7 @@ pub struct Card {
 pub fn cards(known: &Known) -> Vec<Card> {
     let known = Known {
         // The settings have all of them already.
-        has_parent: true,
+        parent: Some(Menu::Main),
         ..*known
     };
     let part = |menu, wants: fn(&Act) -> bool| {
@@ -138,7 +138,10 @@ pub fn cards(known: &Known) -> Vec<Card> {
         ("Skin", part(Menu::Skins, any).collect()),
         (
             "Visualization",
-            part(Menu::Pictures, |act| !matches!(act, Act::Show(_))).collect(),
+            part(Menu::Pictures, |act| {
+                !matches!(act, Act::Show(_) | Act::Menu(_))
+            })
+            .collect(),
         ),
         (
             "MilkDrop",
@@ -164,8 +167,8 @@ pub fn cards(known: &Known) -> Vec<Card> {
 #[must_use]
 pub fn items(menu: Menu, known: &Known) -> Vec<Item> {
     let mut groups = groups(menu, known);
-    if known.has_parent {
-        let back = Item::new("Back", Act::Back).hint(menu.name());
+    if let Some(parent) = known.parent {
+        let back = Item::new("Back", Act::Back).hint(parent.name());
         groups.insert(0, ("", vec![back]));
     }
     let groups = groups.into_iter().filter(|group| !group.1.is_empty());
@@ -272,7 +275,7 @@ fn groups(menu: Menu, known: &Known) -> Vec<Group> {
         ],
         Menu::Options => {
             // The menu above has these too.
-            let mut groups = if known.has_parent {
+            let mut groups = if known.parent.is_some() {
                 Vec::new()
             } else {
                 vec![
@@ -337,7 +340,13 @@ fn groups(menu: Menu, known: &Known) -> Vec<Group> {
                     item("Solid", Act::Wave(WaveStyle::Solid)),
                 ],
             ),
-            ("", vec![item("MilkDrop", Act::Show(Pane::Milkdrop))]),
+            (
+                Pane::Milkdrop.name(),
+                vec![
+                    item("Show MilkDrop", Act::Show(Pane::Milkdrop)),
+                    item("Presets and full screen", Act::Menu(Menu::Milkdrop)),
+                ],
+            ),
         ],
         Menu::Milkdrop => milkdrop(known),
         Menu::Skins => skins(known),
@@ -389,15 +398,25 @@ fn groups(menu: Menu, known: &Known) -> Vec<Group> {
 }
 
 fn milkdrop(known: &Known) -> Vec<Group> {
-    let mut presets = vec![
-        Item::new("Next preset", Act::Step(Step::Next)),
-        Item::new("Previous preset", Act::Step(Step::Previous)),
-    ];
+    let mut presets = Vec::new();
+    if !known.preset.is_empty() {
+        presets.extend([
+            Item::new("Next preset", Act::Step(Step::Next)),
+            Item::new("Previous preset", Act::Step(Step::Previous)),
+        ]);
+    }
     if can_hide(known.preset, known.settings) {
         presets.push(Item::new("Do not show again", Act::HidePreset));
     }
     if !known.settings.hidden_presets.is_empty() {
         presets.push(Item::new("Show all again", Act::ShowPresets));
+    }
+    let mut places = vec![
+        Item::new("Full screen", Act::FillScreen),
+        Item::new("In its own window", Act::OwnWindow),
+    ];
+    if Act::Show(Pane::Milkdrop).is_on(known.settings) == Some(true) {
+        places.push(Item::new("Close MilkDrop", Act::CloseMilkdrop));
     }
     vec![
         (known.preset, presets),
@@ -407,14 +426,7 @@ fn milkdrop(known: &Known) -> Vec<Group> {
                 .map(|(stay, name)| Item::new(name, Act::Stay(stay)))
                 .into(),
         ),
-        (
-            "",
-            vec![
-                Item::new("Full screen", Act::FillScreen),
-                Item::new("In its own window", Act::OwnWindow),
-                Item::new("Close MilkDrop", Act::Show(Pane::Milkdrop)),
-            ],
-        ),
+        ("", places),
     ]
 }
 
@@ -679,7 +691,7 @@ impl Render for View {
                 let line = div().border_t_1().border_color(theme.border);
                 let space = div().h(px(item.height() - ROW)).pt_1();
                 space.child(line).when(!title.is_empty(), |line| {
-                    let title = div().px_3().pt_2().text_xs().child(title);
+                    let title = div().px_3().pt_2().text_xs().truncate().child(title);
                     line.child(title.text_color(theme.muted))
                 })
             });
@@ -730,7 +742,7 @@ mod tests {
             song: None,
             screen: None,
             preset: "",
-            has_parent: false,
+            parent: None,
         }
     }
 
@@ -753,12 +765,12 @@ mod tests {
             (Menu::Playback, "Previous song", 17, 5),
             (Menu::Options, "Settings…", 6, 2),
             (Menu::Size, "Larger", 10, 1),
-            (Menu::Pictures, "--Show", 12, 4),
+            (Menu::Pictures, "--Show", 13, 4),
             (Menu::Remove, "Remove repeated songs", 2, 0),
             (Menu::Sort, "Sort by title", 5, 0),
             (Menu::Misc, "Jump to a song…", 4, 0),
             (Menu::Song, "Play", 5, 1),
-            (Menu::Milkdrop, "Next preset", 10, 2),
+            (Menu::Milkdrop, STAYS[0].1, 7, 1),
         ] {
             let names = names(menu, &known);
             assert_eq!(names[0], first);
@@ -766,7 +778,7 @@ mod tests {
             assert_eq!((names.len() - lines, lines), (items, groups), "{menu:?}");
         }
         // Nothing is there twice on the way.
-        known.has_parent = true;
+        known.parent = Some(Menu::Main);
         assert_eq!(
             names(Menu::Options, &known),
             [
@@ -778,7 +790,21 @@ mod tests {
             ]
         );
         let back = &items(Menu::Options, &known)[0];
-        assert_eq!((back.mark(), back.end(), &*back.hint), ("‹", "", "Options"));
+        assert_eq!((back.mark(), back.end(), &*back.hint), ("‹", "", "Menu"));
+    }
+
+    #[test]
+    fn only_a_milkdrop_that_is_there_can_be_closed() {
+        let mut settings = Settings::default();
+        let end = |settings: &Settings| {
+            let items = items(Menu::Milkdrop, &known(settings, &[]));
+            let last = items.last().unwrap();
+            (last.name.to_string(), last.mark())
+        };
+        assert_eq!(end(&settings), ("In its own window".into(), ""));
+        settings.is_out = true;
+        // It is no switch.
+        assert_eq!(end(&settings), ("Close MilkDrop".into(), ""));
     }
 
     #[test]
@@ -845,6 +871,7 @@ mod tests {
         let settings = Settings::default();
         let mut known = known(&settings, &[]);
         known.song = Some("a");
+        known.preset = "Ana";
         let menus = [
             Menu::Main,
             Menu::Playback,
@@ -893,7 +920,7 @@ mod tests {
             let found = view::act_in(pane, name).or_else(|| view::act(name, pane));
             assert_eq!(found, Some(act), "{name}");
         }
-        assert_eq!(count, 58);
+        assert_eq!(count, 57);
     }
 
     #[test]

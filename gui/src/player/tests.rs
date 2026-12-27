@@ -2087,10 +2087,14 @@ fn the_player_has_many_sizes(cx: &TestAppContext) {
     let spot = stage.place(Pane::Main, &Control::Button(Act::Large));
     stage.down(Pane::Main, spot, |event| event.button = MouseButton::Right);
     stage.pick("400%");
-    assert_eq!(
-        sizes(&mut stage),
-        (400, size(px(1100.), px(1624.)), (2200, 928))
-    );
+    let largest = (250, size(px(688.), px(1015.)), (1376, 580));
+    assert_eq!(sizes(&mut stage), largest);
+    assert_eq!(stage.words(), "Size: 250%, the largest for this screen");
+    stage.keys("ctrl-+");
+    assert_eq!(sizes(&mut stage), largest);
+    stage.keys("ctrl-d ctrl-d");
+    assert_eq!(sizes(&mut stage), largest);
+    assert_eq!(stage.words(), "Size: 250%");
     // Buttons are where they look to be.
     stage.press(Pane::Main, Act::Shuffle);
     assert!(stage.read(|player| player.settings.shuffles));
@@ -2671,6 +2675,59 @@ fn the_keyboard_moves_the_equalizer(cx: &TestAppContext) {
     stage.keys("ctrl-tab ctrl-tab s");
     assert_eq!(stage.read(|player| player.active), Pane::Main);
     assert!(settings(&stage).shuffles);
+}
+
+#[gpui::test]
+fn the_menu_key_opens_the_menu_of_the_window(cx: &TestAppContext) {
+    let songs = Settings {
+        has_milkdrop: true,
+        ..settings("tone")
+    };
+    let mut stage = Stage::new(&songs, cx);
+    for menu in [
+        Menu::Main,
+        Menu::Presets,
+        Menu::Song,
+        Menu::Milkdrop,
+        Menu::Main,
+    ] {
+        for key in ["menu", "shift-f10"] {
+            stage.keys(key);
+            let kind = stage.read(|player| player.menu.as_ref().map(|menu| menu.kind));
+            assert_eq!(kind, Some(menu), "{key}");
+            stage.keys("escape");
+        }
+        stage.keys("ctrl-tab");
+    }
+}
+
+#[gpui::test]
+fn the_keyboard_can_pull_the_corners(cx: &TestAppContext) {
+    let songs = Settings {
+        has_milkdrop: true,
+        panel: Some((1, 1)),
+        ..settings("tone")
+    };
+    let mut stage = Stage::new(&songs, cx);
+    let steps = |stage: &Stage| {
+        let list = |player: &Player| (player.settings.columns, player.settings.rows);
+        stage.read(|player| (list(player), player.settings.panel.unwrap()))
+    };
+    let start = ((0, 2), (1, 1));
+    // The others have one size.
+    stage.keys("ctrl-shift-right ctrl-tab ctrl-shift-down");
+    assert_eq!(steps(&stage), start);
+    stage.keys("ctrl-tab ctrl-shift-right ctrl-shift-down ctrl-shift-down");
+    assert_eq!(steps(&stage), ((1, 4), (1, 1)));
+    let window = stage.cx.update(|window, _| window.viewport_size());
+    assert_eq!(window.height, px(464.));
+    stage.keys("ctrl-shift-left ctrl-shift-left ctrl-shift-up");
+    assert_eq!(steps(&stage), ((0, 3), (1, 1)));
+    stage.keys("ctrl-tab ctrl-shift-left ctrl-shift-down");
+    assert_eq!(steps(&stage), ((0, 3), (0, 2)));
+    // A letter with the same keys means something else.
+    stage.keys("ctrl-shift-k");
+    assert!(!stage.read(|player| player.settings.has_milkdrop));
 }
 
 #[test]

@@ -2,14 +2,15 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext as _, AsyncApp, Bounds, Entity, GraphicalEnvironment, Pixels, QuitMode, Size,
-    Task, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
-    WindowHandle, WindowOptions, WindowingRequest, px,
+    App, AppContext as _, AsyncApp, Bounds, Entity, GraphicalEnvironment, Pixels, PlatformDisplay,
+    QuitMode, Size, Task, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
+    WindowDecorations, WindowHandle, WindowOptions, WindowingRequest, px,
 };
 
 use crate::backend::Backend;
@@ -58,7 +59,11 @@ fn options(title: &str, usual: Size<Pixels>, screen: Bounds<Pixels>) -> WindowOp
 
 /// The player draws everything itself, up to its edges.
 fn player_options(settings: &Settings, screen: Bounds<Pixels>) -> WindowOptions {
+    let whole = controls::whole(settings);
+    let bounds = Bounds::centered_at(screen.center(), whole);
     WindowOptions {
+        // Its size already depends on the screen.
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: None,
         window_decorations: Some(WindowDecorations::Client),
         window_background: WindowBackgroundAppearance::Transparent,
@@ -67,7 +72,7 @@ fn player_options(settings: &Settings, screen: Bounds<Pixels>) -> WindowOptions 
             appears_transparent: true,
             ..TitlebarOptions::default()
         }),
-        ..options("YTMusicFS", controls::whole(settings), screen)
+        ..options("YTMusicFS", whole, screen)
     }
 }
 
@@ -164,12 +169,24 @@ async fn open(cx: &mut AsyncApp, services: Services) -> anyhow::Result<WindowHan
     Ok(window)
 }
 
+/// The size of the first screen. Wayland does not say which one that is, so it can also be the
+/// largest one.
+fn largest(
+    first: Option<Size<Pixels>>,
+    others: impl Iterator<Item = Size<Pixels>>,
+) -> Option<Size<Pixels>> {
+    first.or_else(|| others.reduce(|one, other| one.max(&other)))
+}
+
 /// Opens the player as it was left.
 pub fn open_player(services: Services, cx: &mut App) -> Task<anyhow::Result<WindowHandle<Player>>> {
     panel::setup(cx);
     let screen = Bounds::maximized(None, cx);
     let mut settings = Settings::load(&services.places.settings);
-    settings.fit(screen.size);
+    let size = |display: Rc<dyn PlatformDisplay>| display.bounds().size;
+    let others = cx.displays().into_iter().map(size);
+    let known = largest(cx.primary_display().map(size), others);
+    settings.set_size(settings.fitting(settings.size(), known));
     let options = player_options(&settings, screen);
     cx.open_window(options, move |window, cx| {
         desktop::show(window);
@@ -292,8 +309,32 @@ mod tests {
     }
 
     #[test]
+    fn the_largest_screen_counts_when_none_is_the_first() {
+        let one = |width: f32, height: f32| size(px(width), px(height));
+        let others = || [one(1., 4.), one(3., 2.)].into_iter();
+        assert_eq!(largest(Some(one(1., 1.)), others()), Some(one(1., 1.)));
+        assert_eq!(largest(None, others()), Some(one(3., 4.)));
+        assert_eq!(largest(None, std::iter::empty()), None);
+    }
+
+    #[gpui::test]
+    fn the_player_is_never_larger_than_the_screen(cx: &TestAppContext) {
+        for (chosen, fitting) in [(None, 200), (Some(400), 250), (Some(100), 100)] {
+            let before = Settings {
+                size: chosen,
+                ..Settings::default()
+            };
+            let stage = Stage::new(&before, cx);
+            let now = stage.read(|player| (player.settings.size, player.settings.larger));
+            let larger = if fitting > 100 { fitting } else { 200 };
+            assert_eq!(now, (Some(fitting), larger));
+        }
+    }
+
+    #[test]
     fn the_player_has_no_frame() {
-        let screen = Bounds::new(Point::default(), size(px(1920.), px(1080.)));
+        // Wayland does not always say how large the screen is.
+        let screen = Bounds::new(Point::default(), size(px(1024.), px(400.)));
         let options = player_options(&settings(""), screen);
         assert_eq!(options.window_decorations, Some(WindowDecorations::Client));
         assert_eq!(

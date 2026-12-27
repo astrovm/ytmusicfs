@@ -328,15 +328,7 @@ impl Player {
                     steps(spot.0 - start.0, controls::STEP.0),
                     steps(spot.1 - start.1, controls::STEP.1),
                 );
-                let columns = (before.0 + right).clamp(0, MOST_COLUMNS);
-                let rows = (before.1 + down).clamp(0, MOST_ROWS);
-                if held.what.0 == Pane::Milkdrop {
-                    self.settings.panel = Some((columns, rows));
-                } else {
-                    (self.settings.columns, self.settings.rows) = (columns, rows);
-                    self.scroll_to(self.first_row as i64);
-                }
-                self.fit(window);
+                self.stretch(held.what.0, (before.0 + right, before.1 + down), window);
             }
             Control::Words => self.letter = before.0 - (spot.0 - start.0) / LETTER_WIDTH,
             Control::Rows => {
@@ -540,10 +532,27 @@ impl Player {
         }
     }
 
+    /// Gives the playlist or MilkDrop this many steps more than the smallest size.
+    fn stretch(&mut self, pane: Pane, (columns, rows): (i32, i32), window: &mut Window) {
+        let steps = (columns.clamp(0, MOST_COLUMNS), rows.clamp(0, MOST_ROWS));
+        if pane == Pane::Milkdrop {
+            self.settings.panel = Some(steps);
+        } else {
+            (self.settings.columns, self.settings.rows) = steps;
+            self.scroll_to(self.first_row as i64);
+        }
+        self.fit(window);
+    }
+
     /// Finds what a key means and does it. Returns whether it means something.
     fn type_key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let name = key_name(key);
-        let is_button = |key: &Key| matches!(key.control, Control::Button(_) | Control::Drawer(_));
+        let is_button = |key: &Key| {
+            matches!(
+                key.control,
+                Control::Button(_) | Control::Drawer(_) | Control::Picture
+            )
+        };
         let presses = ["enter", "space"].contains(&name.as_str());
         if presses && self.focused(window).is_some_and(is_button) {
             // It presses that one.
@@ -586,14 +595,26 @@ impl Player {
                 cx.notify();
                 return true;
             }
-            "alt-f" | "menu" | "shift-f10" => Some(Menu::Main),
-            "alt-s" => Some(Menu::Skins),
-            "s" if self.active == Pane::Equalizer => Some(Menu::Presets),
+            "alt-f" => Some((Menu::Main, Pane::Main)),
+            "menu" | "shift-f10" => Some(match self.active {
+                Pane::Milkdrop => (Menu::Milkdrop, Pane::Milkdrop),
+                Pane::List => (Menu::Song, Pane::List),
+                Pane::Equalizer => (Menu::Presets, Pane::Equalizer),
+                Pane::Main => (Menu::Main, Pane::Main),
+            }),
+            "alt-s" => Some((Menu::Skins, Pane::Main)),
+            "s" if self.active == Pane::Equalizer => Some((Menu::Presets, Pane::Equalizer)),
             _ => None,
         };
-        if let Some(menu) = menu {
-            let place = self.area(Pane::Main, Rect::new(6, 3, 9, 9));
+        if let Some((menu, pane)) = menu {
+            let place = self.area(pane, Rect::new(6, 3, 9, 9));
             self.show_menu(menu, place, window, cx);
+            return true;
+        }
+        if let Some((right, down)) = more_steps(self.active, &name) {
+            let (columns, rows) = controls::steps(self.active, &self.settings);
+            self.stretch(self.active, (columns + right, rows + down), window);
+            cx.notify();
             return true;
         }
         let act = act_in(self.active, &name).or_else(|| act(&name, self.active));
@@ -1083,6 +1104,19 @@ pub fn key_name(key: &Keystroke) -> String {
     ];
     let held = held.into_iter().filter(|held| held.0).map(|held| held.1);
     held.chain([key.key.as_str()]).collect()
+}
+
+/// The keys that do the same as pulling a corner: how many steps they add to the right and down.
+fn more_steps(pane: Pane, name: &str) -> Option<(i32, i32)> {
+    let has_corner = matches!(pane, Pane::List | Pane::Milkdrop);
+    let arrow = name.strip_prefix("ctrl-shift-").filter(|_| has_corner)?;
+    Some(match arrow {
+        "left" => (-1, 0),
+        "right" => (1, 0),
+        "up" => (0, -1),
+        "down" => (0, 1),
+        _ => return None,
+    })
 }
 
 /// The keys that mean something only in one window.

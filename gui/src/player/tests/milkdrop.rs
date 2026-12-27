@@ -282,6 +282,58 @@ fn milkdrop_can_have_its_own_window(cx: &TestAppContext) {
 }
 
 #[gpui::test]
+fn milkdrop_can_be_closed_before_its_window_is_there(cx: &TestAppContext) {
+    let mut stage = Stage::new(&with_panel("a"), cx);
+    stage.update(|player, window, cx| {
+        player.perform(Act::OwnWindow, window, cx);
+        player.perform(Act::Show(PANEL), window, cx);
+    });
+    assert_eq!(stage.milkdrops(), (false, false));
+    assert!(stage.read(|player| player.film.is_none()));
+    // Nobody hears that a window did not open that is not wanted anymore.
+    stage.update(|player, window, cx| {
+        player.visual_opened(Err(anyhow::anyhow!("no")), window, cx);
+    });
+    assert_eq!(stage.milkdrops(), (false, false));
+    // Closing it twice does not open it.
+    stage.perform(Act::CloseMilkdrop);
+    assert_eq!(stage.milkdrops(), (false, false));
+}
+
+#[gpui::test]
+fn the_keys_go_where_milkdrop_goes(cx: &TestAppContext) {
+    let mut stage = Stage::new(&with_panel("a"), cx);
+    let active = |stage: &Stage| stage.read(|player| player.active);
+    stage.click(PANEL, (100, 100));
+    assert_eq!(active(&stage), PANEL);
+    stage.keys("f11");
+    assert_eq!(active(&stage), Pane::Main);
+    stage.other().simulate_keystrokes("escape");
+    stage.settle();
+    assert_eq!(active(&stage), PANEL);
+    stage.press(PANEL, Act::Show(PANEL));
+    assert_eq!(active(&stage), Pane::Main);
+    // It is the title of the player that gets shorter now.
+    stage.keys("ctrl-w");
+    assert!(stage.read(|player| player.settings.shades[0]));
+}
+
+#[gpui::test]
+fn closing_the_panel_does_not_change_its_size(cx: &TestAppContext) {
+    let mut stage = Stage::new(&with_panel("a"), cx);
+    let panel = |stage: &Stage| stage.read(|player| player.settings.panel);
+    // It is higher than the screen, but not wider.
+    stage.update(|player, _, _| {
+        player.settings.set_size(300);
+        player.settings.panel = Some((9, 9));
+    });
+    stage.keys("ctrl-shift-k");
+    assert_eq!(panel(&stage), Some((9, 9)));
+    stage.keys("ctrl-shift-k");
+    assert_eq!(panel(&stage), Some((3, 9)));
+}
+
+#[gpui::test]
 fn the_player_shows_milkdrop_when_its_window_does_not_open(cx: &TestAppContext) {
     let mut stage = Stage::new(&settings("a"), cx);
     stage.update(|player, window, cx| {
@@ -389,6 +441,12 @@ fn screen_readers_find_the_panel(cx: &TestAppContext) {
         }
         stage.keys("tab");
     }
-    stage.keys("enter");
-    assert_eq!(stage.milkdrops(), (false, true));
+    for key in ["enter", "space"] {
+        stage.keys(key);
+        assert_eq!(stage.milkdrops(), (false, true), "{key}");
+        stage.other().simulate_keystrokes("escape");
+        stage.settle();
+        stage.focus_on(PANEL, &Control::Picture);
+        assert_eq!(stage.steps(), [], "{key}");
+    }
 }

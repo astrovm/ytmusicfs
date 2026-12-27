@@ -160,6 +160,7 @@ pub enum Act {
     FillScreen,
     /// Gives MilkDrop a window of its own.
     OwnWindow,
+    CloseMilkdrop,
     /// Goes to another preset of MilkDrop.
     Step(Step),
     /// Goes on without this preset, also the next time.
@@ -796,7 +797,7 @@ impl Act {
             Self::Paste => "Ctrl+V",
             Self::Show(Pane::Equalizer) => "Alt+G",
             Self::Show(Pane::List) => "Alt+E",
-            Self::Show(Pane::Milkdrop) => "Ctrl+Shift+K",
+            Self::Show(Pane::Milkdrop) | Self::CloseMilkdrop => "Ctrl+Shift+K",
             Self::FillScreen => "F11",
             Self::Step(Step::Next) => "Space",
             Self::Step(Step::Previous) => "Backspace",

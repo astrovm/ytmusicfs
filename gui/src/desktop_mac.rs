@@ -217,6 +217,7 @@ fn show_menus(player: &Entity<Player>, cx: &mut App) {
         KeyBinding::new("cmd-0", UsualText, CONTEXT),
         KeyBinding::new("cmd-w", Close, CONTEXT),
     ]);
+    player.update(cx, |player, _| player.look_for_skins());
     let mut shown = None;
     let mut show = move |player: &Entity<Player>, cx: &mut App| {
         let menus = Some(Menus::new(player.read(cx), cx));
@@ -259,7 +260,6 @@ impl Menus {
             Act::Menu(kind) => ![Kind::Playback, Kind::Options].contains(kind),
             _ => false,
         }));
-        look.push(self.submenu("Presets of MilkDrop", Kind::Milkdrop));
         look.push(MenuItem::separator());
         look.extend(self.native(self.items(Kind::Options)));
         look.push(MenuItem::action("Minimize", Perform(Act::Minimize)));
@@ -292,7 +292,7 @@ impl Menus {
         .into()
     }
 
-    fn submenu(&self, name: &'static str, kind: Kind) -> MenuItem {
+    fn submenu(&self, name: impl Into<SharedString>, kind: Kind) -> MenuItem {
         let items = self.native(self.items(kind));
         MenuItem::submenu(Menu::new(name).items(items))
     }
@@ -308,7 +308,7 @@ impl Menus {
                 all.push(MenuItem::action(title, Perform(Act::Back)).disabled(true));
             }
             all.push(match &item.act {
-                Act::Menu(kind) => self.submenu(kind.name(), *kind),
+                Act::Menu(kind) => self.submenu(item.name.clone(), *kind),
                 act => MenuItem::action(item.name.clone(), Perform(act.clone()))
                     .checked(item.is_on == Some(true)),
             });
@@ -339,7 +339,7 @@ mod tests {
                 ("Playback", 22),
                 ("Playlist", 7),
                 ("Equalizer", 20),
-                ("View", 13),
+                ("View", 12),
             ]
         );
         stage.cx.dispatch_action(About);
@@ -399,7 +399,6 @@ mod tests {
                 ">Visualization",
                 ">Skins",
                 ">Size",
-                ">Presets of MilkDrop",
                 "-",
                 "Show the time that is left",
                 "Show only the title",
@@ -414,7 +413,7 @@ mod tests {
         // It follows the player.
         stage.perform(Act::CountDown);
         let look = names(&menu(&mut stage, "View").items);
-        assert_eq!(look[9], "*Show the time that is left");
+        assert_eq!(look[8], "*Show the time that is left");
         stage.cx.dispatch_action(Perform(Act::Shuffle));
         stage.settle();
         assert!(stage.read(|player| player.settings.shuffles));

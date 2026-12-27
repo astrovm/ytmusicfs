@@ -982,6 +982,7 @@ impl Panel {
     /// How the player looks. Its menus have the same choices.
     fn choice_card(&self, choices: &Card, theme: Theme, cx: &Context<Self>) -> Stateful<gpui::Div> {
         let groups = choices.groups.iter().enumerate();
+        let mut number = 0_usize;
         let groups = groups.map(|(index, (title, items))| {
             let (mut switches, mut chips, mut buttons) = (Vec::new(), Vec::new(), Vec::new());
             for item in items {
@@ -990,7 +991,9 @@ impl Panel {
                     Player::ask(&this.player, act.clone(), cx);
                 });
                 let press = Some(Box::new(press) as Press);
-                let (id, name) = (item.name.clone(), item.name.clone());
+                // Two skins can have the same name.
+                number += 1;
+                let (id, name) = ((choices.title, number), item.name.clone());
                 if item.act.is_choice() {
                     let name = match &item.act {
                         Act::GetSkin(_) => format!("{name} (download)").into(),
@@ -1449,6 +1452,22 @@ mod tests {
         assert_shown(cx, &["RadioButton: Blue (on)", "RadioButton: YTMusicFS"]);
         let worn = player.read_with(cx, |player, _| player.settings.skin.clone());
         assert_eq!(worn, Some(skin));
+    }
+
+    #[gpui::test]
+    fn skins_with_the_same_name_can_be_chosen(cx: &mut TestAppContext) {
+        let fake = Fake::default();
+        for folder in ["skins/Blue", "more skins/Blue"] {
+            let skin = fake.path(folder);
+            std::fs::create_dir_all(&skin).unwrap();
+            let picture = image::RgbImage::new(275, 116);
+            picture.save(skin.join("main.bmp")).unwrap();
+        }
+        let (player, cx) = open_choices(&fake, cx);
+        // This finds the last one.
+        click(cx, "Blue");
+        let worn = player.read_with(cx, |player, _| player.settings.skin.clone());
+        assert_eq!(worn, Some(fake.path("more skins/Blue")));
     }
 
     #[gpui::test]

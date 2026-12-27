@@ -202,21 +202,24 @@ impl Settings {
         settings
     }
 
-    /// Chooses the size, unless someone did it before. Everything has to fit on the screen.
-    pub fn fit(&mut self, screen: Size<Pixels>) {
-        let mut usual = SIZES.into_iter().rev().filter(|size| *size <= USUAL);
-        let fits = usual.find(|size| super::controls::fits(self, *size, screen));
-        self.size.get_or_insert(fits.unwrap_or(ORIGINAL));
+    /// This size, or the largest one that fits on the screen. The desktop does not always say how
+    /// large that is.
+    #[must_use]
+    pub fn fitting(&self, size: u16, screen: Option<Size<Pixels>>) -> u16 {
+        let Some(screen) = screen else { return size };
+        let smaller = SIZES.into_iter().rev().filter(|other| *other < size);
+        let mut sizes = std::iter::once(size).chain(smaller);
+        let fits = sizes.find(|size| super::controls::fits(self, *size, screen));
+        fits.unwrap_or(ORIGINAL)
     }
 
-    /// Makes MilkDrop narrower as long as there is no place for it beside the others. The desktop
-    /// does not always say how large the screen is.
+    /// Makes MilkDrop narrower as long as there is no place for it beside the others.
     pub fn fit_panel(&mut self, screen: Option<Size<Pixels>>) {
-        use super::controls::{Pane, fits, steps};
+        use super::controls::{Pane, steps, whole};
         let Some(screen) = screen else { return };
         let (columns, rows) = steps(Pane::Milkdrop, self);
         for columns in (0..columns).rev() {
-            if fits(self, self.size(), screen) {
+            if whole(self).width <= screen.width {
                 break;
             }
             self.panel = Some((columns, rows));
@@ -305,13 +308,19 @@ mod tests {
             (10., 10., 100),
             (9000., 9000., 200),
         ] {
-            let mut settings = Settings::default();
-            settings.fit(gpui::size(px(width), px(height)));
-            assert_eq!(settings.size, Some(size), "{width} {height}");
-            // Nobody changes what someone has chosen.
-            settings.fit(gpui::size(px(700.), px(600.)));
-            assert_eq!(settings.size, Some(size));
+            let settings = Settings::default();
+            let screen = Some(gpui::size(px(width), px(height)));
+            let fitting = settings.fitting(settings.size(), screen);
+            assert_eq!(fitting, size, "{width} {height}");
         }
+        let settings = Settings::default();
+        let screen = Some(gpui::size(px(1100.), px(1624.)));
+        assert_eq!(
+            [400, 100].map(|size| settings.fitting(size, screen)),
+            [400, 100]
+        );
+        // Some desktops do not say it.
+        assert_eq!(settings.fitting(400, None), 400);
     }
 
     #[test]

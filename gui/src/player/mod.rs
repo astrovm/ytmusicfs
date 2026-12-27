@@ -120,6 +120,11 @@ fn is_packed(skin: &Path) -> bool {
         .is_some_and(|kind| kind.eq_ignore_ascii_case("wsz") || kind.eq_ignore_ascii_case("zip"))
 }
 
+/// How large the screen with this window is. Not every desktop says it.
+fn screen_of(window: &Window, cx: &gpui::App) -> Option<Size<Pixels>> {
+    window.display(cx).map(|display| display.bounds().size)
+}
+
 fn skin_name(skin: &Path) -> String {
     let name = if is_packed(skin) {
         skin.file_stem()
@@ -766,14 +771,15 @@ impl Player {
             }
             Act::Find(page) => self.find(page, cx),
             Act::Preferences => self.show_panel(cx),
-            Act::Show(Pane::Milkdrop) => {
-                self.settings.has_milkdrop = !self.settings.has_milkdrop && !self.settings.is_out;
-                if let Some(visual) = self.visual {
-                    // Nothing is left to do when it is already gone.
-                    let _gone = visual.update(cx, |_, window, _| window.remove_window());
-                }
-                let screen = window.display(cx).map(|display| display.bounds().size);
-                self.settings.fit_panel(screen);
+            Act::Show(Pane::Milkdrop) if act.is_on(&self.settings) == Some(false) => {
+                self.settings.has_milkdrop = true;
+                self.settings.fit_panel(screen_of(window, cx));
+            }
+            Act::Show(Pane::Milkdrop) | Act::CloseMilkdrop => {
+                self.settings.has_milkdrop = false;
+                // A window that is still opening closes then.
+                self.settings.is_out = false;
+                self.close_visual(cx);
             }
             Act::OwnWindow => self.show_visual(false, window, cx),
             Act::FillScreen => self.show_visual(true, window, cx),
@@ -811,7 +817,11 @@ impl Player {
                 self.save();
                 cx.quit();
             }
+            Act::Large | Act::Size(_) | Act::Grow(_) => self.resize(&act, screen_of(window, cx)),
             act => self.change(act, window),
+        }
+        if !is_shown(self.active, &self.settings) {
+            self.active = Pane::Main;
         }
         self.ask_deck();
         self.forget_film();
@@ -834,16 +844,6 @@ impl Player {
             }
             Act::ShowPresets => settings.hidden_presets.clear(),
             Act::Stay(stay) => settings.stay = stay,
-            Act::Large => {
-                let is_large = settings.size() > ORIGINAL;
-                let size = if is_large { ORIGINAL } else { settings.larger };
-                self.resize(size);
-            }
-            Act::Size(size) => self.resize(size),
-            Act::Grow(is_larger) => {
-                let size = settings.next_size(is_larger);
-                self.resize(size);
-            }
             Act::EqualizerOn => flip(&mut settings.is_equalizer_on),
             Act::Automatic => flip(&mut settings.is_automatic),
             Act::Level(level) => settings.sliders.bands = [f32::from(level); equalizer::BANDS],
@@ -889,15 +889,24 @@ impl Player {
         }
         self.set_equalizer();
         self.scroll_to(self.first_row as i64);
-        if !is_shown(self.active, &self.settings) {
-            self.active = Pane::Main;
-        }
     }
 
-    /// Changes the size of all windows, in percent.
-    fn resize(&mut self, size: u16) {
-        self.settings.set_size(size);
-        self.say(format!("Size: {size}%"));
+    /// Changes the size of all windows. They stay on the screen.
+    fn resize(&mut self, act: &Act, screen: Option<Size<Pixels>>) {
+        let settings = &mut self.settings;
+        let wanted = match act {
+            Act::Size(size) => *size,
+            Act::Grow(is_larger) => settings.next_size(*is_larger),
+            _ if settings.size() > ORIGINAL => ORIGINAL,
+            _ => settings.larger,
+        };
+        let size = settings.fitting(wanted, screen);
+        settings.set_size(size);
+        self.say(if size < wanted {
+            format!("Size: {size}%, the largest for this screen")
+        } else {
+            format!("Size: {size}%")
+        });
     }
 
     /// Changes which songs are in the list, or their order.
@@ -1204,6 +1213,11 @@ impl Player {
         cx: &mut Context<Self>,
     ) {
         self.visual = self.opened(visual);
+        if !self.settings.is_out {
+            // Someone closed MilkDrop before the window was there.
+            self.close_visual(cx);
+            return;
+        }
         let visual = self.visual.and_then(|visual| visual.entity(cx).ok());
         let Some(visual) = visual else {
             self.settings.has_milkdrop = true;
@@ -1215,10 +1229,21 @@ impl Player {
         .detach();
     }
 
+    fn close_visual(&mut self, cx: &mut Context<Self>) {
+        if let Some(visual) = self.visual.take() {
+            // Nothing is left to do when it is already gone.
+            let _gone = visual.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
     /// The window with MilkDrop is gone, and the player can show it again.
     fn take_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.visual = None;
         self.settings.is_out = false;
+        if is_shown(Pane::Milkdrop, &self.settings) {
+            // Its keys go on there.
+            self.active = Pane::Milkdrop;
+        }
         self.forget_film();
         self.fit(window);
         cx.notify();
@@ -1233,7 +1258,7 @@ impl Player {
             song: self.list.playing().map(|entry| entry.song.id.as_str()),
             screen: None,
             preset: self.film.as_ref().map_or("", |film| film.read(cx).preset),
-            has_parent: false,
+            parent: None,
         }
     }
 
@@ -1241,7 +1266,7 @@ impl Player {
     #[must_use]
     pub fn menu_items(&self, menu: Menu, cx: &App) -> Vec<menu::Item> {
         let known = Known {
-            has_parent: true,
+            parent: Some(Menu::Main),
             ..self.known(cx)
         };
         let mut items = menu::items(menu, &known);
@@ -1297,8 +1322,8 @@ impl Player {
             self.look_for_skins();
         }
         let known = Known {
-            screen: window.display(cx).map(|display| display.bounds().size),
-            has_parent: !trail.is_empty(),
+            screen: screen_of(window, cx),
+            parent: trail.last().copied(),
             ..self.known(cx)
         };
         let menu = menu::Open {
