@@ -539,7 +539,6 @@ mod tests {
 
     /// Finder does this with every song that it shows.
     #[test]
-    #[cfg(target_os = "macos")]
     fn a_song_is_opened_and_closed_without_waiting() {
         let setup = setup(quick());
         setup.youtube.set_track("a1", "141", &audio(700_000, 1));
