@@ -1094,6 +1094,9 @@ fn a_picture_shows_what_is_held_and_which_window_has_the_keyboard(cx: &TestAppCo
             images.map(|image| image.unwrap().as_bytes(0).unwrap().to_vec())
         })
     };
+    // A window of a Mac has it from its start.
+    stage.cx.deactivate_window();
+    stage.settle();
     let still = images(&stage);
     stage.cx.update(|window, _| window.activate_window());
     stage.settle();
