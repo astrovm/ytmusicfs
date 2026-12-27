@@ -996,8 +996,8 @@ mod tests {
     use super::*;
     use crate::fs::tests::quick;
     use crate::tools::tests::sha256;
-    use fake_youtube::{Answer, READ_ONLY, YouTube, playlist, search};
-    use std::os::unix::net::UnixListener;
+    use fake_youtube::{Answer, READ_ONLY, YouTube, eventually, playlist, search};
+    use std::os::unix::net::{UnixListener, UnixStream};
     use tempfile::TempDir;
 
     struct Computer {
@@ -2413,6 +2413,10 @@ esac"#;
         assert_eq!(computer.error(line), active);
         assert!(start.elapsed() < Duration::from_secs(5));
         drop(program);
+        // A program that another test starts can still have the socket for a moment.
+        eventually("the end of the socket", || {
+            UnixStream::connect(computer.path("nfs")).is_err()
+        });
         for is_there in [true, false] {
             if !is_there {
                 std::fs::remove_file(computer.path("nfs")).unwrap();

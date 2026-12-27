@@ -467,9 +467,8 @@ impl Filesystem for Fuse {
         reply: ReplyEmpty,
     ) {
         let file = lock(&self.shared.files).remove(handle);
-        if let Some(open) = file
-            && !self.shared.core.try_close(&open.file)
-        {
+        let busy = file.filter(|open| !self.shared.core.try_close(&open.file));
+        if let Some(open) = busy {
             // Someone else still waits for the size, and everyone else must not.
             let shared = Arc::clone(&self.shared);
             let _started = spawn("release", move || shared.core.close(&open.file));
@@ -603,8 +602,10 @@ mod tests {
         assert!(!linux.would_guess(None, &song));
         setup.core.read(&song.file, 0, 1).unwrap();
         assert!(!mac.would_guess(None, &song));
-        setup.core.close(&song.file);
-        setup.core.close(&status.file);
+        assert!(setup.core.try_close(&status.file));
+        assert_eq!(setup.core.closed_songs(), 0);
+        assert!(setup.core.try_close(&song.file));
+        assert_eq!(setup.core.closed_songs(), 1);
     }
 
     #[test]
