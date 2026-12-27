@@ -439,7 +439,12 @@ impl Nfs4 {
     ) -> Result {
         let requested = Bitmap::decode(args)?;
         let node = context.current()?;
-        let attr = self.attr(node)?;
+        // Asked through the handle where the client asks as a part of opening or closing the
+        // file, as the kernel asks for an open file: a filesystem can tell this from a stat(2)
+        let attr = match self.passing_handle(node, context) {
+            Some(file) => self.fuse.getattr_through(node, file)?,
+            None => self.attr(node)?,
+        };
         self.put_fattr(out, node, &attr, &requested)
     }
 

@@ -163,6 +163,8 @@ pub(crate) struct Counters {
     pub(crate) setlk_error: AtomicI32,
     /// The uid of each request for attributes, if it had one
     pub(crate) getattr_uids: Mutex<Vec<Option<u32>>>,
+    /// The node of each request for attributes, and the file handle that it came with
+    pub(crate) getattr_handles: Mutex<Vec<(u64, Option<u64>)>>,
     /// Whether a directory is listed as "." without end, as by a filesystem gone wrong
     pub(crate) endless_listing: AtomicBool,
     /// Whether a directory is listed as it was when it was opened, at offsets into what it held
@@ -660,8 +662,10 @@ impl Filesystem for MemFs {
         counters.answer_unless(Held::Lookup, held, (reply, found), answer);
     }
 
-    fn getattr(&self, req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+    fn getattr(&self, req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
         self.counters.getattr_uids.lock().push(req.uid());
+        let handle = fh.map(|fh| fh.0);
+        self.counters.getattr_handles.lock().push((ino.0, handle));
         let error = self.counters.getattr_error.load(Ordering::SeqCst);
         if error != 0 {
             return reply.error(Errno::from_i32(error));

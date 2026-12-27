@@ -8,6 +8,7 @@ use zerocopy::IntoBytes;
 use super::super::transport::Caller;
 use super::Fuse;
 use super::FuseResult;
+use super::OpenFile;
 use super::S_IFDIR;
 use super::S_IFMT;
 use super::S_IFREG;
@@ -20,6 +21,7 @@ use super::decode;
 use super::nodes::Answer;
 use crate::SessionACL;
 use crate::ll::flags::fattr_flags::FattrFlags;
+use crate::ll::flags::getattr_flags::GetattrFlags;
 use crate::ll::fuse_abi::fuse_access_in;
 use crate::ll::fuse_abi::fuse_attr;
 use crate::ll::fuse_abi::fuse_attr_out;
@@ -31,7 +33,20 @@ use crate::ll::fuse_abi::fuse_statfs_out;
 
 impl Fuse {
     pub(crate) fn getattr(&self, nodeid: u64) -> FuseResult<fuse_attr> {
-        let arg = fuse_getattr_in::new_zeroed();
+        self.send_getattr(nodeid, &fuse_getattr_in::new_zeroed())
+    }
+
+    /// The attributes of an open file, asked with its handle
+    pub(crate) fn getattr_through(&self, nodeid: u64, file: OpenFile) -> FuseResult<fuse_attr> {
+        let arg = fuse_getattr_in {
+            getattr_flags: GetattrFlags::FUSE_GETATTR_FH.bits(),
+            dummy: 0,
+            fh: file.fh,
+        };
+        self.send_getattr(nodeid, &arg)
+    }
+
+    fn send_getattr(&self, nodeid: u64, arg: &fuse_getattr_in) -> FuseResult<fuse_attr> {
         let (sent, reply) =
             self.call_numbered(fuse_opcode::FUSE_GETATTR, nodeid, &[arg.as_bytes()])?;
         let out: fuse_attr_out = decode(&reply)?;

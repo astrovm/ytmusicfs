@@ -439,6 +439,17 @@ impl Nfs4 {
         Err(NFS4ERR_BAD_STATEID.into())
     }
 
+    /// The handle last opened of the open that this COMPOUND has made or ended, if it is one of
+    /// `node`
+    pub(super) fn passing_handle(&self, node: u64, context: &Context) -> Option<OpenFile> {
+        let file = |open: &Open| (open.node == node).then(|| open.last_handle().file);
+        if let Some(closed) = context.closed.iter().find_map(file) {
+            return Some(closed);
+        }
+        let id = context.stateid?;
+        self.state.lock().opens.get(&id).and_then(file)
+    }
+
     /// The handle to read, or with `write` to write, through of the open that a stateid names,
     /// its own or that of a lock-owner's through it, which must be of `node`: see
     /// [`Open::handle_for`]. None for the special stateids, which name no open, and where the

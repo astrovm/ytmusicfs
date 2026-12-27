@@ -704,6 +704,13 @@ fn compound_result(ops: &[(u32, Vec<u8>)], results: &[u8]) -> (u32, Vec<u8>) {
             OP_SEQUENCE => {
                 reader.fixed(16 + 20).unwrap();
             }
+            OP_GETATTR => {
+                // bitmap4 and attrlist4
+                for _ in 0..reader.u32().unwrap() {
+                    reader.u32().unwrap();
+                }
+                reader.opaque().unwrap();
+            }
             OP_OPEN => {
                 // stateid, change_info4, rflags, attrset and no delegation
                 reader.fixed(16 + 20 + 4).unwrap();
@@ -4272,6 +4279,56 @@ fn a_file_removed_while_open_stays_open() {
     await_releases(&harness.fuse);
     let ops = [putfh(&file), getattr()];
     assert_eq!(harness.status(&ops), STALE);
+    harness.finish();
+}
+
+/// macOS's client asks for a file's attributes as a part of opening and of closing it, and does
+/// not use what it is told of the second time. A filesystem that takes long to find out can tell
+/// this by the file handle from a stat(2) of the file, open or not, which comes with none
+#[test]
+fn attributes_asked_as_a_file_is_opened_or_closed_are_asked_with_its_handle() {
+    let mut harness = start(false);
+    let clientid = harness.start_session();
+    let root = handle_of(ROOT);
+    let (file, other) = (harness.make_file("file", 0o600), harness.make_file("other", 0o600));
+    let getattr = || (OP_GETATTR, bitmap_of(&[FATTR4_TYPE]));
+    let asked = |harness: &Harness| std::mem::take(&mut *harness.counters.getattr_handles.lock());
+    asked(&harness);
+    // As macOS's client opens, asking for the attributes of the directory too
+    let open = || open_args(clientid, b"owner", 1, None, Some(b"file"));
+    harness.ok(&[
+        putfh(&root),
+        (OP_SAVEFH, Vec::new()),
+        (OP_OPEN, open()),
+        getattr(),
+        (OP_RESTOREFH, Vec::new()),
+        getattr(),
+    ]);
+    let questions = asked(&harness);
+    let handle = questions.iter().find_map(|question| question.1);
+    assert!(handle.is_some());
+    let node = node_of(&file);
+    assert_eq!(questions, [(node, handle), (ROOT, None)]);
+    // The open it has already
+    let stateid = harness.opened(&root, open());
+    let read = io_args(&stateid, 0, |out| out.put_u32(100));
+    for ops in [
+        vec![putfh(&file), getattr()],
+        vec![putfh(&file), (OP_READ, read), getattr()],
+    ] {
+        harness.ok(&ops);
+        assert_eq!(asked(&harness), [(node, None)]);
+    }
+    harness.ok(&[
+        putfh(&file),
+        (OP_CLOSE, close_args(&stateid)),
+        getattr(),
+        putfh(&other),
+        getattr(),
+    ]);
+    assert_eq!(asked(&harness), [(node, handle), (node_of(&other), None)]);
+    harness.ok(&[putfh(&file), getattr()]);
+    assert_eq!(asked(&harness), [(node, None)]);
     harness.finish();
 }
 
