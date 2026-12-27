@@ -123,18 +123,15 @@ fn is_packed(skin: &Path) -> bool {
 /// The part of the screen with this window that is free for windows. Not every desktop says it.
 fn screen_of(window: &Window, cx: &gpui::App) -> Option<Bounds<Pixels>> {
     let bounds = window.display(cx)?.visible_bounds();
-    let is_wayland = cx.compositor_name() == "Wayland";
-    let scale = if is_wayland {
-        window.scale_factor()
-    } else {
-        1.
-    };
-    Some(real(bounds, scale))
+    Some(real(bounds, window.scale_factor(), cx.compositor_name()))
 }
 
-/// How large a screen of Wayland really is. Wayland rounds its scale up to a whole number, and only
-/// a window knows the real one.
-fn real(screen: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
+/// How large a screen really is. Wayland rounds its scale up to a whole number, and only a window
+/// knows the real one.
+fn real(screen: Bounds<Pixels>, scale: f32, desktop: &str) -> Bounds<Pixels> {
+    if desktop != "Wayland" {
+        return screen;
+    }
     let factor = scale.ceil() / scale;
     screen.map(|length| length * factor)
 }

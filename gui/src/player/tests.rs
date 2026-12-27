@@ -2792,17 +2792,16 @@ fn the_player_fits_on_the_screen_that_it_comes_to(cx: &TestAppContext) {
 
 #[test]
 fn wayland_rounds_the_scale_of_a_screen_up() {
-    let screen = |x: f32, width: f32| Bounds::new(point(px(x), px(0.)), size(px(width), px(540.)));
-    assert_eq!(
-        real(screen(960., 960.), 1.25).size,
-        size(px(1536.), px(864.))
-    );
-    assert_eq!(
-        real(screen(960., 960.), 1.25).origin,
-        point(px(1536.), px(0.))
-    );
-    for scale in [1., 2.] {
-        assert_eq!(real(screen(1., 960.), scale), screen(1., 960.));
+    let screen = Bounds::new(point(px(960.), px(0.)), size(px(960.), px(540.)));
+    let large = Bounds::new(point(px(1536.), px(0.)), size(px(1536.), px(864.)));
+    for (scale, desktop, expected) in [
+        (1.25, "Wayland", large),
+        (1., "Wayland", screen),
+        (2., "Wayland", screen),
+        (1.25, "X11", screen),
+        (1.25, "", screen),
+    ] {
+        assert_eq!(real(screen, scale, desktop), expected, "{scale} {desktop}");
     }
 }
 
