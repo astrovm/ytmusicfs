@@ -176,6 +176,8 @@ impl<V> Default for Side<V> {
 
 pub struct Player {
     services: Services,
+    /// Its window.
+    main: AnyWindowHandle,
     pub settings: Settings,
     /// What the file with the settings has.
     saved: Settings,
@@ -223,6 +225,8 @@ pub struct Player {
     shown: [Shown; PANES.len()],
     /// The size that the window was asked to have.
     size: Size<Pixels>,
+    /// How large it was at last.
+    real_size: Size<Pixels>,
     /// Where the visible windows are in it.
     places: Vec<(Pane, Bounds<Pixels>)>,
     focus: FocusHandle,
@@ -271,6 +275,15 @@ impl Player {
             std::future::ready(())
         })
         .detach();
+        cx.observe_window_bounds(window, |this, window, _| {
+            let new = window.viewport_size();
+            let old = std::mem::replace(&mut this.real_size, new);
+            // Someone can still move it over the edge.
+            if new.width > old.width || new.height > old.height {
+                desktop::stay_on_screen();
+            }
+        })
+        .detach();
         let ticks = cx.spawn_in(window, async move |this, cx| {
             loop {
                 let wait = this.update(cx, Self::tick)?;
@@ -279,6 +292,7 @@ impl Player {
         });
         let mut this = Self {
             services,
+            main: window.window_handle(),
             saved,
             trouble: None,
             earlier: Sliders::default(),
@@ -310,6 +324,7 @@ impl Player {
             menus: 0,
             shown: Default::default(),
             size: window.viewport_size(),
+            real_size: window.viewport_size(),
             places: Vec::new(),
             focus,
             focuses: Vec::new(),
@@ -867,6 +882,7 @@ impl Player {
                 let name = path.as_deref().map_or("YTMusicFS".into(), skin_name);
                 self.say(format!("Skin: {name}"));
                 self.skin = skin;
+                self.look_for_skins();
                 // Others cannot be written into the settings.
                 self.settings.skin = path.filter(|path| path.to_str().is_some());
             }
@@ -1060,7 +1076,7 @@ impl Player {
         .detach();
     }
 
-    /// Opens the window with the mount, the cache and the browser.
+    /// Opens the settings.
     pub fn show_panel(&mut self, cx: &mut Context<Self>) {
         let is_open = self.panel.window.is_some_and(|panel| {
             let shown = panel.update(cx, |_, window, _| window.activate_window());
@@ -1069,10 +1085,10 @@ impl Player {
         if is_open || std::mem::replace(&mut self.panel.is_opening, true) {
             return;
         }
-        let services = self.services.clone();
+        let (services, player) = (self.services.clone(), cx.entity());
         cx.spawn(async move |this, cx| {
             let (backend, music) = (services.backend, services.music);
-            let panel = cx.update(|cx| crate::window::open_panel(backend, music, cx));
+            let panel = cx.update(|cx| crate::window::open_panel(backend, music, player, cx));
             let panel = panel.await;
             this.update(cx, |this, _| {
                 this.panel.is_opening = false;
@@ -1151,6 +1167,54 @@ impl Player {
         cx.notify();
     }
 
+    /// What the menus depend on.
+    fn known(&self, cx: &App) -> Known<'_> {
+        Known {
+            settings: &self.settings,
+            skins: &self.skins,
+            folder: self.services.places.new_skins(),
+            song: self.list.playing().map(|entry| entry.song.id.as_str()),
+            screen: None,
+            preset: self.film.as_ref().map_or("", |film| film.read(cx).preset),
+            has_parent: false,
+        }
+    }
+
+    /// What a menu has when another one leads there, for the menu bar of a Mac.
+    #[must_use]
+    pub fn menu_items(&self, menu: Menu, cx: &App) -> Vec<menu::Item> {
+        let known = Known {
+            has_parent: true,
+            ..self.known(cx)
+        };
+        let mut items = menu::items(menu, &known);
+        // The way back.
+        items.remove(0);
+        items
+    }
+
+    /// What can be chosen in the settings.
+    #[must_use]
+    pub fn cards(&self, cx: &App) -> Vec<menu::Card> {
+        menu::cards(&self.known(cx))
+    }
+
+    pub fn look_for_skins(&mut self) {
+        self.skins = self.services.places.find();
+    }
+
+    /// Does something for another window or the menu bar.
+    pub fn ask(player: &Entity<Self>, act: Act, cx: &mut App) {
+        let (player, main) = (player.clone(), player.read(cx).main);
+        // One of these windows can be what calls this.
+        cx.defer(move |cx| {
+            // The player can be closed already.
+            let _gone = main.update(cx, |_, window, cx| {
+                player.update(cx, |player, cx| player.perform(act, window, cx));
+            });
+        });
+    }
+
     /// Opens a menu below this place.
     fn show_menu(
         &mut self,
@@ -1173,17 +1237,12 @@ impl Player {
     ) {
         self.close_menu(cx);
         if menu == Menu::Skins {
-            self.skins = self.services.places.find();
+            self.look_for_skins();
         }
-        let song = self.list.playing().map(|entry| entry.song.id.as_str());
         let known = Known {
-            settings: &self.settings,
-            skins: &self.skins,
-            folder: self.services.places.new_skins(),
-            song,
             screen: window.display(cx).map(|display| display.bounds().size),
-            preset: self.film.as_ref().map_or("", |film| film.read(cx).preset),
             has_parent: !trail.is_empty(),
+            ..self.known(cx)
         };
         let menu = menu::Open {
             kind: menu,

@@ -1,18 +1,21 @@
 //! What a Mac does in another way. `desktop.rs` says what these mean.
 
 use gpui::{
-    App, KeyBinding, Keystroke, Menu, MenuItem, Modifiers, SharedString, Window, WindowHandle,
-    actions,
+    Action, App, Entity, KeyBinding, Keystroke, Menu, MenuItem, Modifiers, SharedString, Window,
+    WindowHandle, actions,
 };
 use objc2::MainThreadMarker;
+use objc2::rc::Retained;
 use objc2_app_kit::{
-    NSApplication, NSFloatingWindowLevel, NSNormalWindowLevel, NSWindowCollectionBehavior,
-    NSWindowStyleMask,
+    NSApplication, NSFloatingWindowLevel, NSNormalWindowLevel, NSWindow,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
+use objc2_foundation::{NSPoint, NSRect};
 
 use crate::panel::{CONTEXT, Close, LargerText, Quit, SmallerText, UsualText};
 use crate::player::Player;
-use crate::player::controls::Act;
+use crate::player::controls::{Act, Menu as Kind};
+use crate::player::menu::Item;
 use crate::player::settings::Settings as Choices;
 
 pub const OPEN: &str = "open";
@@ -28,6 +31,26 @@ const FRAMELESS: NSWindowStyleMask =
     NSWindowStyleMask::Borderless.union(NSWindowStyleMask::Miniaturizable);
 
 actions!(menu, [About, Settings, Hide, HideOthers, ShowAll]);
+
+/// What the player does, from the menu bar.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = menu, no_json)]
+struct Perform(Act);
+
+/// The menus in the menu bar, and those that they lead to.
+const MENUS: [Kind; 11] = [
+    Kind::Main,
+    Kind::Playback,
+    Kind::Options,
+    Kind::Size,
+    Kind::Skins,
+    Kind::Pictures,
+    Kind::Milkdrop,
+    Kind::Presets,
+    Kind::Remove,
+    Kind::Sort,
+    Kind::Misc,
+];
 
 /// Command does what Ctrl does elsewhere, and so does Ctrl.
 pub const fn held(mut modifiers: Modifiers) -> Modifiers {
@@ -78,7 +101,9 @@ pub fn adapt(player: WindowHandle<Player>, cx: &mut App) {
     remove_frame();
     // Someone can have closed it already.
     raise(player.read(cx).is_ok_and(|player| player.settings.is_above));
-    show_menu(player, cx);
+    if let Ok(player) = player.entity(cx) {
+        show_menus(&player, cx);
+    }
     // It can be started in a terminal.
     cx.activate(true);
 }
@@ -104,8 +129,7 @@ fn raise(is_above: bool) {
         return;
     };
     let level = [NSNormalWindowLevel, NSFloatingWindowLevel][usize::from(is_above)];
-    let windows = NSApplication::sharedApplication(main).windows().into_iter();
-    for player in windows.filter(|window| window.styleMask() == FRAMELESS) {
+    for player in players(main) {
         player.setLevel(level);
     }
     follow();
@@ -116,10 +140,7 @@ pub fn follow() {
         return;
     };
     let windows = NSApplication::sharedApplication(main).windows();
-    let mut player = windows
-        .iter()
-        .filter(|window| window.styleMask() == FRAMELESS);
-    let level = player
+    let level = players(main)
         .next()
         .map_or(NSNormalWindowLevel, |player| player.level());
     // Menus are above everything already.
@@ -139,17 +160,49 @@ pub fn follow() {
     }
 }
 
-fn show_menu(window: WindowHandle<Player>, cx: &mut App) {
-    let act = move |act: &Act, cx: &mut App| {
-        let act = act.clone();
-        // The window that is active is busy with this action, and it can be the player.
-        cx.defer(move |cx| {
-            // The player can be closed already.
-            let _gone = window.update(cx, |player, window, cx| player.perform(act, window, cx));
-        });
+/// The player among the windows of this program.
+fn players(main: MainThreadMarker) -> impl Iterator<Item = Retained<NSWindow>> {
+    let windows = NSApplication::sharedApplication(main).windows().into_iter();
+    windows.filter(|window| window.styleMask() == FRAMELESS)
+}
+
+pub fn stay_on_screen() {
+    let Some(main) = MainThreadMarker::new() else {
+        return;
     };
-    cx.on_action(move |_: &About, cx| act(&Act::About, cx));
-    cx.on_action(move |_: &Settings, cx| act(&Act::Preferences, cx));
+    for player in players(main) {
+        if let Some(screen) = player.screen() {
+            player.setFrameOrigin(inside(player.frame(), screen.visibleFrame()));
+        }
+    }
+}
+
+/// The nearest place inside of the screen. What is too large loses its right side or its bottom.
+fn inside(window: NSRect, screen: NSRect) -> NSPoint {
+    let nearest = |start: f64, length: f64, space: f64| start.min(space - length).max(0.);
+    let left = window.origin.x - screen.origin.x;
+    // Coordinates go up on a Mac.
+    let top = screen.max().y - window.max().y;
+    let left = nearest(left, window.size.width, screen.size.width);
+    let top = nearest(top, window.size.height, screen.size.height);
+    NSPoint::new(
+        screen.origin.x + left,
+        screen.max().y - top - window.size.height,
+    )
+}
+
+fn show_menus(player: &Entity<Player>, cx: &mut App) {
+    let player_there = player.downgrade();
+    let perform = move |act: &Act, cx: &mut App| {
+        // The menu bar stays when the player is closed.
+        if let Some(player) = player_there.upgrade() {
+            Player::ask(&player, act.clone(), cx);
+        }
+    };
+    let (about, settings) = (perform.clone(), perform.clone());
+    cx.on_action(move |_: &About, cx| about(&Act::About, cx));
+    cx.on_action(move |_: &Settings, cx| settings(&Act::Preferences, cx));
+    cx.on_action(move |Perform(act): &Perform, cx| perform(act, cx));
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
@@ -164,20 +217,104 @@ fn show_menu(window: WindowHandle<Player>, cx: &mut App) {
         KeyBinding::new("cmd-0", UsualText, CONTEXT),
         KeyBinding::new("cmd-w", Close, CONTEXT),
     ]);
-    let items = [
-        MenuItem::action("About YTMusicFS", About),
-        MenuItem::separator(),
-        MenuItem::action("Settings…", Settings),
-        MenuItem::separator(),
-        MenuItem::action("Hide YTMusicFS", Hide),
-        MenuItem::action("Hide Others", HideOthers),
-        MenuItem::action("Show All", ShowAll),
-        MenuItem::separator(),
-        MenuItem::action("Quit YTMusicFS", Quit),
-    ];
-    let mut menu = Menu::new("YTMusicFS");
-    menu.items = items.into();
-    cx.set_menus([menu]);
+    let mut shown = None;
+    let mut show = move |player: &Entity<Player>, cx: &mut App| {
+        let menus = Some(Menus::new(player.read(cx), cx));
+        // The player changes all the time while it plays, and its menus almost never.
+        if shown != menus {
+            cx.set_menus(menus.iter().flat_map(Menus::bar));
+            shown = menus;
+        }
+    };
+    show(player, cx);
+    cx.observe(player, move |player, cx| show(&player, cx))
+        .detach();
+}
+
+/// What the menus of the player have now.
+#[derive(PartialEq)]
+struct Menus(Vec<(Kind, Vec<Item>)>);
+
+impl Menus {
+    fn new(player: &Player, cx: &App) -> Self {
+        let items = |kind: Kind| (kind, player.menu_items(kind, cx));
+        Self(MENUS.map(items).into())
+    }
+
+    fn items(&self, kind: Kind) -> &[Item] {
+        let menu = self.0.iter().find(|menu| menu.0 == kind);
+        menu.map_or(&[], |menu| &menu.1)
+    }
+
+    /// The menu bar. macOS shows the name of the program first.
+    fn bar(&self) -> Vec<Menu> {
+        let part = |wants: fn(&Act) -> bool| {
+            let items = self.items(Kind::Main).iter();
+            self.native(items.filter(move |item| wants(&item.act)))
+        };
+        let mut look = part(|act| matches!(act, Act::Show(_)));
+        look.push(MenuItem::separator());
+        look.extend(part(|act| match act {
+            // These two are in the bar.
+            Act::Menu(kind) => ![Kind::Playback, Kind::Options].contains(kind),
+            _ => false,
+        }));
+        look.push(self.submenu("Presets of MilkDrop", Kind::Milkdrop));
+        look.push(MenuItem::separator());
+        look.extend(self.native(self.items(Kind::Options)));
+        look.push(MenuItem::action("Minimize", Perform(Act::Minimize)));
+        let mut list = self.native(self.items(Kind::Misc));
+        list.push(MenuItem::separator());
+        list.extend([Kind::Sort, Kind::Remove].map(|kind| self.submenu(kind.name(), kind)));
+        let program = vec![
+            MenuItem::action("About YTMusicFS", About),
+            MenuItem::separator(),
+            MenuItem::action("Settings…", Settings),
+            MenuItem::separator(),
+            MenuItem::action("Hide YTMusicFS", Hide),
+            MenuItem::action("Hide Others", HideOthers),
+            MenuItem::action("Show All", ShowAll),
+            MenuItem::separator(),
+            MenuItem::action("Quit YTMusicFS", Quit),
+        ];
+        [
+            ("YTMusicFS", program),
+            (
+                "Music",
+                part(|act| matches!(act, Act::Find(_) | Act::Paste)),
+            ),
+            ("Playback", self.native(self.items(Kind::Playback))),
+            ("Playlist", list),
+            ("Equalizer", self.native(self.items(Kind::Presets))),
+            ("View", look),
+        ]
+        .map(|(name, items)| Menu::new(name).items(items))
+        .into()
+    }
+
+    fn submenu(&self, name: &'static str, kind: Kind) -> MenuItem {
+        let items = self.native(self.items(kind));
+        MenuItem::submenu(Menu::new(name).items(items))
+    }
+
+    /// The items the way macOS shows them.
+    fn native<'a>(&self, items: impl IntoIterator<Item = &'a Item>) -> Vec<MenuItem> {
+        let mut all = Vec::new();
+        for item in items {
+            if item.above.is_some() && !all.is_empty() {
+                all.push(MenuItem::separator());
+            }
+            if let Some(title) = item.above.filter(|title| !title.is_empty()) {
+                all.push(MenuItem::action(title, Perform(Act::Back)).disabled(true));
+            }
+            all.push(match &item.act {
+                Act::Menu(kind) => self.submenu(kind.name(), *kind),
+                act => MenuItem::action(item.name.clone(), Perform(act.clone()))
+                    .checked(item.is_on == Some(true)),
+            });
+        }
+        all
+    }
 }
 
 #[cfg(test)]
@@ -191,10 +328,20 @@ mod tests {
     fn the_menu_bar_and_its_keys_work(cx: &TestAppContext) {
         let mut stage = Stage::new(&settings(""), cx);
         let player = stage.cx.window_handle().downcast::<Player>().unwrap();
-        stage.cx.update(|_, cx| adapt(player, cx));
+        stage.cx.cx.update(|cx| adapt(player, cx));
         let menus = stage.cx.update(|_, cx| cx.get_menus()).unwrap();
-        assert_eq!((menus.len(), &*menus[0].name), (1, "YTMusicFS"));
-        assert_eq!(menus[0].items.len(), 9);
+        let names = menus.iter().map(|menu| (&*menu.name, menu.items.len()));
+        assert_eq!(
+            names.collect::<Vec<_>>(),
+            [
+                ("YTMusicFS", 9),
+                ("Music", 3),
+                ("Playback", 14),
+                ("Playlist", 7),
+                ("Equalizer", 20),
+                ("View", 13),
+            ]
+        );
         stage.cx.dispatch_action(About);
         assert!(stage.cx.opened_url().unwrap().ends_with("/ytmusicfs"));
         stage.keys("cmd-,");
@@ -214,6 +361,67 @@ mod tests {
         panel.dispatch_action(About);
     }
 
+    /// The names in a menu, with `-` for a line, `*` for what is on and `>` for a menu.
+    fn names(items: &[gpui::OwnedMenuItem]) -> Vec<String> {
+        let names = items.iter().map(|item| match item {
+            gpui::OwnedMenuItem::Action {
+                name,
+                checked,
+                disabled,
+                ..
+            } => match (checked, disabled) {
+                (true, _) => format!("*{name}"),
+                (_, true) => format!("[{name}]"),
+                _ => name.clone(),
+            },
+            gpui::OwnedMenuItem::Submenu(menu) => format!(">{}", menu.name),
+            _ => "-".into(),
+        });
+        names.collect()
+    }
+
+    #[gpui::test]
+    fn the_menu_bar_has_the_menus_of_the_player(cx: &TestAppContext) {
+        let mut stage = Stage::new(&settings("tone"), cx);
+        let player = stage.cx.window_handle().downcast::<Player>().unwrap();
+        stage.cx.cx.update(|cx| adapt(player, cx));
+        let menu = |stage: &mut Stage, name: &str| {
+            let menus = stage.cx.update(|_, cx| cx.get_menus()).unwrap();
+            menus.into_iter().find(|menu| &*menu.name == name).unwrap()
+        };
+        assert_eq!(
+            names(&menu(&mut stage, "View").items),
+            [
+                "*Equalizer",
+                "*Playlist",
+                "MilkDrop",
+                "-",
+                ">Visualization",
+                ">Skins",
+                ">Size",
+                ">Presets of MilkDrop",
+                "-",
+                "Show the time that is left",
+                "Show only the title",
+                "Keep above other windows",
+                "Minimize",
+            ]
+        );
+        assert_eq!(
+            names(&menu(&mut stage, "Equalizer").items)[1..4],
+            ["-", "[Presets]", "Classical"]
+        );
+        // It follows the player.
+        stage.perform(Act::CountDown);
+        let look = names(&menu(&mut stage, "View").items);
+        assert_eq!(look[9], "*Show the time that is left");
+        stage.cx.dispatch_action(Perform(Act::Shuffle));
+        stage.settle();
+        assert!(stage.read(|player| player.settings.shuffles));
+        let playback = names(&menu(&mut stage, "Playback").items);
+        assert!(playback.contains(&"*Shuffle".into()), "{playback:?}");
+    }
+
     #[gpui::test]
     fn the_player_stays_above_other_windows(cx: &TestAppContext) {
         let mut stage = Stage::new(&settings(""), cx);
@@ -229,7 +437,7 @@ mod tests {
     fn hide(keys: &str, cx: &TestAppContext) {
         let stage = Stage::new(&settings(""), cx);
         let player = stage.cx.window_handle().downcast::<Player>().unwrap();
-        stage.cx.update(|_, cx| adapt(player, cx));
+        stage.cx.cx.update(|cx| adapt(player, cx));
         stage.cx.simulate_keystrokes(keys);
     }
 
@@ -250,8 +458,31 @@ mod tests {
     fn everything_can_be_shown_again(cx: &TestAppContext) {
         let stage = Stage::new(&settings(""), cx);
         let player = stage.cx.window_handle().downcast::<Player>().unwrap();
-        stage.cx.update(|_, cx| adapt(player, cx));
+        stage.cx.cx.update(|cx| adapt(player, cx));
         stage.cx.dispatch_action(ShowAll);
+    }
+
+    #[test]
+    fn the_player_comes_back_onto_the_screen() {
+        let rect = |x, y, width, height| {
+            NSRect::new(
+                NSPoint::new(x, y),
+                objc2_foundation::NSSize::new(width, height),
+            )
+        };
+        // The second screen is on the left of the first one, and the Dock is below it.
+        let screen = rect(-1000., 80., 1000., 700.);
+        for (window, x, y) in [
+            (rect(-900., 200., 300., 400.), -900., 200.),
+            (rect(-200., 200., 300., 400.), -300., 200.),
+            (rect(-1100., 200., 300., 400.), -1000., 200.),
+            (rect(-900., 10., 300., 400.), -900., 80.),
+            (rect(-900., 500., 300., 400.), -900., 380.),
+            // Its title and its left side stay.
+            (rect(-900., 200., 1200., 900.), -1000., -120.),
+        ] {
+            assert_eq!(inside(window, screen), NSPoint::new(x, y), "{window:?}");
+        }
     }
 
     #[test]

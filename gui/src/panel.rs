@@ -6,14 +6,17 @@ use std::time::Duration;
 
 use gpui::accesskit::Live;
 use gpui::{
-    App, AppContext as _, AsyncApp, Bounds, ClipboardItem, Context, FocusHandle, FontWeight,
-    KeyBinding, PathPromptOptions, Pixels, Role, ScrollHandle, SharedString, Stateful, Task,
-    WeakEntity, Window, actions, div, prelude::*, px, relative, rems,
+    App, AppContext as _, AsyncApp, Bounds, ClipboardItem, Context, Entity, FocusHandle,
+    FontWeight, KeyBinding, PathPromptOptions, Pixels, Role, ScrollHandle, SharedString, Stateful,
+    Task, WeakEntity, Window, actions, div, prelude::*, px, relative, rems,
 };
 
 use crate::backend::{Backend, Change, Question, Repair, Report};
 use crate::desktop;
 use crate::frame;
+use crate::player::Player;
+use crate::player::controls::Act;
+use crate::player::menu::Card;
 use crate::theme::Theme;
 use crate::widgets::{
     FindFocus, Press, SPACE, Scroll, TextSize, announced, button, card, choice, row,
@@ -43,13 +46,15 @@ const MARGIN: Pixels = px(8.);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
-    Home,
+    Player,
+    Folder,
     Cache,
     Logs,
 }
 
-const PAGES: [(Page, &str); 3] = [
-    (Page::Home, "Home"),
+const PAGES: [(Page, &str); 4] = [
+    (Page::Player, "Player"),
+    (Page::Folder, "Folder"),
     (Page::Cache, "Cache"),
     (Page::Logs, "Logs"),
 ];
@@ -73,6 +78,9 @@ struct Notice {
 
 pub struct Panel {
     backend: Backend,
+    player: Entity<Player>,
+    /// What can be chosen for the player.
+    choices: Vec<Card>,
     report: Option<Report>,
     page: Page,
     job: Option<Job>,
@@ -213,7 +221,12 @@ impl Report {
 }
 
 impl Panel {
-    pub fn new(backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        backend: Backend,
+        player: Entity<Player>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         // A control that is gone or disabled takes the focus with it.
@@ -225,11 +238,23 @@ impl Panel {
         // The dialog that asks for a folder takes the keyboard.
         cx.observe_window_activation(window, |_, _, _| desktop::follow())
             .detach();
+        player.update(cx, |player, _| player.look_for_skins());
+        // It changes all the time while it plays, and its choices almost never.
+        cx.observe(&player, |this, player, cx| {
+            let choices = player.read(cx).cards(cx);
+            if this.choices != choices {
+                this.choices = choices;
+                cx.notify();
+            }
+        })
+        .detach();
         let poll = cx.spawn(async move |this, cx| Self::poll(this, cx).await);
         Self {
             backend,
+            choices: player.read(cx).cards(cx),
+            player,
             report: None,
-            page: Page::Home,
+            page: Page::Player,
             job: None,
             notice: None,
             unknown: None,
@@ -296,9 +321,10 @@ impl Panel {
     }
 
     fn fail(&mut self, error: String) {
-        let report = self.report.as_ref().filter(|_| self.page == Page::Home);
+        let explains = [Page::Player, Page::Folder].contains(&self.page);
+        let report = self.report.as_ref().filter(|_| explains);
         let problem = report.and_then(|report| report.browser_problem.as_ref());
-        // That page explains it already, until someone solves it.
+        // These pages explain it already, until someone solves it.
         let is_new = problem.is_none_or(|problem| !error.contains(problem));
         self.notice = is_new.then(|| Notice {
             text: error.into(),
@@ -604,13 +630,14 @@ impl Panel {
             let show = cx.listener(move |this, _, _, cx| this.show_page(page, cx));
             let chosen = self.page == page;
             let tab = choice(name, name, Role::Tab, chosen, theme, Some(Box::new(show)));
-            tab.flex_1().px_0()
+            tab.flex_auto().px_2()
         });
         div()
             .id("pages")
             .role(Role::TabList)
             .aria_label("Pages")
             .flex()
+            .flex_wrap()
             .flex_none()
             .gap_2()
             .px(SPACE)
@@ -623,8 +650,8 @@ impl Panel {
         let unknown = self.unknown.clone().map(|error| (error, true, false));
         let notice = self.notice.clone();
         let notice = notice.map(|notice| (notice.text, notice.failed, true));
-        // The first page has its own place for this.
-        let job = self.job.as_ref().filter(|_| self.page != Page::Home);
+        // The page of the folder has its own place for this.
+        let job = self.job.as_ref().filter(|_| self.page != Page::Folder);
         let job = job.map(|job| (format!("{}…", job.name).into(), false, false));
         let (words, failed, can_dismiss) = notice.or(job).or(unknown)?;
         let (role, live, color) = if failed {
@@ -710,13 +737,14 @@ impl Panel {
             .child(buttons)
     }
 
-    /// What is missing before the first mount.
+    /// What is missing before the first mount, or before the player can play.
     fn setup_card(
         &self,
         report: &Report,
         theme: Theme,
         cx: &Context<Self>,
     ) -> Option<Stateful<gpui::Div>> {
+        let is_folder = self.page == Page::Folder;
         let mut problems = Vec::new();
         if !report.has_tools() {
             let download = self.press(true, cx, Self::download_tools);
@@ -727,7 +755,7 @@ impl Panel {
                     ])),
             );
         }
-        if !report.checks.fusermount {
+        if is_folder && !report.checks.fusermount {
             let missing = problem(desktop::NO_FOLDER);
             problems.push(match &report.fuse_install_command {
                 Some(command) => {
@@ -758,25 +786,27 @@ impl Panel {
                 "No browser was found. Install Firefox, Chrome, Brave or another browser, and log in to YouTube Music with it.",
             ));
         }
-        if !report.checks.cache_writable {
+        if is_folder && !report.checks.cache_writable {
             problems.push(problem(
                 "YTMusicFS cannot write to its cache folder, ~/.cache/ytmusicfs.",
             ));
         }
-        let name = if report.mount_point.is_some() {
-            "Before the next mount"
-        } else {
-            "Before the first mount"
+        let name = match &report.mount_point {
+            _ if !is_folder => "Before you can play music",
+            Some(_) => "Before the next mount",
+            None => "Before the first mount",
         };
         (!problems.is_empty()).then(|| card("setup-card", name, theme).children(problems))
     }
 
-    fn settings_card(
+    /// The browser with the account, for the music folder and for the player.
+    fn browsers(
         &self,
         report: &Report,
         theme: Theme,
         cx: &Context<Self>,
-    ) -> Stateful<gpui::Div> {
+    ) -> Option<impl IntoElement> {
+        report.browser()?;
         let can_change = report.active_mount.is_none();
         let browsers = report.choices().into_iter().map(|(name, value)| {
             let chosen = report.browser() == Some(value.as_str());
@@ -790,6 +820,32 @@ impl Panel {
             .id("browsers")
             .role(Role::RadioGroup)
             .aria_label("Browser");
+        let hint = if can_change {
+            "The browser where you are logged in to YouTube Music."
+        } else {
+            "Unmount to change the browser or the folder."
+        };
+        let hint = div().text_color(theme.muted).child(text("hint", hint));
+        Some(div().flex().flex_col().gap_3().child(browsers).child(hint))
+    }
+
+    fn browser_card(
+        &self,
+        report: &Report,
+        theme: Theme,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<gpui::Div>> {
+        let browsers = self.browsers(report, theme, cx)?;
+        Some(card("browser-card", "Browser", theme).child(browsers))
+    }
+
+    fn settings_card(
+        &self,
+        report: &Report,
+        theme: Theme,
+        cx: &Context<Self>,
+    ) -> Stateful<gpui::Div> {
+        let can_change = report.active_mount.is_none();
         let change = self.press(can_change, cx, Self::choose_folder);
         let folder = div()
             .flex()
@@ -804,22 +860,13 @@ impl Panel {
                     .child(text("folder", report.folder().display().to_string())),
             )
             .child(button("change", "Change folder", false, theme, change));
-        let has_browsers = report.browser().is_some();
-        let hint = if can_change {
-            "The browser where you are logged in to YouTube Music."
-        } else {
-            "Unmount to change the browser or the folder."
-        };
         let enabled = report.service.enabled;
         let can_start = report.service.available && (enabled || report.can_mount());
         let toggle = self.press(can_start, cx, move |this, cx| {
             this.start_at_login(!enabled, cx);
         });
         card("settings-card", "Settings", theme)
-            .when(has_browsers, |card| {
-                card.child(browsers)
-                    .child(div().text_color(theme.muted).child(text("hint", hint)))
-            })
+            .children(self.browsers(report, theme, cx))
             .child(folder)
             .child(switch("login", "Mount at login", enabled, theme, toggle))
     }
@@ -932,12 +979,76 @@ impl Panel {
             }))
     }
 
+    /// How the player looks. Its menus have the same choices.
+    fn choice_card(&self, choices: &Card, theme: Theme, cx: &Context<Self>) -> Stateful<gpui::Div> {
+        let groups = choices.groups.iter().enumerate();
+        let groups = groups.map(|(index, (title, items))| {
+            let (mut switches, mut chips, mut buttons) = (Vec::new(), Vec::new(), Vec::new());
+            for item in items {
+                let act = item.act.clone();
+                let press = cx.listener(move |this, _, _, cx| {
+                    Player::ask(&this.player, act.clone(), cx);
+                });
+                let press = Some(Box::new(press) as Press);
+                let (id, name) = (item.name.clone(), item.name.clone());
+                if item.act.is_choice() {
+                    let name = match &item.act {
+                        Act::GetSkin(_) => format!("{name} (download)").into(),
+                        _ => name,
+                    };
+                    let is_on = item.is_on == Some(true);
+                    let chip = choice(id, &name, Role::RadioButton, is_on, theme, press);
+                    chips.push(chip.into_any_element());
+                } else if let Some(is_on) = item.is_on {
+                    switches.push(switch(id, name, is_on, theme, press));
+                } else {
+                    buttons.push(button(id, name, false, theme, press).into_any_element());
+                }
+            }
+            let name = if title.is_empty() {
+                choices.title
+            } else {
+                title
+            };
+            let chips = (!chips.is_empty()).then(|| {
+                row(chips)
+                    .id("choices")
+                    .role(Role::RadioGroup)
+                    .aria_label(name)
+            });
+            let buttons = (!buttons.is_empty()).then(|| row(buttons));
+            let title = (!title.is_empty())
+                .then(|| div().text_color(theme.muted).child(text("group", *title)));
+            div()
+                .id(index)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .children(title)
+                .children(switches)
+                .children(chips)
+                .children(buttons)
+        });
+        card(choices.title, choices.title, theme).children(groups)
+    }
+
     fn page(&self, theme: Theme, cx: &Context<Self>) -> Vec<Stateful<gpui::Div>> {
-        let Some(report) = &self.report else {
+        let report = self.report.as_ref();
+        if self.page == Page::Player {
+            let choices = self.choices.iter();
+            let setup = report.and_then(|report| self.setup_card(report, theme, cx));
+            let browser = report.and_then(|report| self.browser_card(report, theme, cx));
+            return setup
+                .into_iter()
+                .chain(choices.map(|choices| self.choice_card(choices, theme, cx)))
+                .chain(browser)
+                .collect();
+        }
+        let Some(report) = report else {
             return vec![card("loading", "Looking at this computer…", theme)];
         };
         match self.page {
-            Page::Home => [
+            Page::Player | Page::Folder => [
                 Some(self.mount_card(report, theme, cx)),
                 self.setup_card(report, theme, cx),
                 login_card(report, theme),
@@ -1059,7 +1170,8 @@ mod tests {
     use super::*;
     use crate::backend::tests::{Fake, PLAN};
     use crate::frame::tests::focus_the_frame;
-    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
+    use crate::player::tests::open_player;
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use serde_json::{Value, json};
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -1069,10 +1181,11 @@ mod tests {
         fake: &Fake,
         cx: &'a mut TestAppContext,
     ) -> (Entity<Panel>, &'a mut VisualTestContext) {
-        cx.update(setup);
+        let player = open_player(fake, cx);
         let backend = fake.backend();
-        let (panel, cx) = cx.add_window_view(|window, cx| Panel::new(backend, window, cx));
+        let (panel, cx) = cx.add_window_view(|window, cx| Panel::new(backend, player, window, cx));
         cx.simulate_resize(USUAL);
+        panel.update(cx, |panel, cx| panel.show_page(Page::Folder, cx));
         cx.simulate_accessibility_activation();
         cx.run_until_parked();
         (panel, cx)
@@ -1165,7 +1278,7 @@ mod tests {
         assert_shown(
             cx,
             &[
-                "Tab: Home (chosen)",
+                "Tab: Folder (chosen)",
                 "Status: Not mounted",
                 "Label: Your YouTube Music library becomes a folder when you mount it.",
                 "RadioButton: Brave (on)",
@@ -1203,6 +1316,150 @@ mod tests {
         click(cx, "Unmount");
         assert_eq!(fake.calls(), ["unmount"]);
         assert_shown(cx, &["Status: Not mounted", "Button: Mount"]);
+    }
+
+    /// Opens the page about the player.
+    fn open_choices<'a>(
+        fake: &Fake,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Player>, &'a mut VisualTestContext) {
+        let (panel, cx) = open_view(fake, cx);
+        // Everything can be seen at once.
+        cx.simulate_resize(gpui::size(px(560.), px(5000.)));
+        click(cx, "Player");
+        (panel.read_with(cx, |panel, _| panel.player.clone()), cx)
+    }
+
+    #[gpui::test]
+    fn the_player_can_be_changed_here(cx: &mut TestAppContext) {
+        let fake = Fake::default();
+        let (player, cx) = open_choices(&fake, cx);
+        assert_shown(
+            cx,
+            &[
+                "Tab: Player (chosen)",
+                "Heading: Windows",
+                "Switch: Playlist (on)",
+                "Switch: MilkDrop",
+                "Heading: Size",
+                "RadioGroup: Size",
+                "RadioButton: 100%",
+                "RadioButton: 200% (on)",
+                "RadioButton: YTMusicFS (on)",
+                "RadioButton: Winamp 2 (download)",
+                "Button: Open a skin file…",
+                "Label: Spectrum",
+                "RadioGroup: Spectrum",
+                "Switch: Peaks (on)",
+                "RadioButton: Each for 30 seconds (on)",
+                "Heading: Browser",
+                "RadioButton: Brave (on)",
+            ],
+        );
+        for name in ["150%", "Playlist", "MilkDrop", "Fire", "Each for 1 minute"] {
+            click(cx, name);
+        }
+        let settings = player.read_with(cx, |player, _| player.settings.clone());
+        assert_eq!((settings.size, settings.stay), (Some(150), Some(60)));
+        assert_eq!((settings.has_list, settings.has_milkdrop), (false, true));
+        assert_shown(
+            cx,
+            &[
+                "Switch: Playlist",
+                "Switch: MilkDrop (on)",
+                "RadioButton: 150% (on)",
+                "RadioButton: 200%",
+                "RadioButton: Fire (on)",
+                "RadioButton: Each for 1 minute (on)",
+            ],
+        );
+        // It is about the desktop, which only knows the window that is used.
+        #[cfg(target_os = "linux")]
+        assert_not_shown(cx, "Keep above");
+        // This can change in the player too.
+        assert_not_shown(cx, "Show all again");
+        player.update(cx, |player, cx| {
+            player.settings.hidden_presets.insert("Ana".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        click(cx, "Show all again");
+        assert_not_shown(cx, "Show all again");
+        assert!(player.read_with(cx, |player, _| player.settings.hidden_presets.is_empty()));
+    }
+
+    #[gpui::test]
+    fn the_player_is_only_followed_when_its_choices_change(cx: &mut TestAppContext) {
+        let fake = Fake::default();
+        let (panel, cx) = open_view(&fake, cx);
+        let player = panel.read_with(cx, |panel, _| panel.player.clone());
+        let count = Rc::new(RefCell::new(0));
+        let counted = Rc::clone(&count);
+        let _counts = cx.update(|_, cx| cx.observe(&panel, move |_, _| *counted.borrow_mut() += 1));
+        let mut change = |volume, shuffles, size| {
+            player.update(cx, |player, cx| {
+                (player.settings.volume, player.settings.shuffles) = (volume, shuffles);
+                player.settings.size = Some(size);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            count.replace(0)
+        };
+        assert_eq!(change(80, false, 100), 1);
+        assert_eq!(change(70, true, 100), 0);
+        assert_eq!(change(70, true, 125), 1);
+    }
+
+    #[gpui::test]
+    fn the_page_of_the_player_says_why_it_cannot_play(cx: &mut TestAppContext) {
+        let fake = Fake::default();
+        fake.set_report(|report| {
+            report["checks"] = json!({
+                "fusermount": false, "yt_dlp": false, "js_runtime": true, "cache_writable": false,
+            });
+        });
+        let (_, cx) = open_choices(&fake, cx);
+        assert_shown(
+            cx,
+            &[
+                "Heading: Before you can play music",
+                "Button: Download (85 MB)",
+            ],
+        );
+        // It plays without these.
+        assert_not_shown(cx, "FUSE");
+        assert_not_shown(cx, "cache folder");
+        fake.set_report(|report| report["browsers"] = json!([]));
+        wait_for_poll(cx);
+        assert_not_shown(cx, "Download (");
+        assert_shown(cx, &["Heading: Before you can play music"]);
+        assert_not_shown(cx, "Heading: Browser");
+    }
+
+    #[gpui::test]
+    fn skins_of_this_computer_are_here(cx: &mut TestAppContext) {
+        let fake = Fake::default();
+        let skin = fake.path("skins/Blue");
+        std::fs::create_dir_all(&skin).unwrap();
+        let picture = image::RgbImage::new(275, 116);
+        picture.save(skin.join("main.bmp")).unwrap();
+        let (player, cx) = open_choices(&fake, cx);
+        assert_shown(cx, &["RadioGroup: On this computer", "RadioButton: Blue"]);
+        click(cx, "Blue");
+        assert_shown(cx, &["RadioButton: Blue (on)", "RadioButton: YTMusicFS"]);
+        let worn = player.read_with(cx, |player, _| player.settings.skin.clone());
+        assert_eq!(worn, Some(skin));
+    }
+
+    #[gpui::test]
+    fn the_choices_are_there_before_the_status(cx: &mut TestAppContext) {
+        let fake = Fake::default();
+        fake.answer("status", "exit 1");
+        let (_, cx) = open_choices(&fake, cx);
+        assert_shown(cx, &["Heading: Windows"]);
+        assert_not_shown(cx, "Heading: Browser");
+        click(cx, "Folder");
+        assert_not_shown(cx, "Heading: Windows");
     }
 
     #[gpui::test]
@@ -1400,7 +1657,7 @@ mod tests {
         assert_shown(cx, &[&format!("Alert: {problem}"), "Button: Dismiss"]);
         click(cx, "Open System Settings");
         // Another problem is new on the first page too.
-        click(cx, "Home");
+        click(cx, "Folder");
         fake.answer("unmount", "echo 'It is busy'; exit 1");
         click(cx, "Unmount");
         assert_eq!(notice(cx).as_deref(), Some("It is busy"));
@@ -1595,7 +1852,7 @@ mod tests {
         assert_eq!(fake.calls(), Vec::<String>::new());
         // Another page forgets the question.
         click(cx, "Delete cache…");
-        click(cx, "Home");
+        click(cx, "Folder");
         click(cx, "Cache");
         click(cx, "Delete cache…");
         click(cx, "Delete");
@@ -1741,7 +1998,7 @@ mod tests {
             assert!(distance.abs() < px(0.1), "{keys}: {distance}");
         }
         // Other pages start at their top.
-        click(cx, "Home");
+        click(cx, "Folder");
         assert_eq!(offset(cx), px(0.));
     }
 
@@ -1838,7 +2095,8 @@ mod tests {
             cx.simulate_keystrokes("ctrl-=");
         }
         let order = [
-            "Home",
+            "Player",
+            "Folder",
             "Cache",
             "Logs",
             "Mount",
@@ -1848,7 +2106,7 @@ mod tests {
             "Mount at login",
         ];
         let window = gpui::Bounds::new(gpui::Point::default(), SMALLEST);
-        for name in order.into_iter().chain(["Home"]) {
+        for name in order.into_iter().chain(["Player"]) {
             cx.simulate_keystrokes("tab");
             cx.run_until_parked();
             assert_eq!(focused(cx), name);
@@ -1877,14 +2135,15 @@ mod tests {
         assert_eq!(focused(cx), "Close");
         cx.simulate_keystrokes("ctrl-=");
         assert_eq!(panel.read_with(cx, |panel, _| panel.text_size.0), 18.);
-        for (key, name) in [("tab", "Home"), ("shift-tab", "Close"), ("tab", "Home")] {
+        for (key, name) in [("tab", "Player"), ("shift-tab", "Close"), ("tab", "Player")] {
             cx.simulate_keystrokes(key);
             cx.run_until_parked();
             assert_eq!(focused(cx), name);
         }
         focus_the_frame(cx);
         cx.simulate_keystrokes("ctrl-w");
-        assert_eq!(cx.cx.windows().len(), 0);
+        // Only the player is left.
+        assert_eq!(cx.cx.windows().len(), 1);
     }
 
     #[gpui::test]
@@ -1899,7 +2158,7 @@ mod tests {
         cx.run_until_parked();
         assert_ne!(focused(cx), "");
         let size = |cx: &mut VisualTestContext| panel.read_with(cx, |panel, _| panel.text_size.0);
-        let height = |cx: &mut VisualTestContext| cx.debug_bounds("Home").unwrap().size.height;
+        let height = |cx: &mut VisualTestContext| cx.debug_bounds("Player").unwrap().size.height;
         assert_eq!((size(cx), height(cx)), (16., px(48.)));
         cx.simulate_keystrokes("ctrl-+ ctrl-=");
         assert_eq!((size(cx), height(cx)), (20., px(60.)));
@@ -1927,7 +2186,7 @@ mod tests {
         });
         let cx = open(&fake, cx);
         for name in [
-            "Home",
+            "Player",
             "Mount",
             "Download (85 MB)",
             "Copy command",

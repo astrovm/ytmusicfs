@@ -30,6 +30,10 @@ pub fn keep_above(_: &mut Settings, window: &Window) {
 /// Keeps the other windows and the dialogs of the player from being behind it.
 pub const fn follow() {}
 
+/// Moves the player back when it grew over the edge of the screen. Elsewhere, only the desktop can
+/// move a window.
+pub const fn stay_on_screen() {}
+
 /// What is held down, with the names of the keys that most keyboards have.
 pub const fn held(modifiers: Modifiers) -> Modifiers {
     modifiers

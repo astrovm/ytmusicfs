@@ -32,7 +32,8 @@ coreaudio-rs = { version = "0.14.2", default-features = false, features = ["audi
 # Without this, only the whole Xcode can build it, not its command line tools.
 gpui_platform = { version = "0.3.0", default-features = false, features = ["runtime_shaders"] }
 objc2 = { version = "0.6.4", default-features = false }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSResponder", "NSWindow"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSResponder", "NSScreen", "NSWindow", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSGeometry", "objc2-core-foundation"] }
 
 [dev-dependencies]
 gpui = { version = "0.3.0", default-features = false, features = ["test-support"] }

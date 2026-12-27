@@ -392,8 +392,8 @@ fn a_person_mounts_and_unmounts() {
     let (user, screen) = (User::new(), Screen::new());
     let mut window = user.open_and_wait(&screen);
     user.open_settings(&screen, "ctrl+p");
-    // Home, Cache, Logs, Mount.
-    screen.press("Tab Tab Tab Tab Return");
+    // Player, Folder. Then Cache, Logs, Mount.
+    screen.press("Tab Tab Return Tab Tab Tab Return");
     let song = user.path("Music/ytmusic/playlists/Mix/Artist - One.m4a");
     eventually("the mount", || song.exists());
     assert!(fs::read(&song).unwrap() == audio(700_000, 1));
@@ -404,8 +404,8 @@ fn a_person_mounts_and_unmounts() {
     assert!(user.is_mounted());
     let mut window = user.open_and_wait(&screen);
     user.open_settings(&screen, "ctrl+p");
-    // Home, Cache, Logs, Open folder, Unmount.
-    screen.press("Tab Tab Tab Tab Tab Return");
+    // Player, Folder. Then Cache, Logs, Open folder, Unmount.
+    screen.press("Tab Tab Return Tab Tab Tab Tab Return");
     eventually("the end of the mount", || !user.is_mounted());
     // Only this window closes.
     screen.press("ctrl+w");

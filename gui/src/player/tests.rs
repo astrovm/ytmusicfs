@@ -74,6 +74,36 @@ fn write_skin_file(path: &Path) {
     archive.finish().unwrap();
 }
 
+/// Opens the player for another window.
+pub fn open_player(fake: &Fake, cx: &TestAppContext) -> Entity<Player> {
+    let deck = Deck::new(Arc::new(Shelf::default()));
+    let window = open_with(fake, deck, &Arc::new(Easel::default()), cx);
+    window
+        .update(&mut cx.to_async(), |_, _, cx| cx.entity())
+        .unwrap()
+}
+
+fn open_with(
+    fake: &Fake,
+    deck: Arc<Deck>,
+    easel: &Arc<Easel>,
+    cx: &TestAppContext,
+) -> WindowHandle<Player> {
+    let services = Services {
+        backend: fake.backend(),
+        music: Music::new(fake.backend()),
+        deck,
+        places: Places {
+            settings: fake.path("player.json"),
+            skins: vec![fake.path("skins"), fake.path("more skins")],
+        },
+        artist: Arc::clone(easel).start(),
+    };
+    let window = cx.update(|cx| crate::window::open_player(services, cx));
+    cx.run_until_parked();
+    window.now_or_never().unwrap().unwrap()
+}
+
 impl Stage {
     pub fn new(settings: &Settings, cx: &TestAppContext) -> Self {
         Self::with(Fake::default(), settings, cx)
@@ -81,24 +111,11 @@ impl Stage {
 
     fn with(fake: Fake, settings: &Settings, cx: &TestAppContext) -> Self {
         fake.set_player();
-        let places = Places {
-            settings: fake.path("player.json"),
-            skins: vec![fake.path("skins"), fake.path("more skins")],
-        };
-        settings.save(&places.settings).unwrap();
+        settings.save(&fake.path("player.json")).unwrap();
         let shelf = Arc::new(Shelf::default());
         let deck = Deck::new(Arc::clone(&shelf) as Arc<_>);
         let easel = Arc::new(Easel::default());
-        let services = Services {
-            backend: fake.backend(),
-            music: Music::new(fake.backend()),
-            deck: Arc::clone(&deck),
-            places,
-            artist: Arc::clone(&easel).start(),
-        };
-        let window = cx.update(|cx| crate::window::open_player(services, cx));
-        cx.run_until_parked();
-        let window = window.now_or_never().unwrap().unwrap();
+        let window = open_with(&fake, Arc::clone(&deck), &easel, cx);
         let player = window.update(&mut cx.to_async(), |_, _, cx| cx.entity());
         let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
         let mut stage = Self {

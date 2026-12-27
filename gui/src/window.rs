@@ -71,16 +71,17 @@ fn player_options(settings: &Settings, screen: Bounds<Pixels>) -> WindowOptions 
     }
 }
 
-/// Opens the window with the mount, the cache and the browser.
+/// Opens the settings.
 pub fn open_panel(
     backend: Backend,
     music: Music,
+    player: Entity<Player>,
     cx: &mut App,
 ) -> Task<anyhow::Result<WindowHandle<Panel>>> {
     let options = options(panel::NAME, panel::USUAL, Bounds::maximized(None, cx));
     cx.open_window(options, |window, cx| {
         desktop::show(window);
-        let panel = cx.new(|cx| Panel::new(backend, window, cx));
+        let panel = cx.new(|cx| Panel::new(backend, player, window, cx));
         let mut known = None;
         let watch = cx.observe(&panel, move |panel, cx| {
             let new = panel.read(cx).sources();

@@ -103,6 +103,63 @@ pub struct Known<'a> {
 
 type Group = (&'static str, Vec<Item>);
 
+/// What can be chosen in the settings, with a title.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Card {
+    pub title: &'static str,
+    pub groups: Vec<Group>,
+}
+
+/// The choices of the menus that change how the player looks, for the settings.
+#[must_use]
+pub fn cards(known: &Known) -> Vec<Card> {
+    let known = Known {
+        // The settings have all of them already.
+        has_parent: true,
+        ..*known
+    };
+    let part = |menu, wants: fn(&Act) -> bool| {
+        let groups = groups(menu, &known).into_iter();
+        let groups = groups.map(move |(title, mut items)| {
+            items.retain(|item| wants(&item.act));
+            (title, items)
+        });
+        groups.filter(|(_, items)| !items.is_empty())
+    };
+    let any = |_: &Act| true;
+    let is_window = |act: &Act| matches!(act, Act::Show(_));
+    let windows = part(Menu::Main, is_window).chain(part(Menu::Options, any));
+    let mut cards = [
+        ("Windows", windows.collect::<Vec<_>>()),
+        (
+            "Size",
+            part(Menu::Size, |act| matches!(act, Act::Size(_))).collect(),
+        ),
+        ("Skin", part(Menu::Skins, any).collect()),
+        (
+            "Visualization",
+            part(Menu::Pictures, |act| !matches!(act, Act::Show(_))).collect(),
+        ),
+        (
+            "MilkDrop",
+            part(Menu::Milkdrop, |act| {
+                matches!(act, Act::Stay(_) | Act::ShowPresets)
+            })
+            .collect(),
+        ),
+    ]
+    .map(|(title, groups)| Card { title, groups });
+    let groups = cards.iter_mut().flat_map(|card| &mut card.groups);
+    for item in groups.flat_map(|group| &mut group.1) {
+        item.is_on = item.act.is_on(known.settings);
+    }
+    for (_, items) in &mut cards[0].groups {
+        // On Linux, only the window that is used can be kept above the others.
+        items.retain(|item| item.is_on.is_some());
+    }
+    cards.into()
+}
+
 /// The items of a menu.
 #[must_use]
 pub fn items(menu: Menu, known: &Known) -> Vec<Item> {

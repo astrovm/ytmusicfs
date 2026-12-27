@@ -151,7 +151,7 @@ The keys are those of Winamp:
 In the playlist, `Enter` plays, `Delete` removes, and `Alt+Up` and `Alt+Down` move the selected songs. In the equalizer, `1` to `0` raise a band and `Q` to `P` lower it.
 `Tab` goes through all buttons, and screen readers know their names.
 
-On a Mac, `Command` does the same as `Ctrl`, and `Option` is `Alt`. `Command+Q` closes the player, and `Command+H` hides it. The player remembers whether it stays above other windows.
+On a Mac, `Command` does the same as `Ctrl`, and `Option` is `Alt`. `Command+Q` closes the player, and `Command+H` hides it. The menu bar has all menus of the player. The player remembers whether it stays above other windows.
 
 **What is different from Winamp**
 
@@ -185,7 +185,8 @@ These keys work after a click on MilkDrop.
 
 Press `Ctrl+P` in the player.
 
-- **Home** mounts and unmounts your music folder, and opens it in your file manager. Choose the browser and the folder there, and whether to mount at login.
+- **Player** has the windows, the size, the skins, the visualization and MilkDrop, like the menus. Choose the browser with your account there too.
+- **Folder** mounts and unmounts your music folder, and opens it in your file manager. Choose the folder there, and whether to mount at login.
 - **Cache** shows how much music is on your computer, deletes it, and repairs liked songs that no longer play.
 - **Logs** shows what YTMusicFS did.
 

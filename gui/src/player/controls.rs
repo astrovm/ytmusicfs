@@ -808,6 +808,21 @@ impl Act {
         }
     }
 
+    /// Whether this is one of several choices, and the others are off when it is on.
+    #[must_use]
+    pub const fn is_choice(&self) -> bool {
+        matches!(
+            self,
+            Self::Size(_)
+                | Self::Skin(_)
+                | Self::GetSkin(_)
+                | Self::Picture(_)
+                | Self::Bars(_)
+                | Self::Wave(_)
+                | Self::Stay(_)
+        )
+    }
+
     /// Whether this is on, if it can be on or off.
     #[must_use]
     pub fn is_on(&self, settings: &Settings) -> Option<bool> {
