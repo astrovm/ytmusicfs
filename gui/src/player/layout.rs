@@ -1,6 +1,8 @@
 //! How large the windows are. That is less than what someone chose while the screen has no place
 //! for it, and nothing is lost: with more place, it is as they chose again.
 
+use gpui::{Pixels, Size};
+
 use super::controls::{self, Pane, STEP};
 use super::settings::{ORIGINAL, SIZES, Settings};
 
@@ -16,17 +18,19 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// Everything in this size, or in the largest one that fits on the screen.
+    /// Everything in this size, or in the largest one that fits on a screen. The desktop does not
+    /// always say how large that is.
     #[must_use]
-    pub fn new(settings: &Settings, size: u16) -> Self {
+    pub fn new(settings: &Settings, size: u16, screen: Option<Size<Pixels>>) -> Self {
+        let in_size = |size, list, panel| Self::in_size(settings, screen, size, list, panel);
         let list = (settings.columns, settings.rows);
         let panel = |list| controls::panel(settings, list);
         let smaller = SIZES.into_iter().rev().filter(|other| *other < size);
         let mut sizes = std::iter::once(size).chain(smaller);
-        let found = sizes.find_map(|size| Self::in_size(settings, size, list, panel(list)));
+        let found = sizes.find_map(|size| in_size(size, list, panel(list)));
         found.unwrap_or_else(|| {
             // No size is small enough, so the windows are.
-            let space = space(settings, ORIGINAL);
+            let space = space(screen, ORIGINAL);
             let needs = |list, panel| {
                 let size = ORIGINAL;
                 controls::whole_of(settings, &Self { size, list, panel })
@@ -44,7 +48,7 @@ impl Layout {
             });
             let list = (columns, rows);
             let panel = (panel(list).0, panel_rows);
-            Self::in_size(settings, ORIGINAL, list, panel).unwrap_or(Self {
+            in_size(ORIGINAL, list, panel).unwrap_or(Self {
                 size: ORIGINAL,
                 list,
                 panel: (0, panel_rows),
@@ -53,8 +57,14 @@ impl Layout {
     }
 
     /// Everything in exactly this size, if it fits. MilkDrop gets narrower for that.
-    fn in_size(settings: &Settings, size: u16, list: Steps, panel: Steps) -> Option<Self> {
-        let space = space(settings, size);
+    fn in_size(
+        settings: &Settings,
+        screen: Option<Size<Pixels>>,
+        size: u16,
+        list: Steps,
+        panel: Steps,
+    ) -> Option<Self> {
+        let space = space(screen, size);
         let narrow = Self {
             size,
             list,
@@ -82,11 +92,9 @@ impl Layout {
     }
 }
 
-/// How many pixels of a skin fit on the screen in this size. The desktop does not always say how
-/// large that is.
-fn space(settings: &Settings, size: u16) -> (i32, i32) {
-    let known = settings.screen.into_iter().chain(settings.place);
-    let Some(screen) = known.reduce(|one, other| one.min(&other)) else {
+/// How many pixels of a skin fit on a screen in this size.
+fn space(screen: Option<Size<Pixels>>, size: u16) -> (i32, i32) {
+    let Some(screen) = screen else {
         return (i32::MAX, i32::MAX);
     };
     let zoom = f32::from(size) / 100.;

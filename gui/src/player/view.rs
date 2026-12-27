@@ -1326,7 +1326,10 @@ fn listen(entity: &Entity<Player>, window: &mut Window) {
             player.update(cx, |player, cx| {
                 if player.is_dragged && event.pressed_button.is_none() {
                     player.is_dragged = false;
-                    player.wake(window, cx);
+                    // The pointer can also pass by while someone uses another program.
+                    if window.is_window_active() {
+                        player.wake(window, cx);
+                    }
                 }
                 player.drag(event.position, window, cx);
             });

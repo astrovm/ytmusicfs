@@ -711,6 +711,8 @@ impl Player {
         if self.has_own_sliders {
             settings.sliders = self.earlier;
         }
+        // The file does not have these, and they come and go.
+        (settings.place, settings.most, settings.clicked) = (None, None, None);
         if settings == self.saved {
             return;
         }
@@ -746,12 +748,17 @@ impl Player {
     /// Does what the pointer means. Someone can click there again at once, so the player gets larger
     /// later. See [`Self::wake`].
     fn click(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.clicked = Some(self.settings.size());
-        self.perform(act, window, cx);
+        self.settings.hold();
+        self.act(act, window, cx);
     }
 
-    /// Does what a button, a menu or a key means.
+    /// Does what a menu, a key or another window means. They do not need the pointer here.
     pub fn perform(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.clicked = None;
+        self.act(act, window, cx);
+    }
+
+    fn act(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
         // The next song can have begun since the last tick.
         self.follow();
         let seen = self.settings.size();
@@ -1477,6 +1484,7 @@ impl Player {
         }
         // It has the sizes for this screen. The player itself waits until someone chooses one.
         let mut settings = self.settings.clone();
+        settings.clicked = None;
         settings.use_screen(screen_of(window, cx).map(|screen| screen.size));
         let known = Known {
             parent: trail.last().copied(),

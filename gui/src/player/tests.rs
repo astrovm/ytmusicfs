@@ -368,9 +368,15 @@ fn the_player_comes_back_as_it_was(cx: &TestAppContext) {
     let bounds = stage.cx.update(|window, _| window.bounds());
     assert_eq!(bounds.size, size(px(275.), px(116. + 116. + 174.)));
     assert_eq!(stage.state(), State::Stopped);
-    // There is nothing new to save.
+    // There is nothing new to save, also not while a click holds the size.
     std::fs::remove_file(stage.fake.path("player.json")).unwrap();
     stage.tick(30);
+    assert!(!stage.fake.path("player.json").exists());
+    stage.update(|player, _, _| {
+        player.settings.hold();
+        (player.settings.most, player.settings.place) = (Some(400), Some(Size::default()));
+        player.save();
+    });
     assert!(!stage.fake.path("player.json").exists());
 }
 
@@ -2839,13 +2845,14 @@ fn a_menu_waits_with_a_larger_player(cx: &TestAppContext) {
     let small = with_little_place(&mut stage, |settings| settings.size = Some(250));
     stage.update(|player, window, cx| {
         assert!(!player.settings.has_place_for(250));
+        player.settings.hold();
         player.show_menu(Menu::Size, Bounds::default(), window, cx);
         // What someone sees is still what they click on.
         assert_eq!(controls::whole(&player.settings), small);
         let menu = player.menu.as_ref().unwrap();
         let mut items = menu.items.iter();
         let item = items.find(|item| item.act == Act::Size(250)).unwrap();
-        assert_eq!(item.hint, "");
+        assert_eq!((item.hint.as_ref(), item.is_on), ("", Some(true)));
     });
     stage.pick("250%");
     assert_eq!(stage.read(|player| player.settings.size()), 250);
@@ -3122,6 +3129,55 @@ fn the_first_click_goes_where_it_points(cx: &TestAppContext) {
     assert_eq!(size_of(&stage), 175);
 }
 
+/// The playlist can also be shorter than someone chose, and MilkDrop narrower.
+#[gpui::test]
+fn a_click_does_not_make_a_window_longer(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a b"), cx);
+    let steps = |stage: &Stage| {
+        let layout = stage.read(|player| player.settings.layout());
+        (layout.size, layout.list, layout.panel)
+    };
+    let few = |stage: &mut Stage| {
+        with_little_place(stage, |settings| {
+            settings.set_size(ORIGINAL);
+            (settings.columns, settings.rows) = (30, 30);
+            settings.panel = Some((40, 30));
+            settings.show_milkdrop();
+        });
+        steps(stage)
+    };
+    let before = few(&mut stage);
+    assert!(before.1.1 < 30 && before.2.0 < 40, "{before:?}");
+    for _ in 0..3 {
+        stage.press(Pane::Main, Act::Next);
+        assert_eq!(steps(&stage), before);
+    }
+    wait(&mut stage);
+    let after = steps(&stage);
+    assert!(
+        after.1.1 > before.1.1 && after.2.0 > before.2.0,
+        "{after:?}"
+    );
+    // Someone who uses the keyboard does not need the pointer.
+    few(&mut stage);
+    stage.press(Pane::Main, Act::Next);
+    assert_eq!(steps(&stage), before);
+    stage.perform(Act::Next);
+    assert_eq!(steps(&stage), after);
+}
+
+/// Another window can change the player at any time.
+#[gpui::test]
+fn a_click_is_over_when_someone_has_left(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    stage.perform(Act::Size(400));
+    assert_eq!(size_of(&stage), 250);
+    stage.press(Pane::Main, Act::Next);
+    stage.cx.deactivate_window();
+    stage.perform(Act::Show(Pane::List));
+    assert_eq!(size_of(&stage), 400);
+}
+
 /// Without a click it takes a moment, and not when someone has left again.
 #[gpui::test]
 fn the_player_gets_its_size_back(cx: &TestAppContext) {
@@ -3189,6 +3245,14 @@ fn the_player_waits_until_nobody_holds_it(cx: &TestAppContext) {
         wait(&mut stage);
         assert_eq!(size_of(&stage), 250);
     }
+    // The pointer passes by later, while someone uses another program.
+    come_back(&mut stage);
+    stage.update(|player, _, _| player.is_dragged = true);
+    stage.cx.deactivate_window();
+    move_on(&mut stage);
+    assert!(!stage.read(|player| player.is_dragged));
+    wait(&mut stage);
+    assert_eq!(size_of(&stage), 175);
     // Menus and drawers are open for longer than that.
     let menu: fn(&mut Stage) = |stage| {
         stage.down(Pane::Main, (100, 5), |event| {

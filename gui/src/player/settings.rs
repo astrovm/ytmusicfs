@@ -97,9 +97,10 @@ pub struct Settings {
     /// that, but nothing must jump under the pointer.
     #[serde(skip)]
     pub most: Option<u16>,
-    /// Like that, until someone has not clicked for a moment.
+    /// What it had at the last click. Nothing gets larger until someone has not clicked for a
+    /// moment.
     #[serde(skip)]
-    pub clicked: Option<u16>,
+    pub clicked: Option<Clicked>,
     /// Whether it stays above other windows. On Linux, only the desktop knows that.
     pub is_above: bool,
     pub has_equalizer: bool,
@@ -188,6 +189,14 @@ struct Old {
     is_double: Option<bool>,
 }
 
+/// What the player had when someone clicked on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Clicked {
+    size: u16,
+    /// The place on the screen at the first of several clicks.
+    place: Option<Size<Pixels>>,
+}
+
 /// What someone chose about how large everything is.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Wish {
@@ -232,8 +241,35 @@ impl Settings {
     /// How large everything is now.
     #[must_use]
     pub fn layout(&self) -> Layout {
-        let limits = [self.most, self.clicked].into_iter().flatten();
-        Layout::new(self, limits.fold(self.size.unwrap_or(USUAL), u16::min))
+        let clicked = self.clicked.map(|clicked| clicked.size);
+        let limits = [self.most, clicked].into_iter().flatten();
+        let size = limits.fold(self.size.unwrap_or(USUAL), u16::min);
+        let now = Layout::new(self, size, self.space());
+        let Some(clicked) = self.clicked else {
+            return now;
+        };
+        let before = Layout::new(self, size, clicked.place);
+        let steps = |now: Steps, before: Steps| (now.0.min(before.0), now.1.min(before.1));
+        Layout {
+            size: now.size,
+            list: steps(now.list, before.list),
+            panel: steps(now.panel, before.panel),
+        }
+    }
+
+    /// How much place the player has on the screen, if someone knows it.
+    fn space(&self) -> Option<Size<Pixels>> {
+        let known = self.screen.into_iter().chain(self.place);
+        known.reduce(|one, other| one.min(&other))
+    }
+
+    /// Someone clicks on the player, and maybe again.
+    pub fn hold(&mut self) {
+        let first = self.clicked.and_then(|clicked| clicked.place);
+        self.clicked = Some(Clicked {
+            size: self.size(),
+            place: first.or(self.space()),
+        });
     }
 
     /// The player has all of this screen again, if someone knows how large it is.
@@ -270,7 +306,7 @@ impl Settings {
     /// Whether the player could have this size now.
     #[must_use]
     pub fn has_place_for(&self, size: u16) -> bool {
-        Layout::new(self, size).size == size
+        Layout::new(self, size, self.space()).size == size
     }
 
     /// Shows MilkDrop beside the others, and not in its own window.
@@ -299,6 +335,7 @@ impl Settings {
         let keep = |new, before, chosen| if new == before { chosen } else { new };
         let columns = keep(columns, before.0, chosen.0);
         self.set_steps(pane, (columns, keep(rows, before.1, chosen.1)));
+        self.clicked = None;
         if self.size() != size {
             self.most = Some(size);
         }
@@ -668,6 +705,22 @@ mod tests {
         // It does not get wider than the place that is left.
         settings.stretch(Pane::Milkdrop, (1, 5));
         assert_eq!(settings.layout().panel, (0, 5));
+    }
+
+    /// The wheel can turn while someone pulls a corner.
+    #[test]
+    fn a_click_does_not_change_what_a_corner_keeps() {
+        let mut settings = on_screen(1920., 1080.);
+        settings.set_size(400);
+        settings.show_milkdrop();
+        settings.panel = Some((5, 12));
+        assert_eq!(settings.size(), 200);
+        settings.hold();
+        settings.stretch(Pane::Milkdrop, (5, 2));
+        assert_eq!(settings.clicked, None);
+        assert_eq!((settings.panel, settings.size()), (Some((5, 2)), 200));
+        settings.most = None;
+        assert_eq!(settings.size(), 250);
     }
 
     #[test]
