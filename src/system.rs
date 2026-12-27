@@ -4,6 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -56,26 +57,44 @@ fn is_program(path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
-/// Mount points of YTMusicFS in the mount table, oldest first. `mounts` is what
-/// [`Platform::mounts`] says.
-pub fn active_mounts(platform: Platform, mounts: &Path) -> Vec<PathBuf> {
-    let (table, read): (_, fn(&str) -> Option<PathBuf>) = match platform {
-        Platform::Linux => (std::fs::read(mounts), mount_point),
-        Platform::Mac => (
-            Command::new(mounts).output().map(|output| output.stdout),
-            mount_point_of_mac,
-        ),
+/// The mount table. `mounts` is what [`Platform::mounts`] says.
+fn mount_table(platform: Platform, mounts: &Path) -> String {
+    let table = match platform {
+        Platform::Linux => std::fs::read(mounts),
+        Platform::Mac => Command::new(mounts).output().map(|output| output.stdout),
     };
-    let table = table.unwrap_or_default();
-    let table = String::from_utf8_lossy(&table);
+    String::from_utf8_lossy(&table.unwrap_or_default()).into_owned()
+}
+
+/// Mount points of YTMusicFS in the mount table, oldest first.
+pub fn active_mounts(platform: Platform, mounts: &Path) -> Vec<PathBuf> {
+    let read = match platform {
+        Platform::Linux => mount_point,
+        Platform::Mac => |line: &str| Some(mount_of_mac(line)?.1),
+    };
+    let table = mount_table(platform, mounts);
     table.lines().filter_map(read).collect()
 }
 
-/// The mount point of a line such as `</tmp/fuser-1/nfs>:/ytmusicfs on /Users/me/Music (nfs, ...)`.
-fn mount_point_of_mac(line: &str) -> Option<PathBuf> {
-    let (_, mount) = line.split_once(">:/ytmusicfs on ")?;
+/// Whether the program of an active mount answers. On a Mac, a mount can stay without it for a
+/// while. When it crashed, its socket is still there and refuses this.
+pub fn reach(platform: Platform, mounts: &Path, mount_point: &Path) -> io::Result<()> {
+    if platform == Platform::Linux {
+        return Ok(());
+    }
+    let table = mount_table(platform, mounts);
+    let mut mounts = table.lines().rev().filter_map(mount_of_mac);
+    let mount = mounts.find(|(_, path)| path == mount_point);
+    let (socket, _) = mount.ok_or(io::ErrorKind::NotFound)?;
+    UnixStream::connect(socket).map(drop)
+}
+
+/// The socket of the program and the mount point, from a line such as
+/// `</tmp/fuser-1/nfs>:/ytmusicfs on /Users/me/Music (nfs, ...)`.
+fn mount_of_mac(line: &str) -> Option<(PathBuf, PathBuf)> {
+    let (socket, mount) = line.strip_prefix('<')?.split_once(">:/ytmusicfs on ")?;
     let (path, _) = mount.rsplit_once(" (nfs, ")?;
-    Some(path.into())
+    Some((socket.into(), path.into()))
 }
 
 /// The mount point of a `mountinfo` line, when it is one of ours.

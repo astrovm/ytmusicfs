@@ -113,14 +113,18 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the programs
+        run: scripts/package.sh build
       - name: Prepare the certificate
         env:
-          # Only here, because the build runs the code of others.
+          # Only here and after the build, which runs the code of others.
           MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
           MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
         run: '[[ -z $MACOS_SIGNING_P12 ]] || scripts/mac-certificate.sh'
-      - name: Build the app
-        run: scripts/package.sh mac
+      - name: Make the app
+        run: |
+          scripts/package.sh mac
+          [[ -z ${SIGNING_KEYCHAIN:-} ]] || security delete-keychain "$SIGNING_KEYCHAIN"
       - name: Try it
         run: scripts/tests/mac-package.sh
       - name: Upload

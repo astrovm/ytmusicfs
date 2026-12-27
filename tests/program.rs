@@ -23,7 +23,7 @@ fn main() -> ExitCode {
     if let Ok(origin) = std::env::var(ORIGIN) {
         return ytmusicfs::cli::main(&origin, &origin);
     }
-    let tests: [(&str, fn()); 12] = [
+    let tests: [(&str, fn()); 13] = [
         ("the_installed_program_works", the_installed_program_works),
         ("a_background_mount", a_background_mount),
         ("a_mount_that_fails", a_mount_that_fails),
@@ -38,6 +38,7 @@ fn main() -> ExitCode {
         ),
         ("a_signal_unmounts", a_signal_unmounts),
         ("a_mount_after_a_crash", a_mount_after_a_crash),
+        ("two_mounts_at_once", two_mounts_at_once),
         ("an_ignored_signal", an_ignored_signal),
         ("a_signal_while_repair_asks", a_signal_while_repair_asks),
         ("a_signal_before_the_mount", a_signal_before_the_mount),
@@ -383,6 +384,39 @@ fn a_mount_after_a_crash() {
     assert!(is_mounted());
     user.succeed(&["unmount", "-m", "music"]);
     assert!(!is_mounted());
+}
+
+/// The service and a person can start one at the same time.
+fn two_mounts_at_once() {
+    let user = User::new();
+    // Both would make the file of the cache.
+    user.succeed(&["mount", "-m", "music", "-b", "brave"]);
+    user.succeed(&["unmount"]);
+    let mut children = [(); 2].map(|()| {
+        let mut command = user.command(&["mount", "-f", "-m", "music", "-b", "brave"]);
+        command.stdout(Stdio::piped()).spawn().unwrap()
+    });
+    eventually("the end of one", || {
+        children
+            .iter_mut()
+            .any(|child| child.try_wait().unwrap().is_some())
+    });
+    let mounts = || active_mounts(Platform::HERE, Path::new(Platform::HERE.mounts()));
+    eventually("the mount", || !mounts().is_empty());
+    assert_eq!(mounts().len(), 1);
+    user.succeed(&["unmount"]);
+    assert_eq!(mounts().len(), 0);
+    let mut results = children.map(|child| {
+        let output = child.wait_with_output().unwrap();
+        let words = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.status.success() || words.contains("is already mounted"),
+            "{words}"
+        );
+        output.status.code()
+    });
+    results.sort_unstable();
+    assert_eq!(results, [Some(0), Some(1)]);
 }
 
 /// For example `ytmusicfs mount | head -1`.

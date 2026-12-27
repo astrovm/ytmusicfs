@@ -11,8 +11,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use log::{error, info};
-use nix::sys::signal::kill;
-use nix::unistd::Pid;
 use serde_json::{Value, json};
 
 use crate::config::{self, BROWSER, Config, MOUNT_POINT};
@@ -426,18 +424,30 @@ impl Host {
 
     /// The mount that a new one would meet. On a Mac, a folder goes away a moment after its
     /// program, and launchd can start the next one before that.
-    fn lasting_mount(&self, config: &Config) -> Option<PathBuf> {
+    fn lasting_mount(&self) -> Option<PathBuf> {
         let start = Instant::now();
         loop {
             let active = self.active_mount()?;
-            if self.platform == Platform::Linux
-                || is_served(config) == Some(true)
-                || start.elapsed() > self.timing.shutdown
-            {
+            if self.reach(&active).is_ok() || start.elapsed() > self.timing.shutdown {
                 return Some(active);
             }
             std::thread::sleep(MOUNT_POLL);
         }
+    }
+
+    fn reach(&self, mount_point: &Path) -> io::Result<()> {
+        system::reach(self.platform, &self.mounts, mount_point)
+    }
+
+    /// Fails when there is a mount already.
+    fn check_free(&self) -> Result<()> {
+        if let Some(active) = self.lasting_mount() {
+            bail!(
+                "YTMusicFS is already mounted at {}. Run: ytmusicfs unmount",
+                active.display()
+            );
+        }
+        Ok(())
     }
 
     fn core(&self, config: &Config, browser: &str) -> Result<Arc<Core>> {
@@ -452,13 +462,6 @@ impl Host {
             timing: self.timing.clone(),
         })
     }
-}
-
-/// Whether the program that mounted the library still runs, when it said which one it is.
-fn is_served(config: &Config) -> Option<bool> {
-    let number = config.load_mount().get("pid")?.as_i64()?;
-    let program = Pid::from_raw(number.try_into().ok()?);
-    Some(kill(program, None).is_ok())
 }
 
 /// Starts the mount as another process, shows what it prints, and ends once it works.
@@ -497,12 +500,7 @@ fn mount(
     let (Some(mount_point), Some(browser)) = (mount_point, browser) else {
         bail!("Missing mount settings. Run: {MOUNT_HINT}");
     };
-    if let Some(active) = host.lasting_mount(config) {
-        bail!(
-            "YTMusicFS is already mounted at {}. Run: ytmusicfs unmount",
-            active.display()
-        );
-    }
+    host.check_free()?;
     let mount_point = host.resolve(&mount_point);
     std::fs::create_dir_all(&mount_point)
         .with_context(|| format!("Failed to create {}", mount_point.display()))?;
@@ -511,8 +509,12 @@ fn mount(
     let result = (|| {
         let signals = SignalWatch::start(&core)?;
         let refresh_folders = core.load_or_update()?;
+        // Another one can have started meanwhile. Only one at a time looks and mounts.
+        let turn = config.take_turn();
+        host.check_free()?;
         info!("Mounting at {}", mount_point.display());
         signals.serve(&core, &mount_point, || {
+            drop(turn);
             saved.insert(MOUNT_POINT.into(), json!(mount_point.to_string_lossy()));
             saved.insert(BROWSER.into(), json!(browser));
             let settings = config.save(&saved);
@@ -567,7 +569,8 @@ fn unmount(host: &Host, config: &Config, mount_point: Option<PathBuf>) -> Result
         Platform::Linux => "Missing fusermount or fusermount3 in PATH.",
         Platform::Mac => "Missing umount in PATH.",
     })?;
-    let is_dead = is_served(config) == Some(false);
+    let answer = host.reach(&mount_point);
+    let is_dead = answer.is_err_and(|error| error.kind() == io::ErrorKind::ConnectionRefused);
     system::unmount(host.platform, &program, &mount_point, is_dead).context("Unmount failed")?;
     forget(&mount_point);
     info!("Unmounted {}", mount_point.display());
@@ -952,6 +955,7 @@ mod tests {
     use crate::fs::tests::quick;
     use crate::tools::tests::sha256;
     use fake_youtube::{Answer, READ_ONLY, YouTube, playlist, search};
+    use std::os::unix::net::UnixListener;
     use tempfile::TempDir;
 
     struct Computer {
@@ -2117,7 +2121,11 @@ case $1 in
         if [ -f ends ]; then rm state ends; fi
         ;;
     bootstrap) echo "state = running" >state ;;
-    bootout) echo "state = SIGTERMed" >state; : >ends ;;
+    bootout)
+        echo "state = SIGTERMed" >state; : >ends
+        echo 'Boot-out failed: 36: Operation now in progress' >&2
+        exit 36
+        ;;
 esac"#;
 
     #[test]
@@ -2189,18 +2197,48 @@ esac"#;
             format!("Removed {file}\n")
         );
         assert_eq!(service(), expected(true, false));
+        // What runs goes on, because nothing could start it again.
+        std::fs::write(folder.join("state"), "state = running\n").unwrap();
+        std::fs::remove_file(folder.join("calls")).unwrap();
+        for (action, is_running) in [("restart", true), ("start", false)] {
+            if !is_running {
+                std::fs::remove_file(folder.join("state")).unwrap();
+            }
+            let (code, output, errors) = computer.run(&format!("service {action}"));
+            assert_eq!((code, output.as_str()), (Ok(1), ""));
+            assert_eq!(
+                errors,
+                "The service is not installed. Run: ytmusicfs service install\n"
+            );
+        }
+        assert_eq!(
+            computer.youtube.calls(),
+            vec![format!("launchctl {print}"); 2]
+        );
     }
 
     #[test]
     fn a_mac_says_why_an_agent_does_not_stop() {
-        let computer = Computer::mac("27.0");
-        let script = "case $1 in bootout) echo 'not now' >&2; exit 5;; esac";
+        let mut computer = Computer::mac("27.0");
+        computer.host.timing.shutdown = Duration::from_millis(200);
+        computer.write(
+            "Library/LaunchAgents/io.github.astrovm.YTMusicFS.mount.plist",
+            "",
+        );
         let program = computer.youtube.programs().join("launchctl");
-        fake_youtube::write_program(&program, script);
-        for action in ["stop", "restart"] {
-            let (code, output, errors) = computer.run(&format!("service {action}"));
-            assert_eq!((code, output.as_str()), (Ok(1), ""));
-            assert_eq!(errors, "launchctl bootout failed: not now\n");
+        for (script, reason) in [
+            (
+                "[ $1 != bootout ] || { echo 'not now' >&2; exit 5; }",
+                "not now",
+            ),
+            ("", "The service still runs."),
+        ] {
+            fake_youtube::write_program(&program, script);
+            for action in ["stop", "restart"] {
+                let (code, output, errors) = computer.run(&format!("service {action}"));
+                assert_eq!((code, output.as_str()), (Ok(1), ""));
+                assert_eq!(errors, format!("launchctl bootout failed: {reason}\n"));
+            }
         }
     }
 
@@ -2217,41 +2255,35 @@ esac"#;
         assert!(!computer.path("Library").exists());
     }
 
-    /// Saves a mount whose program has this number.
-    fn save_mount_of(computer: &Computer, folder: &str, pid: u32) {
-        let config = computer.config();
-        config.save_mount(&computer.path(folder), "brave").unwrap();
-        let file = computer.path(".cache/ytmusicfs/mount.json");
-        let text = std::fs::read_to_string(file).unwrap();
-        let pid = format!("\"pid\": {pid}");
-        let text = text.replace(&format!("\"pid\": {}", std::process::id()), &pid);
-        assert!(text.contains(&pid), "{text}");
-        computer.write(".cache/ytmusicfs/mount.json", &text);
+    /// The mount table of a Mac with a mount, and the socket of its program.
+    fn mac_mount(computer: &Computer, folder: &str) -> (String, UnixListener) {
+        let socket = computer.path("nfs");
+        let _old = std::fs::remove_file(&socket);
+        let (path, folder) = (socket.display(), computer.display(folder));
+        let table = format!("<{path}>:/ytmusicfs on {folder} (nfs, nodev, read-only)\n");
+        (table, UnixListener::bind(&socket).unwrap())
     }
-
-    /// Higher than any number that macOS and Linux give.
-    const NOBODY: u32 = 0x7fff_fff0;
 
     #[test]
     fn a_mac_waits_for_the_folder_of_a_program_that_ended() {
         let mut computer = Computer::mac("27.0");
         // Without yt-dlp, a mount ends right after it looked for others.
         computer.host.path = OsString::new();
-        let music = computer.display("music");
-        let table = format!("</tmp/fuser-1/nfs>:/ytmusicfs on {music} (nfs, nodev)\n");
+        let (table, program) = mac_mount(&computer, "music");
         computer.set_mac_mounts(&table);
         let line = "mount -f -m music -b brave";
-        let active = format!("YTMusicFS is already mounted at {music}. Run: ytmusicfs unmount");
-        // This test runs, so its mount stays.
-        save_mount_of(&computer, "music", std::process::id());
+        let active = format!(
+            "YTMusicFS is already mounted at {}. Run: ytmusicfs unmount",
+            computer.display("music")
+        );
+        // This one answers, so it stays.
         let start = Instant::now();
         assert_eq!(computer.error(line), active);
         assert!(start.elapsed() < Duration::from_secs(5));
-        for is_saved in [true, false] {
-            if is_saved {
-                save_mount_of(&computer, "music", NOBODY);
-            } else {
-                std::fs::remove_file(computer.path(".cache/ytmusicfs/mount.json")).unwrap();
+        drop(program);
+        for is_there in [true, false] {
+            if !is_there {
+                std::fs::remove_file(computer.path("nfs")).unwrap();
             }
             computer.set_mac_mounts(&table);
             std::thread::scope(|scope| {
@@ -2272,7 +2304,6 @@ esac"#;
         computer.host.platform = Platform::Linux;
         computer.host.mounts = computer.path("mountinfo");
         computer.set_mounted("music");
-        save_mount_of(&computer, "music", NOBODY);
         assert_eq!(computer.error(line), active);
     }
 
@@ -2284,11 +2315,14 @@ esac"#;
             "No active ytmusicfs mount found."
         );
         let music = computer.display("my music");
+        let (table, program) = mac_mount(&computer, "my music");
         let table = format!(
-            "</tmp/fuser-1/nfs>:/ytmusicfs on {music} (nfs, nodev, nosuid, read-only)\n\
-             </tmp/fuser-2/nfs>:/other on /other (nfs, nodev)\n\
-             server:/ytmusicfs on /server (nfs, nodev)\n\
-             </tmp/fuser-3/nfs>:/ytmusicfs on /strange (apfs, local)\n"
+            "<{0}/old>:/ytmusicfs on {music} (nfs, nodev)\n\
+             {table}\
+             <{0}/other>:/ytmusicfs on /strange (apfs, local)\n\
+             <{0}/other>:/other on /other (nfs, nodev)\n\
+             server:/ytmusicfs on /server (nfs, nodev)\n",
+            computer.home.path().display()
         );
         computer.set_mac_mounts(&table);
         assert!(
@@ -2299,13 +2333,14 @@ esac"#;
         assert_eq!(computer.error("unmount"), "Missing umount in PATH.");
         computer.youtube.add_program("umount");
         assert_eq!(computer.print("unmount"), "");
-        save_mount_of(&computer, "my music", std::process::id());
-        assert_eq!(computer.print("unmount"), "");
         // Nobody would answer when macOS asks to unmount.
-        save_mount_of(&computer, "my music", NOBODY);
+        drop(program);
+        assert_eq!(computer.print("unmount"), "");
+        // Someone cleaned up. It can still work.
+        std::fs::remove_file(computer.path("nfs")).unwrap();
         assert_eq!(computer.print("unmount"), "");
         let [plain, forced] = ["umount", "umount -f"].map(|name| format!("{name} {music}"));
-        assert_eq!(computer.youtube.calls(), [plain.clone(), plain, forced]);
+        assert_eq!(computer.youtube.calls(), [plain.clone(), forced, plain]);
     }
 
     #[test]

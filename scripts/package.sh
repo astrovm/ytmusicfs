@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Makes the downloads of a release, for the kind of processor it runs on.
-# Usage: scripts/package.sh build      the programs, in a container, into build/programs
+# Usage: scripts/package.sh build      the programs. On Linux, in a container, into build/programs
 #        scripts/package.sh archive    the command alone, as .tar.gz
 #        scripts/package.sh appimage   needs APPIMAGETOOL and APPIMAGE_RUNTIME, the paths of
 #                                      appimagetool and of the program that starts an AppImage
 #        scripts/package.sh flatpak    needs flatpak-builder and the runtime in packaging/*.yml
-# The last three pack what `build` made, into build/packages.
-#        scripts/package.sh mac        builds and packs the app, on a Mac. It is signed with
-#                                      SIGNING_IDENTITY from SIGNING_KEYCHAIN, when they are set.
+#        scripts/package.sh mac        the app, on a Mac. It is signed with SIGNING_IDENTITY from
+#                                      SIGNING_KEYCHAIN, when they are set.
+# The last four pack what `build` made, into build/packages.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 id=io.github.astrovm.YTMusicFS
@@ -69,6 +69,12 @@ sign() {
 
 case "${1:-}" in
     build)
+        if [[ $(uname -s) == Darwin ]]; then
+            # One after the other, as on Linux. Built together, they would share the features of
+            # their libraries.
+            cargo build --release --locked --package ytmusicfs
+            exec cargo build --release --locked --package ytmusicfs-gui
+        fi
         command -v podman >/dev/null || { echo 'Missing tool: podman' >&2; exit 1; }
         image=localhost/ytmusicfs-packages
         podman build -t "$image" -f packaging/Containerfile packaging
@@ -141,10 +147,6 @@ case "${1:-}" in
         app=build/YTMusicFS.app
         contents=$app/Contents
         target=${CARGO_TARGET_DIR:-target}/release
-        # One after the other, as on Linux. Built together, they would share the features of
-        # their libraries.
-        cargo build --release --locked --package ytmusicfs
-        cargo build --release --locked --package ytmusicfs-gui
         rm -rf "$app"
         mkdir -p "$contents/MacOS" "$contents/Resources" "$packages"
         cp "$target"/ytmusicfs{,-gui} "$contents/MacOS/"

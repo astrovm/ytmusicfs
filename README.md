@@ -90,7 +90,7 @@ cargo install --locked --path .        # the command
 cargo install --locked --path gui      # the player
 ```
 
-This puts `ytmusicfs` and `ytmusicfs-gui` in `~/.cargo/bin`. On a Mac, `scripts/package.sh mac` makes the app too. On Linux, the player also needs the development files of libxcb, libxkbcommon, Fontconfig and FreeType: `sudo apt install libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev libfreetype-dev` on Debian/Ubuntu.
+This puts `ytmusicfs` and `ytmusicfs-gui` in `~/.cargo/bin`. On a Mac, `scripts/package.sh build` and then `scripts/package.sh mac` make the app. On Linux, the player also needs the development files of libxcb, libxkbcommon, Fontconfig and FreeType: `sudo apt install libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev libfreetype-dev` on Debian/Ubuntu.
 
 To upgrade after pulling new changes, unmount and install again.
 
@@ -477,7 +477,7 @@ It never blocks a merge: a lived change is a lead, not a failure.
 It uses [cargo-mutants](https://mutants.rs), set up in `.cargo/mutants.toml` and driven by
 `scripts/mutants.sh`. Changes that no test can notice go into that file, each with the reason.
 
-`scripts/package.sh build` makes the programs in a container, and `archive`, `appimage` and `flatpak` pack them. On a Mac, `scripts/package.sh mac` does it all.
+`scripts/package.sh build` makes the programs, on Linux in a container. Then `archive`, `appimage` and `flatpak` pack them, or `mac` on a Mac.
 CI does that for every pull request, for both kinds of processor, and `scripts/tests/packages.sh` and `scripts/tests/mac-package.sh` try the results.
 To release, set the version in `Cargo.toml`, `gui/Cargo.toml` and the metainfo file in `packaging/`, merge, and push a tag such as `v0.2.0`.
 

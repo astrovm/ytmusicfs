@@ -1,5 +1,6 @@
 //! Where settings live, and how they are read and written.
 
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -56,6 +57,13 @@ impl Config {
         values.insert("browser".into(), browser.into());
         values.insert("pid".into(), std::process::id().into());
         save(&self.mount_state_file, &values)
+    }
+
+    /// Waits until no other program mounts. This turn ends when the file is closed.
+    pub fn take_turn(&self) -> io::Result<File> {
+        let file = File::create(self.config_file.with_file_name("mount.lock"))?;
+        file.lock()?;
+        Ok(file)
     }
 
     /// Forgets the mount if it has this value, and not one that started since.
@@ -179,6 +187,26 @@ mod tests {
         std::fs::remove_file(&config.config_file).unwrap();
         std::fs::create_dir(&config.config_file).unwrap();
         assert!(config.load().is_empty());
+    }
+
+    #[test]
+    fn only_one_has_its_turn() {
+        let home = tempfile::tempdir().unwrap();
+        let config = Config::new(home.path(), None).unwrap();
+        let first = config.take_turn().unwrap();
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| config.take_turn().is_ok());
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(!second.is_finished());
+            drop(first);
+            assert!(second.join().unwrap());
+        });
+        let config_file = home.path().join("missing/config.json");
+        let config = Config {
+            config_file,
+            ..config
+        };
+        assert!(config.take_turn().is_err());
     }
 
     #[test]

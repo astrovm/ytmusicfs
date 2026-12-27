@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use nix::unistd::getuid;
@@ -16,8 +16,7 @@ const LINK: &str = ".config/systemd/user/default.target.wants/ytmusicfs.service"
 
 const AGENT: &str = "Library/LaunchAgents/io.github.astrovm.YTMusicFS.mount.plist";
 const LABEL: &str = "io.github.astrovm.YTMusicFS.mount";
-/// How often to look whether a stopped agent has ended. macOS itself waits for 5 seconds.
-const LOOKS: usize = 100;
+/// Between looking whether a stopped agent has ended.
 const LOOK: Duration = Duration::from_millis(100);
 
 /// What to do with a service that is installed.
@@ -223,27 +222,33 @@ fn launchctl(host: &Host, action: Action, terminal: &mut Terminal) -> Result<u8>
         terminal.print(format!("The service {text}."))?;
         return Ok(u8::from(action == Action::Status && !runs));
     }
+    let file = file(host);
+    if action != Action::Stop && !file.exists() {
+        terminal.complain("The service is not installed. Run: ytmusicfs service install")?;
+        return Ok(1);
+    }
     if now.is_some() {
-        let mut command = Command::new(&program);
-        command.args(["bootout", &agent]);
-        let code = say(&mut command, "launchctl bootout", terminal)?;
-        if code != 0 {
-            return Ok(code);
-        }
-        // It only asks the mount to end.
-        for _ in 0..LOOKS {
-            if state().is_none() {
-                break;
+        // This only asks the mount to end, and it can complain that the end needs time. macOS
+        // ends it by force after 5 seconds.
+        let asked = system::run(Command::new(&program).args(["bootout", &agent]));
+        let start = Instant::now();
+        while state().is_some() {
+            if start.elapsed() > host.timing.shutdown {
+                let error = asked.err();
+                let error = error.unwrap_or_else(|| anyhow::anyhow!("The service still runs."));
+                terminal.complain(format!("launchctl bootout failed: {error:#}"))?;
+                return Ok(1);
             }
             std::thread::sleep(LOOK);
         }
+        terminal.print("launchctl bootout: ok")?;
     }
     if action == Action::Stop {
         return Ok(0);
     }
     // Only this reads the file again, which can be new.
     let mut command = Command::new(&program);
-    command.args(["bootstrap", &domain]).arg(file(host));
+    command.args(["bootstrap", &domain]).arg(file);
     say(&mut command, "launchctl bootstrap", terminal)
 }
 
