@@ -266,6 +266,10 @@ fn mix(one: Color, other: Color, part: u32) -> Color {
         u32::from(other[3]) * part,
     ];
     let all = parts[0] + parts[1];
+    if all < WHOLE {
+        // Nobody can see so little.
+        return CLEAR;
+    }
     let mixed = |index: usize| {
         let sum = u32::from(one[index]) * parts[0] + u32::from(other[index]) * parts[1];
         ((sum + all / 2) / all) as u8
@@ -411,6 +415,31 @@ pub mod tests {
         let image = canvas.render(6, 1);
         let row = [RED, RED, RED, BLUE, BLUE, BLUE].concat();
         assert_eq!(image.as_bytes(0).unwrap(), row);
+    }
+
+    /// Skins cut the corners of the windows, so what is transparent can be anywhere.
+    #[test]
+    fn what_is_transparent_can_be_drawn_in_any_size() {
+        let mut canvas = Canvas::new(275, 116);
+        canvas.fill(Rect::new(0, 0, 275, 116), RED);
+        for (x, y) in (0..116).flat_map(|y| (0..275).map(move |x| (x, y))) {
+            if (x * 7 + y * 5) % 11 < 4 {
+                canvas.set(x, y, CLEAR);
+            }
+        }
+        for quarter in 4..=48 {
+            let image = canvas.render(275 * quarter / 4, 116 * quarter / 4);
+            let pixels = image.as_bytes(0).unwrap().as_chunks::<4>().0;
+            // No color comes from what is transparent.
+            assert!(pixels.iter().all(|[blue, green, red, opacity]| {
+                let color = if *opacity == 0 { 0 } else { 255 };
+                (*blue, *green, *red) == (0, 0, color)
+            }));
+        }
+        // Nobody can see less than this.
+        assert_eq!(mix(RED, CLEAR, WHOLE - 2), [0, 0, 255, 1]);
+        assert_eq!(mix(RED, CLEAR, WHOLE - 1), CLEAR);
+        assert_eq!(mix([0, 0, 255, 1], CLEAR, 1), CLEAR);
     }
 
     #[test]

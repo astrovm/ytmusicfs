@@ -2792,7 +2792,7 @@ fn the_player_fits_on_the_screen_that_it_comes_to(cx: &TestAppContext) {
     stage.cx.deactivate_window();
     assert_eq!(height(&mut stage), px(711.));
     stage.cx.update(|window, _| window.activate_window());
-    stage.settle();
+    stage.tick(3);
     assert_eq!(height(&mut stage), px(1015.));
 
     // It comes from a larger screen. It is not too large for this one until someone uses it.
@@ -2960,6 +2960,105 @@ fn a_size_that_does_not_change_is_no_wish(cx: &TestAppContext) {
     stage.update(|player, _, _| player.settings.size = Some(400));
     stage.keys("ctrl--");
     assert_eq!(wish(&stage), ((100, Some(400)), "Size: 100%".into()));
+}
+
+/// One step is one step, also when a longer playlist or another screen made the player smaller.
+#[gpui::test]
+fn sizes_change_from_what_someone_sees(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    let sizes = |stage: &Stage| {
+        let sizes = |player: &Player| (player.settings.size(), player.settings.size);
+        stage.read(sizes)
+    };
+    stage.update(|player, _, _| {
+        player.settings.size = None;
+        player.settings.most = Some(100);
+    });
+    stage.keys("ctrl-+");
+    assert_eq!(sizes(&stage), (125, Some(125)));
+    for (keys, expected) in [
+        ("ctrl-+", 200),
+        ("ctrl--", 150),
+        ("ctrl-d", 100),
+        ("ctrl-0", 100),
+    ] {
+        with_little_place(&mut stage, |settings| settings.set_size(250));
+        assert_eq!(sizes(&stage), (175, Some(250)));
+        stage.keys(keys);
+        assert_eq!(sizes(&stage), (expected, Some(expected)), "{keys}");
+    }
+    // The smallest one that someone sees stays, although there is place for more.
+    for (keys, expected) in [("ctrl--", 100), ("ctrl-d", 250)] {
+        with_little_place(&mut stage, |settings| {
+            settings.set_size(250);
+            settings.place = Some(size(px(600.), px(500.)));
+        });
+        assert_eq!(sizes(&stage), (100, Some(250)));
+        stage.keys(keys);
+        assert_eq!(sizes(&stage), (expected, Some(expected)), "{keys}");
+    }
+}
+
+/// The click that brings the player to the front is for what was there.
+#[gpui::test]
+fn the_first_click_goes_where_it_points(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    let away = |stage: &mut Stage| {
+        stage.cx.deactivate_window();
+        with_little_place(stage, |settings| settings.size = Some(250));
+        stage.cx.update(|window, _| window.activate_window());
+        stage.settle();
+        assert_eq!(stage.read(|player| player.settings.size()), 175);
+    };
+    away(&mut stage);
+    stage.press(Pane::Main, Act::Shuffle);
+    assert!(stage.read(|player| player.settings.shuffles));
+    assert_eq!(stage.read(|player| player.settings.size()), 250);
+    // Nothing changes below the pointer while its button is down.
+    away(&mut stage);
+    let corner = stage.place(Pane::Main, &Control::Button(Act::Shuffle));
+    stage.down(Pane::Main, corner, |_| {});
+    stage.tick(3);
+    assert_eq!(stage.read(|player| player.settings.size()), 175);
+    stage.up();
+    // Without a click it takes a moment, and not when someone has left again.
+    for (leaves, expected) in [(true, 175), (false, 250)] {
+        away(&mut stage);
+        if leaves {
+            stage.cx.deactivate_window();
+        }
+        stage.tick(3);
+        assert_eq!(stage.read(|player| player.settings.size()), expected);
+    }
+}
+
+/// On a Mac, the player moves up when it is over the edge. Its corner would go away from the
+/// pointer then, and pull itself.
+#[gpui::test]
+fn the_player_does_not_move_while_its_corner_is_pulled(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    let has_grown = |stage: &Stage| stage.read(|player| player.has_grown);
+    let grow = |stage: &mut Stage, more: f32| {
+        let now = stage.cx.update(|window, _| window.viewport_size());
+        stage
+            .cx
+            .simulate_resize(size(now.width, now.height + px(more)));
+    };
+    grow(&mut stage, 10.);
+    assert!(!has_grown(&stage));
+    let (x, y) = stage.place(Pane::List, &Control::Resize);
+    stage.down(Pane::List, (x, y), |_| {});
+    grow(&mut stage, -10.);
+    assert!(!has_grown(&stage));
+    grow(&mut stage, 10.);
+    assert!(has_grown(&stage));
+    stage.up();
+    assert!(!has_grown(&stage));
+    // Everything else that someone holds is no reason to wait.
+    let place = stage.place(Pane::Main, &Control::Button(Act::Shuffle));
+    stage.down(Pane::Main, place, |_| {});
+    grow(&mut stage, 10.);
+    assert!(!has_grown(&stage));
 }
 
 /// A screen can also be only shorter or only narrower than the last one.

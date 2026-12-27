@@ -336,19 +336,6 @@ impl Settings {
         }
     }
 
-    /// The next one of [`SIZES`], or the one before.
-    #[must_use]
-    pub fn next_size(&self, is_larger: bool) -> u16 {
-        let now = self.size();
-        let mut sizes = SIZES.into_iter();
-        let next = if is_larger {
-            sizes.find(|size| *size > now)
-        } else {
-            sizes.rfind(|size| *size < now)
-        };
-        next.unwrap_or(now)
-    }
-
     /// Replaces the file. It is complete at any time.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let folder = path.parent().unwrap_or(Path::new("."));
@@ -359,6 +346,18 @@ impl Settings {
         file.flush()?;
         std::fs::rename(new, path)
     }
+}
+
+/// The next one of [`SIZES`], or the one before.
+#[must_use]
+pub fn next_size(now: u16, is_larger: bool) -> u16 {
+    let mut sizes = SIZES.into_iter();
+    let next = if is_larger {
+        sizes.find(|size| *size > now)
+    } else {
+        sizes.rfind(|size| *size < now)
+    };
+    next.unwrap_or(now)
 }
 
 #[cfg(test)]
@@ -672,7 +671,7 @@ mod tests {
         let mut settings = Settings::default();
         assert_eq!(settings.size(), 200);
         let mut step = |is_larger| {
-            settings.set_size(settings.next_size(is_larger));
+            settings.set_size(next_size(settings.size(), is_larger));
             (settings.size(), settings.larger)
         };
         assert_eq!(

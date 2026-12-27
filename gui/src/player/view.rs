@@ -263,7 +263,7 @@ impl Player {
             }
             Control::Resize => {
                 self.settle(window, cx);
-                held.start = self.pixel(pane, event.position);
+                held.start = self.pixel(Pane::Main, event.position);
                 held.before = controls::steps(pane, &self.settings);
                 held.wish = self.settings.wish();
                 self.held = Some(held);
@@ -332,6 +332,8 @@ impl Player {
                 return;
             }
             Control::Resize => {
+                // MilkDrop can go to another place while its size changes.
+                let spot = self.pixel(Pane::Main, position);
                 let steps =
                     |distance: i32, step| (f64::from(distance) / f64::from(step)).round() as i32;
                 let (right, down) = (
@@ -365,6 +367,7 @@ impl Player {
             return;
         };
         self.open = None;
+        self.stay_on_screen();
         match held.what.1 {
             Control::Button(act) if held.is_inside => self.perform(act, window, cx),
             Control::Slider(slider) => {

@@ -2091,6 +2091,19 @@ mod tests {
         assert!(!fake.calls().contains(&"status".to_owned()));
     }
 
+    /// What waits for the next look ends too.
+    #[gpui::test]
+    async fn nobody_looks_for_a_closed_window(cx: &mut TestAppContext) {
+        let fake = Fake::default();
+        let (panel, cx) = open_view(&fake, cx);
+        let closed = panel.downgrade();
+        cx.update(|window, _| window.remove_window());
+        drop(panel);
+        cx.run_until_parked();
+        let mut cx = cx.to_async();
+        assert!(Panel::poll(closed, &mut cx).await.is_err());
+    }
+
     /// The control that has the keyboard.
     fn focused(cx: &mut VisualTestContext) -> String {
         let tree = cx

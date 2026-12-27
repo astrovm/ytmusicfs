@@ -150,6 +150,8 @@ pub fn cards(known: &Known) -> Vec<Card> {
             part(Menu::Milkdrop, |act| {
                 matches!(act, Act::Stay(_) | Act::ShowPresets)
             })
+            // One has the name of the preset that is shown now.
+            .map(|(_, items)| ("", items))
             .collect(),
         ),
     ]
@@ -652,7 +654,14 @@ impl Render for View {
             menu.map(|menu| (menu.items.clone(), menu.row))
         });
         let (items, chosen) = open.ok().flatten().unwrap_or_default();
+        let mut group = "";
         let rows = items.into_iter().enumerate().map(|(index, item)| {
+            group = item.above.unwrap_or(group);
+            let label = match group {
+                "" => item.name.clone(),
+                // Nobody hears the title above the items.
+                group => format!("{group}: {}", item.name).into(),
+            };
             let (player, hovered) = (self.player.clone(), self.player.clone());
             let picked = self.window;
             let act = item.act.clone();
@@ -661,7 +670,7 @@ impl Render for View {
                 .id(index)
                 .debug_selector(|| item.name.to_string())
                 .role(Role::MenuItem)
-                .aria_label(item.name.clone())
+                .aria_label(label)
                 .aria_description(item.hint.clone())
                 .when_some(item.is_on, |row, on| {
                     row.aria_toggled(if on { Toggled::True } else { Toggled::False })
@@ -1079,6 +1088,38 @@ mod tests {
         assert_eq!(is_chosen("Playlist"), false);
         let first = stage.read(|player| player.menu.as_ref().unwrap().items[0].name.clone());
         assert_eq!(is_chosen(&first), true);
+    }
+
+    /// Nobody hears what is above an item, and **Lines** alone says nothing.
+    #[gpui::test]
+    fn a_screen_reader_says_the_group_too(cx: &TestAppContext) {
+        let mut stage = Stage::new(&settings(""), cx);
+        stage.keys("alt-f");
+        stage.pick("Visualization");
+        let menu = stage.other();
+        menu.simulate_accessibility_activation();
+        for name in ["Spectrum: Fire", "Wave: Lines", "Wave: Solid"] {
+            assert_eq!(nodes(menu, name)[0]["role"], "MenuItem", "{name}");
+        }
+        stage.keys("escape alt-f");
+        let menu = stage.other();
+        menu.simulate_accessibility_activation();
+        assert_eq!(nodes(menu, "Close").len(), 1);
+    }
+
+    /// The settings are not about the preset that is shown now.
+    #[test]
+    fn the_settings_do_not_name_a_preset() {
+        let mut settings = Settings::default();
+        settings.hidden_presets.insert("Bob".into());
+        let cards = cards(&Known {
+            preset: "Ana",
+            ..known(&settings, &[])
+        });
+        let card = cards.iter().find(|card| card.title == "MilkDrop").unwrap();
+        let groups = card.groups.iter();
+        let groups: Vec<_> = groups.map(|group| (group.0, &*group.1[0].name)).collect();
+        assert_eq!(groups, [("", "Show all again"), ("", STAYS[0].1)]);
     }
 
     #[gpui::test]

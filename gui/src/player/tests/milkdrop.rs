@@ -320,6 +320,12 @@ fn the_menu_reaches_the_window_of_milkdrop(cx: &TestAppContext) {
     // One that is only there to fill the screen goes back.
     stage.perform(Act::FillScreen);
     assert!(is_whole(&mut stage));
+    // The desktop can make it smaller too, and then it fills the screen again.
+    stage.other().update(|window, _| window.toggle_fullscreen());
+    stage.settle();
+    assert_eq!(names(&stage)[2], "Full screen");
+    stage.perform(Act::FillScreen);
+    assert!(is_whole(&mut stage));
     stage.perform(Act::FillScreen);
     assert_eq!(stage.milkdrops(), (true, false));
 }
@@ -370,12 +376,64 @@ fn milkdrop_can_be_closed_before_its_window_is_there(cx: &TestAppContext) {
     assert!(stage.read(|player| player.film.is_none()));
     // Nobody hears that a window did not open that is not wanted anymore.
     stage.update(|player, window, cx| {
-        player.visual_opened(Err(anyhow::anyhow!("no")), window, cx);
+        player.visual_opened(0, Err(anyhow::anyhow!("no")), window, cx);
     });
     assert_eq!(stage.milkdrops(), (false, false));
     // Closing it twice does not open it.
     stage.perform(Act::CloseMilkdrop);
     assert_eq!(stage.milkdrops(), (false, false));
+}
+
+/// The first window can take longer than someone needs to change their mind twice.
+#[gpui::test]
+fn milkdrop_has_one_window(cx: &TestAppContext) {
+    let mut stage = Stage::new(&with_panel("a"), cx);
+    stage.update(|player, window, cx| {
+        for act in [
+            Act::FillScreen,
+            Act::CloseMilkdrop,
+            Act::Show(PANEL),
+            Act::OwnWindow,
+        ] {
+            player.perform(act, window, cx);
+        }
+    });
+    stage.settle();
+    assert_eq!(stage.others().len(), 1);
+    assert_eq!(stage.milkdrops(), (false, true));
+    // It is the last one, which does not fill the screen.
+    assert!(!stage.other().update(|window, _| window.is_fullscreen()));
+    stage.perform(Act::OwnWindow);
+    assert_eq!(stage.others().len(), 0);
+    assert_eq!(stage.milkdrops(), (true, false));
+}
+
+/// Above the end of a wide playlist is place for a panel, but not for a high one. That goes to its
+/// right side, away from the pointer.
+#[gpui::test]
+fn a_corner_that_goes_away_keeps_the_other_direction(cx: &TestAppContext) {
+    let songs = Settings {
+        columns: 10,
+        panel: Some((2, 3)),
+        ..with_panel("a")
+    };
+    let mut stage = Stage::new(&songs, cx);
+    let left = |stage: &Stage| stage.at(PANEL, (0, 0)).x;
+    let steps = |stage: &Stage| stage.read(|player| controls::steps(PANEL, &player.settings));
+    let (before, start) = (steps(&stage), left(&stage));
+    let (x, y) = stage.place(PANEL, &Control::Resize);
+    let from = stage.at(PANEL, (x, y));
+    stage.down(PANEL, (x, y), |_| {});
+    let none = Modifiers::none();
+    for more in 1..=3 {
+        let step = px((more * controls::STEP.1) as f32);
+        let to = from + point(px(0.), step);
+        stage.cx.simulate_mouse_move(to, MouseButton::Left, none);
+        assert_eq!(steps(&stage), (before.0, before.1 + more));
+    }
+    assert!(left(&stage) > start);
+    stage.cx.simulate_mouse_move(from, MouseButton::Left, none);
+    assert_eq!((steps(&stage), left(&stage)), (before, start));
 }
 
 #[gpui::test]
@@ -424,7 +482,7 @@ fn the_player_shows_milkdrop_when_its_window_does_not_open(cx: &TestAppContext) 
     let mut stage = Stage::new(&settings("a"), cx);
     stage.update(|player, window, cx| {
         player.settings.is_out = true;
-        player.visual_opened(Err(anyhow::anyhow!("no")), window, cx);
+        player.visual_opened(0, Err(anyhow::anyhow!("no")), window, cx);
     });
     stage.settle();
     assert_eq!(stage.words(), "Cannot open the window: no");

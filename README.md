@@ -126,7 +126,7 @@ The player gets the songs of a playlist or album again when it has them for more
 - **Playlist.** Select, move, sort and remove songs, and open or save the list as an M3U file. It is still there the next time.
 - **Skins.** The **Skins** menu has the original skin of Winamp 2, and classic versions of the looks of Winamp 3, 5 and 5.5. The first time you choose one, it downloads it from the [Winamp Skin Museum](https://skins.webamp.org/), and then it is on your computer. You can also open any classic skin (`.wsz`) with `Alt+S`, or drop it on the player. It finds the skins of Audacious too.
 - **MilkDrop.** `Ctrl+Shift+K` shows pictures that move with the music beside the other windows. See [MilkDrop](#milkdrop).
-- **Any size.** The **Size** menu goes from 100%, which is the size of Winamp, to 400%. `Ctrl++` and `Ctrl+-` go one step, and `Ctrl+D` goes to 100% and back. While that does not fit on your screen, MilkDrop is narrower or everything is smaller. X11 counts all your screens as one. `Ctrl+W` or two clicks on a title show only the title.
+- **Eight sizes.** The **Size** menu goes from 100%, which is the size of Winamp, to 400%. `Ctrl++` and `Ctrl+-` go one step, and `Ctrl+D` goes to 100% and back. While that does not fit on your screen, MilkDrop is narrower or everything is smaller. X11 counts all your screens as one. `Ctrl+W` or two clicks on a title show only the title.
 - **Menus.** The right button opens the menu for what is below the pointer: the playback, the visualization, the equalizer, the songs or MilkDrop. `Left` or `Escape` goes back one menu. Leave the pointer on a button to see what it does, and its key.
 
 The keys are those of Winamp:
@@ -157,7 +157,7 @@ The keys are those of Winamp:
 In the playlist, `Enter` plays, `Delete` removes, and `Alt+Up` and `Alt+Down` move the selected songs. `Ctrl+Shift` with an arrow key makes the playlist or MilkDrop larger or smaller. In the equalizer, `1` to `0` raise a band and `Q` to `P` lower it.
 `Tab` goes through all buttons, and screen readers know their names.
 
-On a Mac, `Command` does the same as `Ctrl`, and `Option` is `Alt`. `Command+Q` closes the player, and `Command+H` hides it. The menu bar has all menus of the player. The player remembers whether it stays above other windows.
+On a Mac, `Command` does the same as `Ctrl`, and `Option` is `Alt`. `Command+Q` closes the player, and `Command+H` hides it. The menu bar has the menus of the player too, except the one for selected songs. The player remembers whether it stays above other windows.
 
 **What is different from Winamp**
 

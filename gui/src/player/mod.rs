@@ -38,7 +38,7 @@ use crate::window::open_finder;
 use controls::{Act, Control, Key, Menu, PANES, Page, Pane, is_shown};
 use list::List;
 use menu::{Found, Known};
-use settings::{ORIGINAL, Picture, Settings, USUAL};
+use settings::{ORIGINAL, Picture, Settings, USUAL, next_size};
 use view::{Held, Shown};
 
 /// How often moving pictures change.
@@ -262,6 +262,12 @@ pub struct Player {
     seen: Seen,
     /// Waits until the desktop has moved the player to another screen.
     move_ends: Task<anyhow::Result<()>>,
+    /// Waits for the click that brought the player to the front.
+    wakes: Task<anyhow::Result<()>>,
+    /// Whether it got larger, and can be over the edge of the screen now.
+    has_grown: bool,
+    /// The number of the last window that was opened for MilkDrop.
+    openings: u32,
     _ticks: Task<anyhow::Result<()>>,
 }
 
@@ -288,9 +294,9 @@ impl Player {
         focus.focus(window, cx);
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
-                // It can be on another screen now.
-                this.settle(window, cx);
+                this.wake(window, cx);
             } else {
+                this.wakes = Task::ready(Ok(()));
                 desktop::follow();
                 Self::leave(window.window_handle(), cx);
             }
@@ -310,9 +316,8 @@ impl Player {
             let new = window.viewport_size();
             let old = std::mem::replace(&mut this.real_size, new);
             // Someone can still move it over the edge.
-            if new.width > old.width || new.height > old.height {
-                desktop::stay_on_screen();
-            }
+            this.has_grown |= new.width > old.width || new.height > old.height;
+            this.stay_on_screen();
         })
         .detach();
         let ticks = cx.spawn_in(window, async move |this, cx| {
@@ -365,6 +370,9 @@ impl Player {
             film: None,
             seen: Seen::default(),
             move_ends: Task::ready(Ok(())),
+            wakes: Task::ready(Ok(())),
+            has_grown: false,
+            openings: 0,
             _ticks: ticks,
         };
         this.set_volume();
@@ -733,6 +741,7 @@ impl Player {
     pub fn perform(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
         // The next song can have begun since the last tick.
         self.follow();
+        let seen = self.settings.size();
         self.learn_screen(window, cx);
         let mut before = self.settings.size();
         match act {
@@ -859,7 +868,7 @@ impl Player {
             }
             Act::Large | Act::Size(_) | Act::Grow(_) => {
                 before = 0;
-                self.resize(&act);
+                self.resize(&act, seen);
             }
             act => self.change(act, window),
         }
@@ -949,6 +958,30 @@ impl Player {
         self.fit(window);
     }
 
+    /// Someone comes back to the player, which can be on another screen now. The click that did that
+    /// is for what they saw, so nothing moves before it.
+    fn wake(&mut self, window: &Window, cx: &Context<Self>) {
+        self.wakes = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(MOVE).await;
+            this.update_in(cx, |this, window, cx| {
+                if this.held.is_none() {
+                    this.settle(window, cx);
+                    cx.notify();
+                }
+            })
+        });
+    }
+
+    /// Moves the player back when it got larger than the place below it. Not while someone pulls its
+    /// corner: that would go away from the pointer, and pull itself.
+    fn stay_on_screen(&mut self) {
+        let is_pulled = |held: &Held| held.what.1 == Control::Resize;
+        if self.has_grown && !self.held.as_ref().is_some_and(is_pulled) {
+            self.has_grown = false;
+            desktop::stay_on_screen();
+        }
+    }
+
     /// Makes the player smaller when it is too large for its screen. It gets larger again when
     /// someone uses it. At once, it could reach the screen from before, and go back and forth.
     fn notice_screen(&mut self, window: &Window, cx: &Context<Self>) {
@@ -969,17 +1002,25 @@ impl Player {
         });
     }
 
-    /// Changes the size of all windows. They stay on the screen.
-    fn resize(&mut self, act: &Act) {
+    /// Changes the size of all windows, from the one that someone saw. They stay on the screen.
+    fn resize(&mut self, act: &Act, seen: u16) {
         let settings = &mut self.settings;
+        let now = seen.min(settings.size());
         let wanted = match act {
             Act::Size(size) => *size,
-            // The chosen one can be larger still, and comes when there is place for it.
-            Act::Grow(true) => settings.next_size(true).max(settings.size.unwrap_or(USUAL)),
+            Act::Grow(true) => {
+                let next = next_size(now, true);
+                if settings.has_place_for(next) {
+                    next
+                } else {
+                    // The chosen one can be larger still, and comes when there is place for it.
+                    next.max(settings.size.unwrap_or(USUAL))
+                }
+            }
             // Nobody sees it when the smallest one is not the chosen one.
             Act::Grow(false) if settings.size() == ORIGINAL => return self.say_size(0),
-            Act::Grow(false) => settings.next_size(false),
-            _ if settings.size() > ORIGINAL => ORIGINAL,
+            Act::Grow(false) => next_size(now, false),
+            _ if now > ORIGINAL => ORIGINAL,
             _ => settings.larger,
         };
         settings.set_size(wanted);
@@ -1275,6 +1316,8 @@ impl Player {
     /// player shows it again after that.
     fn show_visual(&mut self, is_for_whole: bool, window: &Window, cx: &mut Context<Self>) {
         let main = WindowHandle::<Self>::new(window.window_handle().window_id());
+        self.openings += 1;
+        let number = self.openings;
         self.settings.is_out = true;
         self.settings.has_milkdrop &= is_for_whole;
         let (film, player) = (self.film(cx), cx.entity());
@@ -1283,7 +1326,7 @@ impl Player {
                 cx.update(|cx| crate::window::open_visual(player, main, film, is_for_whole, cx));
             let visual = visual.await;
             main.update(cx, |this, window, cx| {
-                this.visual_opened(visual, window, cx);
+                this.visual_opened(number, visual, window, cx);
             })
         })
         .detach();
@@ -1292,16 +1335,18 @@ impl Player {
     /// Waits until the window with MilkDrop is gone. Without a window, the player shows it.
     fn visual_opened(
         &mut self,
+        number: u32,
         visual: anyhow::Result<WindowHandle<Visual>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.visual = self.opened(visual);
-        if !self.settings.is_out {
-            // Someone closed MilkDrop before the window was there.
-            self.close_visual(cx);
+        let visual = self.opened(visual);
+        if !self.settings.is_out || number != self.openings {
+            // Someone closed MilkDrop before the window was there, and can have opened it again.
+            close(visual, cx);
             return;
         }
+        self.visual = visual;
         let visual = self.visual.and_then(|visual| visual.entity(cx).ok());
         let Some(visual) = visual else {
             self.settings.has_milkdrop = true;
@@ -1314,10 +1359,7 @@ impl Player {
     }
 
     fn close_visual(&mut self, cx: &mut Context<Self>) {
-        if let Some(visual) = self.visual.take() {
-            // Nothing is left to do when it is already gone.
-            let _gone = visual.update(cx, |_, window, _| window.remove_window());
-        }
+        close(self.visual.take(), cx);
     }
 
     /// The window with MilkDrop is gone, and the player can show it again.
@@ -1517,6 +1559,13 @@ impl Player {
             entry.song.name(),
             time.unwrap_or_default()
         )
+    }
+}
+
+fn close(visual: Option<WindowHandle<Visual>>, cx: &mut App) {
+    if let Some(visual) = visual {
+        // Nothing is left to do when it is already gone.
+        let _gone = visual.update(cx, |_, window, _| window.remove_window());
     }
 }
 
