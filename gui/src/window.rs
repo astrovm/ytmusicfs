@@ -22,6 +22,7 @@ use crate::player::{Places, Player, Services};
 use crate::sound::deck::Deck;
 use crate::sound::music::Music;
 use crate::sound::output;
+use crate::visual::film::Film;
 use crate::visual::show;
 use crate::visual::view::{self, Visual};
 
@@ -122,17 +123,18 @@ pub fn open_finder(
     })
 }
 
-/// Opens the window with MilkDrop.
+/// Opens the window with MilkDrop, maybe only to fill the screen.
 pub fn open_visual(
     player: Entity<Player>,
     main: WindowHandle<Player>,
-    services: Services,
+    film: Entity<Film>,
+    is_for_whole: bool,
     cx: &mut App,
 ) -> Task<anyhow::Result<WindowHandle<Visual>>> {
     let options = options(view::NAME, VISUAL, Bounds::maximized(None, cx));
     cx.open_window(options, move |window, cx| {
         desktop::show(window);
-        cx.new(|cx| Visual::new(player, main, &services, window, cx))
+        cx.new(|cx| Visual::new(player, main, film, is_for_whole, window, cx))
     })
 }
 

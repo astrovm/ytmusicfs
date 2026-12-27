@@ -6,8 +6,8 @@ use gpui::accesskit::{ActionData, Live};
 use gpui::{
     AccessibleAction, App, Bounds, Context, Corners, CursorStyle, Entity, ExternalPaths,
     FocusHandle, Hsla, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, RenderImage, Rgba, Role, ScrollEvent, SharedString, Size, Stateful,
-    Toggled, Window, canvas, div, point, prelude::*, px, size,
+    MouseUpEvent, Pixels, Point, RenderImage, Rgba, Role, ScrollEvent, SharedString, Size,
+    Stateful, Toggled, Window, canvas, div, point, prelude::*, px, size,
 };
 
 use super::controls::{
@@ -24,6 +24,7 @@ use crate::skin::sprites::LETTER_WIDTH;
 use crate::sound::deck::State;
 use crate::sound::equalizer::{BANDS, LIMIT};
 use crate::theme::Theme;
+use crate::visual::show::Step;
 use crate::widgets::announced;
 
 /// How many pixels GPUI makes of one step of a wheel, and how many can be lost on the way.
@@ -82,6 +83,9 @@ impl Render for Tip {
         div().p_2().text_sm().child(card.child(self.0.clone()))
     }
 }
+
+/// A picture and where it is.
+type Placed = (Arc<RenderImage>, Bounds<Pixels>);
 
 /// A window as it was drawn last, for the graphics card.
 #[derive(Default)]
@@ -155,11 +159,10 @@ impl Player {
     fn area(&self, pane: Pane, place: Rect) -> Bounds<Pixels> {
         let zoom = controls::zoom(&self.settings);
         let mut places = controls::places(&self.settings);
-        let top = places
-            .find(|shown| shown.0 == pane)
-            .map_or(px(0.), |shown| shown.1.top());
+        let shown = places.find(|shown| shown.0 == pane);
+        let first = shown.map(|shown| shown.1.origin).unwrap_or_default();
         Bounds::new(
-            point(px(place.x as f32 * zoom), top + px(place.y as f32 * zoom)),
+            first + point(px(place.x as f32 * zoom), px(place.y as f32 * zoom)),
             size(
                 px(place.width as f32 * zoom),
                 px(place.height as f32 * zoom),
@@ -169,11 +172,10 @@ impl Player {
 
     /// The pixel of a window at this position, which can be outside of it.
     fn pixel(&self, pane: Pane, position: Point<Pixels>) -> (i32, i32) {
-        // All of them are on the left side.
-        let top = self.area(pane, Rect::default()).top();
         let pixel =
             |length: Pixels| (f32::from(length) / controls::zoom(&self.settings)).floor() as i32;
-        (pixel(position.x), pixel(position.y - top))
+        let spot = position - self.area(pane, Rect::default()).origin;
+        (pixel(spot.x), pixel(spot.y))
     }
 
     /// The button of the pointer goes down.
@@ -220,7 +222,7 @@ impl Player {
             is_inside: true,
             value: 0.,
             start: spot,
-            before: (self.settings.columns, self.settings.rows),
+            before: controls::steps(pane, &self.settings),
             has_moved: false,
         };
         match control {
@@ -229,7 +231,8 @@ impl Player {
             Control::Button(Act::Menu(menu)) if old_menu != Some(menu) => {
                 self.show_menu(menu, self.area(pane, place), window, cx);
             }
-            Control::Button(Act::Menu(_)) => {}
+            Control::Picture if event.click_count == 2 => self.perform(Act::FillScreen, window, cx),
+            Control::Button(Act::Menu(_)) | Control::Picture => {}
             Control::Drawer(pressed) => self.open = (drawer != Some(pressed)).then_some(pressed),
             Control::Rows => {
                 if let Some(row) = row {
@@ -325,9 +328,14 @@ impl Player {
                     steps(spot.0 - start.0, controls::STEP.0),
                     steps(spot.1 - start.1, controls::STEP.1),
                 );
-                self.settings.columns = (before.0 + right).clamp(0, MOST_COLUMNS);
-                self.settings.rows = (before.1 + down).clamp(0, MOST_ROWS);
-                self.scroll_to(self.first_row as i64);
+                let columns = (before.0 + right).clamp(0, MOST_COLUMNS);
+                let rows = (before.1 + down).clamp(0, MOST_ROWS);
+                if held.what.0 == Pane::Milkdrop {
+                    self.settings.panel = Some((columns, rows));
+                } else {
+                    (self.settings.columns, self.settings.rows) = (columns, rows);
+                    self.scroll_to(self.first_row as i64);
+                }
                 self.fit(window);
             }
             Control::Words => self.letter = before.0 - (spot.0 - start.0) / LETTER_WIDTH,
@@ -536,7 +544,8 @@ impl Player {
     fn type_key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let name = key_name(key);
         let is_button = |key: &Key| matches!(key.control, Control::Button(_) | Control::Drawer(_));
-        if name == "enter" && self.focused(window).is_some_and(is_button) {
+        let presses = ["enter", "space"].contains(&name.as_str());
+        if presses && self.focused(window).is_some_and(is_button) {
             // It presses that one.
             return false;
         }
@@ -778,6 +787,48 @@ impl Player {
         self.shown[pane as usize].update(canvas, space, window)
     }
 
+    /// The newest picture of MilkDrop and its place, or why there is none. It asks for the next one.
+    fn picture(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Option<Placed>, Option<Stateful<gpui::Div>>) {
+        if !is_shown(Pane::Milkdrop, &self.settings) {
+            self.seen.update(None, window);
+            return (None, None);
+        }
+        let place = self.area(Pane::Milkdrop, controls::picture(&self.settings));
+        // It would look soft between the pixels of the screen.
+        let scale = window.scale_factor();
+        let edge = |length: Pixels| px((f32::from(length) * scale).round() / scale);
+        let place = Bounds::from_corners(place.origin.map(edge), place.bottom_right().map(edge));
+        let space = place.size.map(|length| f32::from(length) * scale);
+        let stay = self.settings.stay;
+        let hidden = self.settings.hidden_presets.clone();
+        let film = self.film(cx);
+        film.update(cx, |film, cx| film.draw(space, stay, hidden, cx));
+        let film = film.read(cx);
+        let trouble = film.trouble.clone().map(|trouble| {
+            div()
+                .id("trouble")
+                .debug_selector(|| "Trouble".into())
+                .role(Role::Alert)
+                .aria_label(trouble.clone())
+                .absolute()
+                .left(place.left())
+                .top(place.top())
+                .w(place.size.width)
+                .h(place.size.height)
+                .overflow_hidden()
+                .p_2()
+                .text_sm()
+                .text_color(hsla(self.skin.list.usual))
+                .child(trouble)
+        });
+        let image = self.seen.update(Some(film), window);
+        (image.map(|image| (image, place)), trouble)
+    }
+
     /// The songs in the playlist, and the title when the skin has no letters for it.
     pub(super) fn texts(&self) -> Vec<Text> {
         let settings = &self.settings;
@@ -901,6 +952,14 @@ impl Player {
                         .unwrap_or_default(),
                 )
                 .children(self.accessible_rows(cx)),
+            Control::Picture => {
+                let film = self.film.as_ref();
+                element
+                    .aria_description(film.map_or("", |film| film.read(cx).preset))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.perform(Act::FillScreen, window, cx);
+                    }))
+            }
             // The pointer never gets here, not even the one that a screen reader moves. This is for
             // the keyboard.
             Control::Button(act) => element.on_click(cx.listener(move |this, _, window, cx| {
@@ -1035,6 +1094,10 @@ pub(super) fn act_in(pane: Pane, name: &str) -> Option<Act> {
         (Pane::Equalizer, "n") => Act::EqualizerOn,
         (Pane::Equalizer, "a") => Act::Automatic,
         (Pane::Equalizer, "ctrl-s") => Act::Find(Page::Preset),
+        (Pane::Milkdrop, "space") => Act::Step(Step::Next),
+        (Pane::Milkdrop, "backspace") => Act::Step(Step::Previous),
+        (Pane::Milkdrop, "h") => Act::Step(Step::Cut),
+        (Pane::Milkdrop, "f11" | "alt-enter") => Act::FillScreen,
         _ => return None,
     })
 }
@@ -1067,7 +1130,7 @@ pub fn act(name: &str, active: Pane) -> Option<Act> {
         "ctrl-0" => Act::Size(ORIGINAL),
         "ctrl-w" => Act::Shade(active),
         "ctrl-t" => Act::CountDown,
-        "ctrl-shift-k" => Act::Milkdrop,
+        "ctrl-shift-k" => Act::Show(Pane::Milkdrop),
         "ctrl-p" => Act::Preferences,
         "ctrl-f1" => Act::About,
         "ctrl-v" => Act::Paste,
@@ -1108,13 +1171,19 @@ impl Render for Player {
             let size = controls::size(Pane::List, &self.settings);
             self.area(Pane::List, open.whole(size))
         });
-        let above = images.last().cloned().zip(drawer);
+        let list = places.iter().position(|(pane, _)| *pane == Pane::List);
+        let above = list.map(|index| images[index].clone()).zip(drawer);
+        let (picture, trouble) = self.picture(window, cx);
         let entity = cx.entity();
         let pictures = canvas(
             |_, _, _| (),
             move |_, (), window, _| {
                 for (image, place) in images {
                     // Only fails when the picture is larger than the graphics card allows.
+                    let _too_large =
+                        window.paint_image(place, place, Corners::default(), image, 0, false);
+                }
+                if let Some((image, place)) = picture {
                     let _too_large =
                         window.paint_image(place, place, Corners::default(), image, 0, false);
                 }
@@ -1169,6 +1238,7 @@ impl Render for Player {
             }))
             .child(pictures.absolute().size_full())
             .children(self.texts().into_iter().map(|text| self.write(text)))
+            .children(trouble)
             .child(over.absolute().size_full())
             .children(accessible)
             .children(message)

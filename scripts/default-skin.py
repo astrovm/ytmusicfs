@@ -589,6 +589,67 @@ def list_sheet():
     return sheet
 
 
+def panel_sheet():
+    """Everything around the panels that are not a part of Winamp 2 itself."""
+    sheet = Sheet(210, 109, BLACK)
+    side = METAL
+    for y, has_focus in [(0, True), (21, False)]:
+        line = RED if has_focus else LIGHT
+        above = TOP if has_focus else METAL
+        for x in range(0, 156, 26):
+            sheet.fade(x, y, 25, 20, above, side)
+            sheet.fill(x, y, 25, 1, EDGE)
+            sheet.fill(x, y + 1, 25, 1, LIGHT)
+            sheet.fill(x, y + 18, 25, 1, EDGE)
+            sheet.fill(x, y + 19, 25, 1, BLACK)
+        for x, width in [(8, 17), (26, 20), (83, 20), (104, 25), (130, 10)]:
+            sheet.lines(x, y + 3, width, line)
+        sheet.fill(0, y, 1, 20, EDGE)
+        sheet.fill(1, y + 1, 1, 19, LIGHT)
+        sheet.fill(2, y + 18, 8, 2, side)
+        sheet.fill(10, y + 18, 1, 2, EDGE)
+        sheet.fill(147, y + 18, 1, 2, LIGHT)
+        sheet.fill(148, y + 18, 5, 2, side)
+        sheet.fill(153, y + 1, 1, 19, SHADOW)
+        sheet.fill(154, y, 1, 20, EDGE)
+        small(sheet, 130 + 14, y + 3, CROSS, False)
+        # Each letter ends where the color of the first pixel is again.
+        color = WHITE if has_focus else SHINE
+        for index, letter in enumerate("abcdefghijklmnopqrstuvwxyz"):
+            x, first = 1 + index * 8, 88 if has_focus else 96
+            for row in range(7):
+                sheet.fill(x, first + row, 7, 1, mix(above, side, (row + 4) / 19))
+            rows = LETTERS[letter].split()
+            sheet.shape(x + 1, first, rows, color)
+            sheet.shape(x + 2, first, rows, color)
+    # The sides, and their last parts above the bottom.
+    for x, height in [(127, 29), (158, 24)]:
+        sheet.fill(x, 42, 11, height, side)
+        for column, color in [(0, EDGE), (1, LIGHT), (10, EDGE)]:
+            sheet.fill(x + column, 42, 1, height, color)
+    for x, height in [(139, 29), (170, 24)]:
+        sheet.fill(x, 42, 8, height, side)
+        for column, color in [(0, LIGHT), (6, SHADOW), (7, EDGE)]:
+            sheet.fill(x + column, 42, 1, height, color)
+    small(sheet, 148, 42, CROSS, True)
+    for x, y, width in [(0, 42, 125), (0, 57, 125), (127, 72, 25)]:
+        sheet.fade(x, y, width, 14, side, BOTTOM)
+        sheet.fill(x, y, width, 1, LIGHT)
+        sheet.fill(x, y + 12, width, 1, SHADOW)
+        sheet.fill(x, y + 13, width, 1, EDGE)
+    sheet.fill(0, 42, 1, 14, EDGE)
+    sheet.fill(1, 42, 1, 13, LIGHT)
+    sheet.fill(2, 42, 9, 1, side)
+    sheet.fill(124, 57, 1, 14, EDGE)
+    sheet.fill(123, 57, 1, 13, SHADOW)
+    sheet.fill(118, 57, 5, 1, side)
+    for row in range(9):
+        for column in range(9 - row, 9):
+            if (row + column) % 3 == 0:
+                sheet.dot(113 + column, 60 + row, SHINE)
+    return sheet
+
+
 def color_file():
     spectrum = [heat(1 - row / 15) for row in range(16)]
     wave = [mix(WHITE, MINT, step / 4) for step in range(5)]
@@ -619,6 +680,7 @@ def main():
         "eqmain": equalizer_sheet(),
         "eq_ex": shade_sheet(),
         "pledit": list_sheet(),
+        "gen": panel_sheet(),
     }
     files = {"viscolor.txt": color_file().encode(), "pledit.txt": list_file().encode()}
     for name, sheet in sheets.items():

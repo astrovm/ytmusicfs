@@ -111,7 +111,7 @@ impl Screen {
         settle();
     }
 
-    /// Uses the pointer at a place in the player.
+    /// Uses the pointer at a place in the player, which has 175% of its original size here.
     fn point(&self, x: u32, y: u32, words: &str) {
         let find = "search --name ^YTMusicFS$ mousemove --window %1";
         self.act(&format!("{find} {x} {y} {words}"));
@@ -442,11 +442,11 @@ fn a_person_plays_music() {
     // The button that plays it again. The other window was in front of it.
     screen.press("Escape");
     screen.focus("YTMusicFS");
-    screen.point(50, 97, "click 1");
+    screen.point(88, 170, "click 1");
     eventually("the song again", || length() > 4.);
     // These ask the desktop for something, and here is none.
-    screen.point(150, 7, "mousedown 1 mousemove_relative 5 5 mouseup 1");
-    screen.point(14, 36, "click 1");
+    screen.point(262, 12, "mousedown 1 mousemove_relative 5 5 mouseup 1");
+    screen.point(24, 63, "click 1");
     screen.press("alt+m");
     // A menu leads to the settings.
     let to_settings = "alt+f Up Up Up Return";
@@ -461,15 +461,17 @@ fn a_person_plays_music() {
     let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
     assert_eq!(saved["shades"], serde_json::json!([false, false, false]));
 
-    // MilkDrop opens and closes with the same keys, and it has the keys of the player.
+    // MilkDrop opens in the player, and two clicks let it fill the screen. It has the keys of the
+    // player there.
     let mut window = user.open_and_wait(&screen);
     screen.press("ctrl+shift+k");
+    settle();
+    screen.point(600, 200, "click --repeat 2 1");
     screen.focus("MilkDrop");
     screen.press("space F11");
-    settle();
-    screen.press("ctrl+shift+k");
     screen.focus("YTMusicFS");
-    screen.press("ctrl+shift+k");
+    settle();
+    screen.press("ctrl+Tab ctrl+Tab ctrl+Tab space F11");
     screen.focus("MilkDrop");
     // A preset that loads keeps the graphics busy.
     screen.press("h");

@@ -125,8 +125,9 @@ The player gets the songs of a playlist or album again when it has them for more
 - **Equalizer.** Ten bands and a preamplifier, with 17 presets. You can save your own, also for a single song. After that song, the sliders go back to where they were.
 - **Playlist.** Select, move, sort and remove songs, and open or save the list as an M3U file. It is still there the next time.
 - **Skins.** The **Skins** menu has the original skin of Winamp 2, and classic versions of the looks of Winamp 3, 5 and 5.5. The first time you choose one, it downloads it from the [Winamp Skin Museum](https://skins.webamp.org/), and then it is on your computer. You can also open any classic skin (`.wsz`) with `Alt+S`, or drop it on the player. It finds the skins of Audacious too.
-- **MilkDrop.** `Ctrl+Shift+K` opens a window with pictures that move with the music. See [MilkDrop](#milkdrop).
-- **Small or large.** `Ctrl+D` doubles the size, and `Ctrl+W` or two clicks on a title show only the title.
+- **MilkDrop.** `Ctrl+Shift+K` shows pictures that move with the music beside the other windows. See [MilkDrop](#milkdrop).
+- **Any size.** The **Size** menu goes from 100%, which is the size of Winamp, to 400%. `Ctrl++` and `Ctrl+-` go one step, and `Ctrl+D` goes to 100% and back. `Ctrl+W` or two clicks on a title show only the title.
+- **Menus.** The right button opens the menu for what is below the pointer: the playback, the visualization, the equalizer, the songs or MilkDrop. `Left` or `Escape` goes back one menu. Leave the pointer on a button to see what it does, and its key.
 
 The keys are those of Winamp:
 
@@ -141,9 +142,10 @@ The keys are those of Winamp:
 | `Alt+G` `Alt+E` | Show or hide the equalizer and the playlist |
 | `Ctrl+T` | Time that is left |
 | `Ctrl+V` | Paste links |
-| `Ctrl+Tab` | Go to the next of the three windows |
+| `Ctrl+Tab` | Go to the next window of the player |
 | `Ctrl+Shift+1` `Ctrl+Shift+2` `Ctrl+Shift+3` | Sort by title, artist or length |
 | `Ctrl+Shift+K` | MilkDrop |
+| `Ctrl++` `Ctrl+-` `Ctrl+0` | Larger, smaller, the size of Winamp |
 | `Alt+F` `Alt+S` `Ctrl+P` | Menu, skins, settings |
 
 In the playlist, `Enter` plays, `Delete` removes, and `Alt+Up` and `Alt+Down` move the selected songs. In the equalizer, `1` to `0` raise a band and `Q` to `P` lower it.
@@ -153,15 +155,15 @@ On a Mac, `Command` does the same as `Ctrl`, and `Option` is `Alt`. `Command+Q` 
 
 **What is different from Winamp**
 
-- The three windows are always attached to each other, because Wayland does not let a program place its windows.
+- Its windows are always attached to each other, because Wayland does not let a program place its windows.
 - The skin that comes with it is new. The skins of Winamp belong to their authors, so you download them from the **Skins** menu.
 - It plays only YouTube Music. There are no plug-ins, and no songs from your disk.
 - Skins do not change the pointer. The modern skins of Winamp 3 and later (`.wal`) do not work, only the classic ones.
 
 ### MilkDrop
 
-The window has 150 presets, drawn by [projectM](https://github.com/projectM-visualizer/projectm). They come in another order each time.
-Move the pointer to see the name of the preset and the buttons.
+MilkDrop has 150 presets, drawn by [projectM](https://github.com/projectM-visualizer/projectm). They come in another order each time.
+It has the frame of your skin. Pull its corner to change its size. Its menu, with the right button, has the name of the preset and everything below.
 
 | Key | What it does |
 | --- | --- |
@@ -169,9 +171,12 @@ Move the pointer to see the name of the preset and the buttons.
 | `H` | Go to the next preset at once |
 | `Backspace` | Previous preset |
 | `Alt+Enter`, `F11` or two clicks | Full screen |
-| `Escape` | Leave the full screen, or close the window |
+| `Escape` | Leave the full screen, or close its own window |
 
-- **Each for 30 seconds.** Press this button to choose another time, or to keep a preset until you change it.
+These keys work after a click on MilkDrop.
+
+- **In its own window.** MilkDrop leaves the player, and you can put it on another screen. Move the pointer there to see the name of the preset and the buttons. **Show in the player** puts it back.
+- **Each for 30 seconds.** Choose another time, or keep a preset until you change it.
 - **Do not show again.** This preset does not come back. **Show all again** brings all of them back.
 - The other keys of the player work here too, such as those for the volume and the next song.
 - It draws smaller pictures while your computer is too slow for large ones.
@@ -480,7 +485,7 @@ scripts/check-container.sh check    # lint and coverage
 - **`src/`** has one file per part, and each has its tests at its end. Many of them mount a real filesystem.
 - **`gui/`** is the player and its settings. It runs the command for everything, and has no other way to the library.
 - **`gui/src/player/`** has the windows, **`gui/src/skin/`** reads skins, and **`gui/src/sound/`** decodes and plays songs.
-- **`gui/src/visual/`** is the window with MilkDrop, and **`gui/assets/milkdrop/`** has its presets.
+- **`gui/src/visual/`** draws MilkDrop and has its own window, and **`gui/assets/milkdrop/`** has its presets.
 - **`milkdrop/`** draws the presets with projectM, which is in `third_party/projectm/`. This is the only package with unsafe code. `CMakeLists.txt` has our changes to projectM.
 - **`gui/tests/window.rs`** uses the real windows on a virtual screen, and records what they play.
 - **`gui/tests/pictures/`** has pictures of the windows. After a change on purpose, `UPDATE_PICTURES=1 cargo test --package ytmusicfs-gui --lib draw` writes them again.

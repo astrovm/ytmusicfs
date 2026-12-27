@@ -21,6 +21,8 @@ use gpui::{
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
 
+mod milkdrop;
+
 /// A player with songs that it can play: `tone` lasts three seconds and `mono` one second. Others
 /// do not exist. A test takes the sound from the deck.
 pub struct Stage {
@@ -1069,18 +1071,24 @@ fn a_picture_is_made_again_only_when_it_changes(cx: &TestAppContext) {
     let mut stage = Stage::new(&settings("tone"), cx);
     let images = |stage: &Stage| {
         stage.read(|player| {
-            let images = player.shown.each_ref().map(|shown| shown.image.as_ref());
-            images.map(|image| {
-                let image = image.unwrap();
+            let images = player.shown.iter().map(|shown| {
+                let image = shown.image.as_ref()?;
                 let size = image.size(0);
                 let size = (size.width.0, size.height.0);
-                (size, Arc::as_ptr(image) as usize)
-            })
+                Some((size, Arc::as_ptr(image) as usize))
+            });
+            images.collect::<Vec<_>>()
         })
     };
     let before = images(&stage);
-    let sizes = [(550, 232), (550, 232), (550, 348)];
-    assert_eq!(before.map(|image| image.0), sizes);
+    let sizes = |images: &[Option<((i32, i32), usize)>]| -> Vec<_> {
+        images
+            .iter()
+            .map(|image| image.map(|image| image.0))
+            .collect()
+    };
+    let (large, larger) = (Some((550, 232)), Some((550, 348)));
+    assert_eq!(sizes(&before), [large, large, larger, None]);
     stage.tick(2);
     assert_eq!(images(&stage), before);
     // Only the main window shows this.
@@ -1094,8 +1102,8 @@ fn a_picture_is_made_again_only_when_it_changes(cx: &TestAppContext) {
     assert_eq!(after[1..], before[1..]);
     stage.cx.simulate_scale_factor_change(1.5);
     stage.settle();
-    let sizes = [(413, 174), (413, 174), (413, 261)];
-    assert_eq!(images(&stage).map(|image| image.0), sizes);
+    let (large, larger) = (Some((413, 174)), Some((413, 261)));
+    assert_eq!(sizes(&images(&stage)), [large, large, larger, None]);
 }
 
 #[gpui::test]
@@ -1103,8 +1111,9 @@ fn a_picture_shows_what_is_held_and_which_window_has_the_keyboard(cx: &TestAppCo
     let mut stage = Stage::new(&settings("tone"), cx);
     let images = |stage: &Stage| {
         stage.read(|player| {
-            let images = player.shown.each_ref().map(|shown| shown.image.clone());
-            images.map(|image| image.unwrap().as_bytes(0).unwrap().to_vec())
+            let images = player.shown.iter().filter_map(|shown| shown.image.as_ref());
+            let pixels = images.map(|image| image.as_bytes(0).unwrap().to_vec());
+            pixels.collect::<Vec<_>>()
         })
     };
     // A window of a Mac has it from its start.
@@ -1703,20 +1712,6 @@ fn other_windows_open_once(cx: &TestAppContext) {
     stage.keys("ctrl-p");
     assert_eq!(stage.others().len(), 1);
 
-    // The same keys close this one.
-    stage.other().update(|window, _| window.remove_window());
-    let count = |stage: &mut Stage, times| {
-        stage.update(|player, window, cx| {
-            for _ in 0..times {
-                player.perform(Act::Milkdrop, window, cx);
-            }
-        });
-        stage.others().len()
-    };
-    assert_eq!([2, 1, 1].map(|times| count(&mut stage, times)), [1, 0, 1]);
-    stage.other().update(|window, _| window.remove_window());
-    assert_eq!(count(&mut stage, 1), 1);
-
     let mut result = stage.update(|player, _, _| player.opened::<()>(Err(anyhow::anyhow!("no"))));
     assert_eq!(result.take(), None);
     assert_eq!(stage.words(), "Cannot open the window: no");
@@ -1909,17 +1904,30 @@ fn the_player_has_many_sizes(cx: &TestAppContext) {
         let window = stage.cx.update(|window, _| window.viewport_size());
         stage.read(|player| {
             let image = player.shown[0].image.as_ref().unwrap().size(0);
-            (player.settings.size(), window, (image.width.0, image.height.0))
+            (
+                player.settings.size(),
+                window,
+                (image.width.0, image.height.0),
+            )
         })
     };
     // The picture has all pixels of a screen that has twice as many.
-    assert_eq!(sizes(&mut stage), (100, size(px(275.), px(406.)), (550, 232)));
+    assert_eq!(
+        sizes(&mut stage),
+        (100, size(px(275.), px(406.)), (550, 232))
+    );
     stage.perform(Act::Menu(Menu::Main));
     stage.keys("ctrl-+ ctrl-=");
-    assert_eq!(sizes(&mut stage), (150, size(px(413.), px(609.)), (826, 348)));
+    assert_eq!(
+        sizes(&mut stage),
+        (150, size(px(413.), px(609.)), (826, 348))
+    );
     assert_eq!(stage.words(), "Size: 150%");
     stage.keys("ctrl--");
-    assert_eq!(sizes(&mut stage), (125, size(px(344.), px(508.)), (688, 290)));
+    assert_eq!(
+        sizes(&mut stage),
+        (125, size(px(344.), px(508.)), (688, 290))
+    );
     // The original one, and back.
     stage.keys("ctrl-0");
     assert_eq!(sizes(&mut stage).0, 100);
@@ -1930,7 +1938,10 @@ fn the_player_has_many_sizes(cx: &TestAppContext) {
     let spot = stage.place(Pane::Main, &Control::Button(Act::Large));
     stage.down(Pane::Main, spot, |event| event.button = MouseButton::Right);
     stage.pick("400%");
-    assert_eq!(sizes(&mut stage), (400, size(px(1100.), px(1624.)), (2200, 928)));
+    assert_eq!(
+        sizes(&mut stage),
+        (400, size(px(1100.), px(1624.)), (2200, 928))
+    );
     // Buttons are where they look to be.
     stage.press(Pane::Main, Act::Shuffle);
     assert!(stage.read(|player| player.settings.shuffles));
@@ -1951,7 +1962,10 @@ fn a_control_says_what_it_does_when_the_pointer_stays(cx: &TestAppContext) {
         stage
             .cx
             .simulate_mouse_move(position, None, Modifiers::none());
-        stage.cx.executor().advance_clock(Duration::from_millis(600));
+        stage
+            .cx
+            .executor()
+            .advance_clock(Duration::from_millis(600));
         stage.settle();
         stage.cx.debug_bounds(words)
     };
@@ -1983,7 +1997,10 @@ fn a_control_says_what_it_does_when_the_pointer_stays(cx: &TestAppContext) {
                 .cx
                 .simulate_mouse_move(position, None, Modifiers::none());
         }
-        stage.cx.executor().advance_clock(Duration::from_millis(600));
+        stage
+            .cx
+            .executor()
+            .advance_clock(Duration::from_millis(600));
         stage.settle();
         stage.cx.debug_bounds(words).is_some()
     };
@@ -2536,7 +2553,7 @@ fn keys_are_those_of_winamp() {
         ("ctrl-0", Act::Size(ORIGINAL)),
         ("ctrl-w", Act::Shade(Pane::Main)),
         ("ctrl-t", Act::CountDown),
-        ("ctrl-shift-k", Act::Milkdrop),
+        ("ctrl-shift-k", Act::Show(Pane::Milkdrop)),
         ("ctrl-p", Act::Preferences),
         ("ctrl-f1", Act::About),
         ("ctrl-v", Act::Paste),

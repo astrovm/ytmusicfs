@@ -261,7 +261,10 @@ fn mix(one: Color, other: Color, part: u32) -> Color {
     if one == other || part == 0 {
         return one;
     }
-    let parts = [u32::from(one[3]) * (WHOLE - part), u32::from(other[3]) * part];
+    let parts = [
+        u32::from(one[3]) * (WHOLE - part),
+        u32::from(other[3]) * part,
+    ];
     let all = parts[0] + parts[1];
     let mixed = |index: usize| {
         let sum = u32::from(one[index]) * parts[0] + u32::from(other[index]) * parts[1];

@@ -55,7 +55,7 @@ pub const ORIGINAL: u16 = 100;
 /// The size of a player that nobody changed, where the screen has enough space.
 pub const USUAL: u16 = 200;
 
-/// The playlist grows in steps of this many pixels to the right and down.
+/// How many steps the playlist and MilkDrop can grow to the right and down.
 pub const MOST_COLUMNS: i32 = 40;
 pub const MOST_ROWS: i32 = 60;
 
@@ -91,6 +91,14 @@ pub struct Settings {
     pub shades: [bool; 3],
     pub columns: i32,
     pub rows: i32,
+    /// Shows MilkDrop beside the other windows.
+    pub has_milkdrop: bool,
+    /// How many columns and rows MilkDrop has more than the smallest window. Nothing until someone
+    /// chose: then it is as high as the windows beside it.
+    pub panel: Option<(i32, i32)>,
+    /// MilkDrop has a window of its own now, and is not beside the others.
+    #[serde(skip)]
+    pub is_out: bool,
     pub is_equalizer_on: bool,
     /// Uses the preset of each song.
     pub is_automatic: bool,
@@ -129,6 +137,9 @@ impl Default for Settings {
             shades: [false; 3],
             columns: 0,
             rows: 2,
+            has_milkdrop: false,
+            panel: None,
+            is_out: false,
             is_equalizer_on: true,
             is_automatic: false,
             sliders: Sliders::default(),
@@ -171,6 +182,11 @@ impl Settings {
         settings.balance = settings.balance.clamp(-100, 100);
         settings.columns = settings.columns.clamp(0, MOST_COLUMNS);
         settings.rows = settings.rows.clamp(0, MOST_ROWS);
+        let clamp = |(columns, rows): (i32, i32)| {
+            let columns = columns.clamp(0, MOST_COLUMNS);
+            (columns, rows.clamp(0, MOST_ROWS))
+        };
+        settings.panel = settings.panel.map(clamp);
         if STAYS.iter().all(|(stay, _)| *stay != settings.stay) {
             settings.stay = Self::default().stay;
         }
@@ -187,6 +203,18 @@ impl Settings {
         let mut usual = SIZES.into_iter().rev().filter(|size| *size <= USUAL);
         let fits = usual.find(|size| super::controls::fits(self, *size, screen));
         self.size.get_or_insert(fits.unwrap_or(ORIGINAL));
+    }
+
+    /// Makes MilkDrop narrower as long as there is no place for it beside the others.
+    pub fn fit_panel(&mut self, screen: Size<Pixels>) {
+        use super::controls::{Pane, fits, steps};
+        let (columns, rows) = steps(Pane::Milkdrop, self);
+        for columns in (0..columns).rev() {
+            if fits(self, self.size(), screen) {
+                break;
+            }
+            self.panel = Some((columns, rows));
+        }
     }
 
     /// The size in percent.
@@ -248,6 +276,8 @@ mod tests {
             current: Some(0),
             stay: None,
             hidden_presets: BTreeSet::from(["Ana - Blue".into()]),
+            has_milkdrop: true,
+            panel: Some((1, 2)),
             ..Settings::default()
         };
         settings.presets.insert("Mine".into(), Sliders::default());
@@ -279,6 +309,27 @@ mod tests {
     }
 
     #[test]
+    fn milkdrop_is_as_wide_as_the_screen_allows() {
+        for (width, panel) in [
+            (1350., None),
+            (1349., Some((4, 10))),
+            (1250., Some((3, 10))),
+            (1249., Some((2, 10))),
+            (1100., Some((0, 10))),
+            // It cannot be smaller.
+            (100., Some((0, 10))),
+        ] {
+            let mut settings = Settings {
+                has_milkdrop: true,
+                size: Some(200),
+                ..Settings::default()
+            };
+            settings.fit_panel(gpui::size(px(width), px(812.)));
+            assert_eq!(settings.panel, panel, "{width}");
+        }
+    }
+
+    #[test]
     fn sizes_go_up_and_down() {
         let mut settings = Settings::default();
         assert_eq!(settings.size(), 200);
@@ -286,9 +337,15 @@ mod tests {
             settings.set_size(settings.next_size(is_larger));
             (settings.size(), settings.larger)
         };
-        assert_eq!([true; 4].map(&mut step).map(|size| size.0), [250, 300, 400, 400]);
+        assert_eq!(
+            [true; 4].map(&mut step).map(|size| size.0),
+            [250, 300, 400, 400]
+        );
         let down = [false; 8].map(&mut step);
-        assert_eq!(down.map(|size| size.0), [300, 250, 200, 175, 150, 125, 100, 100]);
+        assert_eq!(
+            down.map(|size| size.0),
+            [300, 250, 200, 175, 150, 125, 100, 100]
+        );
         // The last one that was larger than the original comes back.
         assert_eq!(down[7], (100, 125));
     }
@@ -322,13 +379,17 @@ mod tests {
         let text = format!(
             r#"{{"volume": 101, "balance": -101, "columns": -1, "rows": 999, "sliders": {far},
                 "presets": {{"a": {far}}}, "songs_presets": {{"b": {far}}}, "stay": 31,
-                "unknown": 1}}"#
+                "panel": [-1, 999], "is_out": true, "unknown": 1}}"#
         );
         std::fs::write(&path, text).unwrap();
         let settings = Settings::load(&path);
         assert_eq!((settings.volume, settings.balance), (100, -100));
         assert_eq!((settings.columns, settings.rows), (0, MOST_ROWS));
         assert_eq!(settings.stay, Some(30));
+        assert_eq!(
+            (settings.panel, settings.is_out),
+            (Some((0, MOST_ROWS)), false)
+        );
         for sliders in [
             settings.sliders,
             settings.presets["a"],
@@ -338,11 +399,12 @@ mod tests {
         }
         std::fs::write(
             &path,
-            r#"{"volume": -1, "balance": 101, "columns": 99, "rows": -1}"#,
+            r#"{"volume": -1, "balance": 101, "columns": 99, "rows": -1, "panel": [99, -1]}"#,
         )
         .unwrap();
         let settings = Settings::load(&path);
         assert_eq!((settings.volume, settings.balance), (0, 100));
         assert_eq!((settings.columns, settings.rows), (MOST_COLUMNS, 0));
+        assert_eq!(settings.panel, Some((MOST_COLUMNS, 0)));
     }
 }

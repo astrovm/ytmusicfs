@@ -5,7 +5,7 @@ use super::controls::{
 };
 use super::list::List;
 use super::settings::{BarStyle, ORIGINAL, Picture, Settings, WaveStyle};
-use crate::skin::canvas::{Canvas, Color, Rect};
+use crate::skin::canvas::{Canvas, Color, Rect, rgb};
 use crate::skin::sprites::{self as sprite, LETTER_WIDTH, Pair, Sprite};
 use crate::skin::{self, Shape, Skin};
 use crate::sound::deck::{State, Status};
@@ -75,6 +75,10 @@ pub fn draw(pane: Pane, scene: &Scene) -> Canvas {
         }
         (Pane::List, true) => {
             scene.list_shade(&mut canvas);
+            return canvas;
+        }
+        (Pane::Milkdrop, _) => {
+            scene.milkdrop(&mut canvas);
             return canvas;
         }
     };
@@ -541,6 +545,48 @@ impl Scene<'_> {
         );
     }
 
+    /// The frame around the pictures of MilkDrop.
+    fn milkdrop(&self, canvas: &mut Canvas) {
+        let pane = Pane::Milkdrop;
+        let focus = usize::from(self.has_focus);
+        let (width, height) = (canvas.width(), canvas.height());
+        let title = self.skin.title("MILKDROP", self.has_focus);
+        // The title is on tiles between two ends, with as many tiles on both sides.
+        let tiles = width / STEP.0;
+        let middle = (title.width().max(1) as u32).div_ceil(STEP.0 as u32) as i32;
+        let middle = middle + (tiles - middle) % 2;
+        let first = (tiles - middle) / 2;
+        for tile in 0..tiles {
+            let sprite = match tile - first {
+                -1 => sprite::PANEL_LEFT_END,
+                tile if tile == middle => sprite::PANEL_RIGHT_END,
+                tile if (0..middle).contains(&tile) => sprite::PANEL_TITLE,
+                _ => sprite::PANEL_LINE,
+            };
+            self.draw(canvas, sprite[focus], tile * STEP.0, 0);
+        }
+        self.draw(canvas, sprite::PANEL_TOP_LEFT[focus], 0, 0);
+        self.draw(canvas, sprite::PANEL_TOP_RIGHT[focus], width - 25, 0);
+        let whole = Rect::new(0, 0, title.width(), title.height());
+        canvas.draw(&title, whole, (width - title.width()) / 2, 4);
+        self.held(canvas, pane, &Act::Show(pane), sprite::PANEL_CLOSE);
+
+        // What comes later covers the end of these.
+        for y in (20..height).step_by(STEP.1 as usize) {
+            self.draw(canvas, sprite::PANEL_LEFT, 0, y);
+            self.draw(canvas, sprite::PANEL_RIGHT, width - 8, y);
+        }
+        let bottom = height - 14;
+        self.draw(canvas, sprite::PANEL_LAST_LEFT, 0, bottom - 24);
+        self.draw(canvas, sprite::PANEL_LAST_RIGHT, width - 8, bottom - 24);
+        for x in (0..width).step_by(STEP.0 as usize) {
+            self.draw(canvas, sprite::PANEL_BOTTOM, x, bottom);
+        }
+        self.draw(canvas, sprite::PANEL_BOTTOM_LEFT, 0, bottom);
+        self.draw(canvas, sprite::PANEL_BOTTOM_RIGHT, width - 125, bottom);
+        canvas.fill(controls::picture(self.settings), rgb(0, 0, 0));
+    }
+
     fn list(&self, canvas: &mut Canvas) {
         let settings = self.settings;
         let pane = Pane::List;
@@ -687,7 +733,7 @@ fn curve(points: &[f32], step: usize) -> Vec<f32> {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use super::super::controls::{DRAWERS, PANES};
+    use super::super::controls::{COLUMN, DRAWERS};
     use super::*;
     use crate::skin::canvas::tests::encoded;
     use crate::sound::deck::tests::song;
@@ -803,7 +849,7 @@ mod tests {
         }
 
         fn all(&self) -> Canvas {
-            below_each_other(&PANES.map(|pane| self.draw_held(pane, None, None)))
+            below_each_other(&COLUMN.map(|pane| self.draw_held(pane, None, None)))
         }
     }
 
@@ -1110,6 +1156,50 @@ mod tests {
         assert_picture("titles", &below_each_other(&pictures));
     }
 
+    /// The frame of MilkDrop: with the keyboard, without it, as small as it can be while its
+    /// button is pressed, and a bit wider.
+    fn panels(skin: Arc<Skin>) -> Canvas {
+        let mut show = Show { skin, ..show() };
+        let mut all = Canvas::new(400, 232 * 2 + 116 + 145);
+        all.fill(Rect::new(0, 0, all.width(), all.height()), rgb(90, 90, 40));
+        let mut top = 0;
+        let close = (Pane::Milkdrop, Control::Button(Act::Show(Pane::Milkdrop)));
+        for (panel, held, has_focus) in [
+            (None, None, true),
+            (None, None, false),
+            (Some((0, 0)), Some(&close), true),
+            (Some((1, 1)), None, true),
+        ] {
+            show.settings.panel = panel;
+            show.settings.has_list = false;
+            show.scene = if has_focus {
+                |_| {}
+            } else {
+                |scene| scene.has_focus = false
+            };
+            let picture = show.draw_held(Pane::Milkdrop, held, None);
+            let whole = Rect::new(0, 0, picture.width(), picture.height());
+            all.draw(&picture, whole, 0, top);
+            top += picture.height();
+        }
+        all
+    }
+
+    #[test]
+    fn milkdrop_has_the_frame_of_the_skin() {
+        assert_picture("milkdrop", &panels(Skin::usual()));
+        // Older skins have none, and it looks like their playlist.
+        assert_picture("milkdrop-old", &panels(Skin::old()));
+        // Without letters, there is no title.
+        let mut show = show();
+        show.settings.panel = Some((0, 0));
+        show.skin = Skin::without_letters();
+        assert_picture(
+            "milkdrop-silent",
+            &show.draw_held(Pane::Milkdrop, None, None),
+        );
+    }
+
     #[test]
     fn a_title_that_just_fits_is_not_cut_off() {
         let picture = |title: String| {
@@ -1149,9 +1239,9 @@ mod tests {
             list: songs(1),
             ..show()
         };
-        let mut pictures: Vec<_> = PANES.map(|pane| pressed(&show, pane, None)).into();
+        let mut pictures: Vec<_> = COLUMN.map(|pane| pressed(&show, pane, None)).into();
         show.settings.shades = [true; 3];
-        pictures.extend(PANES.map(|pane| pressed(&show, pane, None)));
+        pictures.extend(COLUMN.map(|pane| pressed(&show, pane, None)));
         assert_picture("pressed", &below_each_other(&pictures));
     }
 

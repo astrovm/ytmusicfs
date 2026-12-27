@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyWindowHandle, AppContext as _, Bounds, ClipboardItem, Context, FocusHandle,
+    AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle,
     PathPromptOptions, Pixels, Point, Size, Task, Window, WindowHandle,
 };
 use tempfile::NamedTempFile;
@@ -30,9 +30,10 @@ use crate::sound::deck::{Deck, End, State, Status};
 use crate::sound::equalizer::{self, Sliders};
 use crate::sound::music::{Music, Song};
 use crate::sound::spectrum::{self, Bar, Spectrum};
-use crate::visual::show::Start;
+use crate::visual::film::{Film, Seen};
+use crate::visual::show::{Start, Step};
 use crate::visual::view::Visual;
-use controls::{Act, Control, Key, Menu, Page, Pane, is_shown};
+use controls::{Act, Control, Key, Menu, PANES, Page, Pane, is_shown};
 use list::List;
 use menu::{Found, Known};
 use settings::{ORIGINAL, Picture, Settings};
@@ -219,7 +220,7 @@ pub struct Player {
     pub(crate) menu: Option<menu::Open>,
     /// How many menus were opened.
     menus: u64,
-    shown: [Shown; 3],
+    shown: [Shown; PANES.len()],
     /// The size that the window was asked to have.
     size: Size<Pixels>,
     /// Where the visible windows are in it.
@@ -229,7 +230,10 @@ pub struct Player {
     focuses: Vec<(Key, FocusHandle)>,
     finder: Side<Finder>,
     panel: Side<Panel>,
-    visual: Side<Visual>,
+    visual: Option<WindowHandle<Visual>>,
+    /// MilkDrop, as long as someone sees it here or in its own window.
+    film: Option<Entity<Film>>,
+    seen: Seen,
     _ticks: Task<anyhow::Result<()>>,
 }
 
@@ -311,7 +315,9 @@ impl Player {
             focuses: Vec::new(),
             finder: Side::default(),
             panel: Side::default(),
-            visual: Side::default(),
+            visual: None,
+            film: None,
+            seen: Seen::default(),
             _ticks: ticks,
         };
         this.set_volume();
@@ -697,7 +703,24 @@ impl Player {
             }
             Act::Find(page) => self.find(page, cx),
             Act::Preferences => self.show_panel(cx),
-            Act::Milkdrop => self.show_visual(window, cx),
+            Act::Show(Pane::Milkdrop) => {
+                self.settings.has_milkdrop = !self.settings.has_milkdrop && !self.settings.is_out;
+                if let Some(visual) = self.visual {
+                    // Nothing is left to do when it is already gone.
+                    let _gone = visual.update(cx, |_, window, _| window.remove_window());
+                }
+                if let Some(display) = window.display(cx) {
+                    self.settings.fit_panel(display.bounds().size);
+                }
+            }
+            Act::OwnWindow => self.show_visual(false, window, cx),
+            Act::FillScreen => self.show_visual(true, window, cx),
+            Act::Step(step) => self.step(step, cx),
+            Act::HidePreset => {
+                if let Some(film) = &self.film {
+                    film.update(cx, |film, _| film.hide(&mut self.settings));
+                }
+            }
             Act::About => cx.open_url(HOME),
             Act::MoreSkins => cx.open_url(SKINS),
             Act::Information => {
@@ -729,6 +752,7 @@ impl Player {
             act => self.change(act, window),
         }
         self.ask_deck();
+        self.forget_film();
         self.fit(window);
         cx.notify();
     }
@@ -741,7 +765,13 @@ impl Player {
             Act::CountDown => flip(&mut settings.counts_down),
             Act::Show(Pane::Equalizer) => flip(&mut settings.has_equalizer),
             Act::Show(_) => flip(&mut settings.has_list),
-            Act::Shade(pane) => flip(&mut settings.shades[pane as usize]),
+            Act::Shade(pane) => {
+                if let Some(shade) = settings.shades.get_mut(pane as usize) {
+                    flip(shade);
+                }
+            }
+            Act::ShowPresets => settings.hidden_presets.clear(),
+            Act::Stay(stay) => settings.stay = stay,
             Act::Large => {
                 let is_large = settings.size() > ORIGINAL;
                 let size = if is_large { ORIGINAL } else { settings.larger };
@@ -1052,29 +1082,73 @@ impl Player {
         .detach();
     }
 
-    /// Opens the window with MilkDrop, or closes it.
-    fn show_visual(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let is_open = self.visual.window.take().is_some_and(|visual| {
-            let closed = visual.update(cx, |_, window, _| window.remove_window());
-            closed.is_ok()
-        });
+    /// MilkDrop, which starts when someone wants to see it.
+    fn film(&mut self, cx: &mut Context<Self>) -> Entity<Film> {
+        if let Some(film) = &self.film {
+            return film.clone();
+        }
+        let Services { artist, deck, .. } = self.services.clone();
+        let film = cx.new(|cx| Film::new(artist, deck, cx));
+        cx.observe(&film, |this, _, cx| {
+            if is_shown(Pane::Milkdrop, &this.settings) {
+                cx.notify();
+            }
+        })
+        .detach();
+        self.film = Some(film.clone());
+        film
+    }
+
+    /// Ends MilkDrop when nobody sees it anymore.
+    fn forget_film(&mut self) {
+        if !self.settings.is_out && !is_shown(Pane::Milkdrop, &self.settings) {
+            self.film = None;
+        }
+    }
+
+    fn step(&self, step: Step, cx: &mut App) {
+        if let Some(film) = &self.film {
+            film.update(cx, |film, _| film.step = Some(step));
+        }
+    }
+
+    /// Moves MilkDrop from the player to a window. When that is only there to fill the screen, the
+    /// player shows it again after that.
+    fn show_visual(&mut self, is_for_whole: bool, window: &Window, cx: &mut Context<Self>) {
         let main = window.window_handle().downcast::<Self>();
-        let Some(main) = main.filter(|_| !is_open) else {
+        let Some(main) = main.filter(|_| !self.settings.is_out) else {
             return;
         };
-        if std::mem::replace(&mut self.visual.is_opening, true) {
-            return;
-        }
-        let (services, player) = (self.services.clone(), cx.entity());
-        cx.spawn(async move |this, cx| {
-            let visual = cx.update(|cx| crate::window::open_visual(player, main, services, cx));
+        self.settings.is_out = true;
+        self.settings.has_milkdrop &= is_for_whole;
+        let (film, player) = (self.film(cx), cx.entity());
+        cx.spawn(async move |_, cx| {
+            let visual =
+                cx.update(|cx| crate::window::open_visual(player, main, film, is_for_whole, cx));
             let visual = visual.await;
-            this.update(cx, |this, _| {
-                this.visual.is_opening = false;
-                this.visual.window = this.opened(visual);
+            main.update(cx, |this, window, cx| {
+                this.visual = this.opened(visual);
+                let visual = this.visual.and_then(|visual| visual.entity(cx).ok());
+                if let Some(visual) = visual {
+                    let closed = cx.observe_release_in(&visual, window, |this, _, window, cx| {
+                        this.take_back(window, cx);
+                    });
+                    closed.detach();
+                } else {
+                    this.take_back(window, cx);
+                }
             })
         })
         .detach();
+    }
+
+    /// The window with MilkDrop is gone, and the player can show it again.
+    fn take_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.visual = None;
+        self.settings.is_out = false;
+        self.forget_film();
+        self.fit(window);
+        cx.notify();
     }
 
     /// Opens a menu below this place.
@@ -1108,6 +1182,7 @@ impl Player {
             folder: self.services.places.new_skins(),
             song,
             screen: window.display(cx).map(|display| display.bounds().size),
+            preset: self.film.as_ref().map_or("", |film| film.read(cx).preset),
             has_parent: !trail.is_empty(),
         };
         let menu = menu::Open {

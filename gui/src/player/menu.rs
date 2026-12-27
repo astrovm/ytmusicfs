@@ -12,11 +12,13 @@ use gpui::{
 use super::Player;
 use super::controls::{self, Act, Menu, Page, Pane};
 use super::list::Order;
-use super::settings::{BarStyle, ORIGINAL, Picture, SIZES, Settings, WaveStyle};
+use super::settings::{BarStyle, ORIGINAL, Picture, SIZES, STAYS, Settings, WaveStyle};
 use crate::desktop;
 use crate::skin::ORIGINALS;
 use crate::sound::equalizer;
 use crate::theme::Theme;
+use crate::visual::film::can_hide;
+use crate::visual::show::Step;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
@@ -59,7 +61,11 @@ impl Item {
 
     /// What is on its right.
     fn end(&self) -> &'static str {
-        if matches!(self.act, Act::Menu(_)) { "›" } else { "" }
+        if matches!(self.act, Act::Menu(_)) {
+            "›"
+        } else {
+            ""
+        }
     }
 
     /// How high it is, with what is above it.
@@ -89,6 +95,8 @@ pub struct Known<'a> {
     /// The ID of the current song.
     pub song: Option<&'a str>,
     pub screen: Option<Size<Pixels>>,
+    /// The preset that MilkDrop shows, if there is one.
+    pub preset: &'static str,
     /// Another menu opened this one.
     pub has_parent: bool,
 }
@@ -139,7 +147,7 @@ fn groups(menu: Menu, known: &Known) -> Vec<Group> {
                 vec![
                     item("Equalizer", Act::Show(Pane::Equalizer)),
                     item("Playlist", Act::Show(Pane::List)),
-                    item("MilkDrop", Act::Milkdrop),
+                    item("MilkDrop", Act::Show(Pane::Milkdrop)),
                 ],
             ),
             (
@@ -182,10 +190,7 @@ fn groups(menu: Menu, known: &Known) -> Vec<Group> {
             ),
             (
                 "",
-                vec![
-                    item("Shuffle", Act::Shuffle),
-                    item("Repeat", Act::Repeat),
-                ],
+                vec![item("Shuffle", Act::Shuffle), item("Repeat", Act::Repeat)],
             ),
             (
                 "",
@@ -259,7 +264,9 @@ fn groups(menu: Menu, known: &Known) -> Vec<Group> {
                     item("Solid", Act::Wave(WaveStyle::Solid)),
                 ],
             ),
+            ("", vec![item("MilkDrop", Act::Show(Pane::Milkdrop))]),
         ],
+        Menu::Milkdrop => milkdrop(known),
         Menu::Skins => skins(known),
         Menu::Presets => presets(known),
         Menu::Remove => vec![(
@@ -306,6 +313,36 @@ fn groups(menu: Menu, known: &Known) -> Vec<Group> {
             ),
         ],
     }
+}
+
+fn milkdrop(known: &Known) -> Vec<Group> {
+    let mut presets = vec![
+        Item::new("Next preset", Act::Step(Step::Next)),
+        Item::new("Previous preset", Act::Step(Step::Previous)),
+    ];
+    if can_hide(known.preset, known.settings) {
+        presets.push(Item::new("Do not show again", Act::HidePreset));
+    }
+    if !known.settings.hidden_presets.is_empty() {
+        presets.push(Item::new("Show all again", Act::ShowPresets));
+    }
+    vec![
+        (known.preset, presets),
+        (
+            "",
+            STAYS
+                .map(|(stay, name)| Item::new(name, Act::Stay(stay)))
+                .into(),
+        ),
+        (
+            "",
+            vec![
+                Item::new("Full screen", Act::FillScreen),
+                Item::new("In its own window", Act::OwnWindow),
+                Item::new("Close MilkDrop", Act::Show(Pane::Milkdrop)),
+            ],
+        ),
+    ]
 }
 
 fn skins(known: &Known) -> Vec<Group> {
@@ -601,6 +638,7 @@ mod tests {
     use super::super::view;
     use super::*;
     use crate::sound::equalizer::Sliders;
+    use crate::visual::show;
     use gpui::{Modifiers, TestAppContext};
 
     fn skins(names: &[&str]) -> Vec<Found> {
@@ -618,6 +656,7 @@ mod tests {
             folder: Path::new("/skins"),
             song: None,
             screen: None,
+            preset: "",
             has_parent: false,
         }
     }
@@ -641,11 +680,12 @@ mod tests {
             (Menu::Playback, "Previous song", 11, 3),
             (Menu::Options, "Settings…", 6, 2),
             (Menu::Size, "Larger", 10, 1),
-            (Menu::Pictures, "--Show", 11, 3),
+            (Menu::Pictures, "--Show", 12, 4),
             (Menu::Remove, "Remove repeated songs", 2, 0),
             (Menu::Sort, "Sort by title", 5, 0),
             (Menu::Misc, "Jump to a song…", 4, 0),
             (Menu::Song, "Play", 5, 1),
+            (Menu::Milkdrop, "Next preset", 10, 2),
         ] {
             let names = names(menu, &known);
             assert_eq!(names[0], first);
@@ -669,6 +709,28 @@ mod tests {
     }
 
     #[test]
+    fn the_menu_of_milkdrop_is_about_its_preset() {
+        let mut settings = Settings::default();
+        let first = |settings: &Settings, preset| {
+            let known = Known {
+                preset,
+                ..known(settings, &[])
+            };
+            let mut names = names(Menu::Milkdrop, &known);
+            let end = names.iter().skip(1).position(|name| name.starts_with("--"));
+            names.truncate(end.unwrap() + 1);
+            names.join(", ")
+        };
+        let before = "--Ana, Next preset, Previous preset, Do not show again";
+        assert_eq!(first(&settings, "Ana"), before);
+        settings.hidden_presets.insert("Bob".into());
+        assert_eq!(first(&settings, "Ana"), format!("{before}, Show all again"));
+        settings.hidden_presets = show::names().skip(1).map(String::from).collect();
+        let last = "--Ana, Next preset, Previous preset, Show all again";
+        assert_eq!(first(&settings, "Ana"), last);
+    }
+
+    #[test]
     fn menus_say_what_is_chosen() {
         let settings = Settings {
             size: Some(150),
@@ -681,9 +743,7 @@ mod tests {
             let item = items.iter().find(|item| item.act == act).unwrap();
             (item.hint.to_string(), item.mark(), item.end())
         };
-        let hints = |known: &Known| {
-            SIZES.map(|size| hint(Menu::Size, known, Act::Size(size)).0)
-        };
+        let hints = |known: &Known| SIZES.map(|size| hint(Menu::Size, known, Act::Size(size)).0);
         for (menu, expected) in [(Menu::Size, "150%"), (Menu::Pictures, "Wave")] {
             let hint = hint(Menu::Main, &known, Act::Menu(menu));
             assert_eq!(hint, (expected.into(), "", "›"));
@@ -724,6 +784,7 @@ mod tests {
             Menu::Sort,
             Menu::Misc,
             Menu::Song,
+            Menu::Milkdrop,
         ];
         let acts = menus
             .into_iter()
@@ -738,22 +799,28 @@ mod tests {
             Act::SelectOthers,
             Act::OpenList,
             Act::SaveList,
+            Act::Step(Step::Cut),
         ];
         let mut count = 0;
         for act in acts.chain(others).filter(|act| !act.keys().is_empty()) {
             count += 1;
             let name = act.keys().to_lowercase().replace('+', "-");
             let name = name.replace("---", "--").replace("ctrl---", "ctrl--");
-            let name = if act == Act::Grow(true) { "ctrl-+" } else { &name };
+            let name = if act == Act::Grow(true) {
+                "ctrl-+"
+            } else {
+                &name
+            };
             let pane = match act {
                 Act::Find(Page::Preset) => Pane::Equalizer,
                 Act::PlaySelected | Act::RemoveSelected | Act::Crop => Pane::List,
+                Act::Step(_) | Act::FillScreen => Pane::Milkdrop,
                 _ => Pane::Main,
             };
             let found = view::act_in(pane, name).or_else(|| view::act(name, pane));
             assert_eq!(found, Some(act), "{name}");
         }
-        assert_eq!(count, 46);
+        assert_eq!(count, 52);
     }
 
     #[test]
@@ -781,7 +848,12 @@ mod tests {
                 ("YTMusicFS", Act::Skin(None), "", ""),
                 ("Winamp 2", get(0), "", "Download"),
                 ("Winamp3 Classified", get(1), "", "Download"),
-                ("Winamp5 Classified", Act::Skin(settings.skin.clone()), "✓", ""),
+                (
+                    "Winamp5 Classified",
+                    Act::Skin(settings.skin.clone()),
+                    "✓",
+                    ""
+                ),
                 ("Bento Classified", get(3), "", "Download"),
                 ("Blue", Act::Skin(file("Blue")), "", ""),
                 ("Winamp 2", Act::Skin(Some(path)), "", ""),
