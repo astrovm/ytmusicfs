@@ -5,6 +5,7 @@
 
 pub mod controls;
 pub mod draw;
+mod layout;
 pub mod list;
 pub mod menu;
 pub mod settings;
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle,
-    PathPromptOptions, Pixels, Point, Size, Task, Window, WindowHandle,
+    PathPromptOptions, Pixels, PlatformDisplay, Point, Size, Task, Window, WindowHandle,
 };
 use tempfile::NamedTempFile;
 
@@ -122,13 +123,15 @@ fn is_packed(skin: &Path) -> bool {
 
 /// The part of the screen with this window that is free for windows. Not every desktop says it.
 fn screen_of(window: &Window, cx: &gpui::App) -> Option<Bounds<Pixels>> {
-    let bounds = window.display(cx)?.visible_bounds();
-    Some(real(bounds, window.scale_factor(), cx.compositor_name()))
+    let display = window.display(cx)?;
+    let (scale, desktop) = (window.scale_factor(), cx.compositor_name());
+    Some(free(&*display, scale, desktop))
 }
 
-/// How large a screen really is. Wayland rounds its scale up to a whole number, and only a window
-/// knows the real one.
-fn real(screen: Bounds<Pixels>, scale: f32, desktop: &str) -> Bounds<Pixels> {
+/// The free part of a screen. Wayland rounds its scale up to a whole number, and only a window
+/// knows the real one. GPUI does not say when a screen there stands on its side.
+fn free(screen: &dyn PlatformDisplay, scale: f32, desktop: &str) -> Bounds<Pixels> {
+    let screen = screen.visible_bounds();
     if desktop != "Wayland" {
         return screen;
     }
@@ -296,7 +299,11 @@ impl Player {
             std::future::ready(())
         })
         .detach();
-        cx.observe_window_bounds(window, |this, window, _| {
+        cx.observe_window_display(window, Self::notice_screen)
+            .detach();
+        cx.observe_window_bounds(window, |this, window, cx| {
+            // It can have another scale now.
+            this.notice_screen(window, cx);
             let new = window.viewport_size();
             let old = std::mem::replace(&mut this.real_size, new);
             // Someone can still move it over the edge.
@@ -932,16 +939,32 @@ impl Player {
         self.settings.screen = screen.or(self.settings.screen);
     }
 
+    /// Makes the player smaller when its screen is smaller now. It gets larger when someone uses
+    /// it again. At once, it could reach the screen from before, and go back and forth.
+    fn notice_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.settings.screen;
+        self.learn_screen(window, cx);
+        let (now, whole) = (self.size, controls::whole(&self.settings));
+        if whole.width < now.width || whole.height < now.height {
+            self.fit(window);
+            cx.notify();
+        } else if whole != now {
+            self.settings.screen = before;
+        }
+    }
+
     /// Changes the size of all windows. They stay on the screen.
     fn resize(&mut self, act: &Act) {
         let settings = &mut self.settings;
         let wanted = match act {
             Act::Size(size) => *size,
-            Act::Grow(is_larger) => settings.next_size(*is_larger),
+            // The chosen one can be larger still, and comes when there is place for it.
+            Act::Grow(true) => settings.next_size(true).max(settings.size.unwrap_or(0)),
+            Act::Grow(false) => settings.next_size(false),
             _ if settings.size() > ORIGINAL => ORIGINAL,
             _ => settings.larger,
         };
-        settings.set_size(settings.fitting(wanted));
+        settings.set_size(wanted);
         self.say_size(wanted);
     }
 
@@ -1303,6 +1326,10 @@ impl Player {
             skins: &self.skins,
             folder: self.services.places.new_skins(),
             song: self.list.playing().map(|entry| entry.song.id.as_str()),
+            is_whole: self.visual.is_some_and(|visual| {
+                // It can be closed already.
+                visual.read(cx).is_ok_and(|visual| visual.is_whole)
+            }),
             preset: self.film.as_ref().map_or("", |film| film.read(cx).preset),
             parent: None,
         }

@@ -7385,6 +7385,7 @@ dependencies = [
  "serde_json",
  "symphonia",
  "tempfile",
+ "uuid",
  "ytmusicfs",
  "zip",
 ]

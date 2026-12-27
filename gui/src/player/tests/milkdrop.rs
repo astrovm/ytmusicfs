@@ -305,6 +305,12 @@ fn the_menu_reaches_the_window_of_milkdrop(cx: &TestAppContext) {
         stage.perform(Act::FillScreen);
         assert_eq!(stage.milkdrops(), (false, true));
         assert_eq!(is_whole(&mut stage), expected);
+        let name = if expected {
+            "Leave full screen"
+        } else {
+            "Full screen"
+        };
+        assert_eq!(names(&stage)[2], name);
     }
     stage.perform(Act::OwnWindow);
     assert_eq!(stage.milkdrops(), (true, false));
@@ -334,7 +340,12 @@ fn milkdrop_comes_back_as_wide_as_the_screen_allows(cx: &TestAppContext) {
     });
     // The playlist is 625 wide, and the screen 1920.
     let now = |stage: &Stage| {
-        stage.read(|player| (player.settings.panel.unwrap(), player.settings.size()))
+        stage.read(|player| {
+            (
+                controls::steps(PANEL, &player.settings),
+                player.settings.size(),
+            )
+        })
     };
     assert_eq!(now(&stage), ((2, 5), 200));
     stage.perform(Act::OwnWindow);
@@ -343,6 +354,9 @@ fn milkdrop_comes_back_as_wide_as_the_screen_allows(cx: &TestAppContext) {
     stage.update(|player, _, _| player.settings.has_milkdrop = true);
     stage.close_other();
     assert_eq!(now(&stage), ((1, 5), 200));
+    // It gets its place back from a playlist that is as wide as before.
+    stage.update(|player, _, _| player.settings.columns = 0);
+    assert_eq!(now(&stage), ((9, 5), 200));
 }
 
 #[gpui::test]
@@ -385,18 +399,24 @@ fn the_keys_go_where_milkdrop_goes(cx: &TestAppContext) {
 #[gpui::test]
 fn closing_the_panel_does_not_change_its_size(cx: &TestAppContext) {
     let mut stage = Stage::new(&with_panel("a"), cx);
-    let panel = |stage: &Stage| stage.read(|player| player.settings.panel);
+    let now = |stage: &Stage| {
+        stage.read(|player| {
+            (
+                controls::steps(PANEL, &player.settings),
+                player.settings.size(),
+            )
+        })
+    };
     // It is higher than the screen, but not wider.
     stage.update(|player, _, _| {
         player.settings.set_size(200);
         player.settings.panel = Some((20, 20));
     });
     stage.keys("ctrl-shift-k");
-    assert_eq!(panel(&stage), Some((20, 20)));
+    assert_eq!(now(&stage), ((20, 20), 200));
+    // Everything is smaller, and then it does not have to be narrower too.
     stage.keys("ctrl-shift-k");
-    assert_eq!(panel(&stage), Some((16, 20)));
-    // Everything is smaller instead.
-    assert_eq!(stage.read(|player| player.settings.size()), 150);
+    assert_eq!(now(&stage), ((20, 20), 150));
 }
 
 #[gpui::test]

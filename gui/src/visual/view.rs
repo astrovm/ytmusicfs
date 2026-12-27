@@ -22,6 +22,9 @@ use crate::theme::Theme;
 use crate::widgets::{Press, SPACE, button, row};
 
 pub const NAME: &str = "MilkDrop";
+/// Fills the screen, or not anymore.
+pub const WHOLE: &str = "Full screen";
+pub const LEAVE_WHOLE: &str = "Leave full screen";
 /// How long the buttons stay after the pointer moved.
 const REST: Duration = Duration::from_secs(3);
 
@@ -42,6 +45,8 @@ pub struct Visual {
     is_waking: bool,
     /// It is only here to fill the screen, and the pictures go back to the player after that.
     is_for_whole: bool,
+    /// Whether it fills the screen now.
+    pub is_whole: bool,
 }
 
 impl Visual {
@@ -74,6 +79,7 @@ impl Visual {
             touched: now,
             is_waking: false,
             is_for_whole,
+            is_whole: false,
         }
     }
 
@@ -181,9 +187,9 @@ impl Visual {
         let stays = STAYS.iter().find(|(stay, _)| *stay == settings.stay);
         let stays = stays.map_or("", |stay| stay.1);
         let whole = if window.is_fullscreen() {
-            "Leave full screen"
+            LEAVE_WHOLE
         } else {
-            "Full screen"
+            WHOLE
         };
         let step = |id, name, step| {
             Self::button(id, name, true, cx, move |this, _, cx| this.step(step, cx))
@@ -324,7 +330,8 @@ impl Render for Visual {
                 self.bar(theme, window, cx)
                     .when(is_quiet, |bar| bar.opacity(0.)),
             );
-        let whole = if window.is_fullscreen() {
+        self.is_whole = window.is_fullscreen();
+        let whole = if self.is_whole {
             window.set_client_inset(px(0.));
             div().size_full().child(body)
         } else {

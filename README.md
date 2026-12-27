@@ -126,7 +126,7 @@ The player gets the songs of a playlist or album again when it has them for more
 - **Playlist.** Select, move, sort and remove songs, and open or save the list as an M3U file. It is still there the next time.
 - **Skins.** The **Skins** menu has the original skin of Winamp 2, and classic versions of the looks of Winamp 3, 5 and 5.5. The first time you choose one, it downloads it from the [Winamp Skin Museum](https://skins.webamp.org/), and then it is on your computer. You can also open any classic skin (`.wsz`) with `Alt+S`, or drop it on the player. It finds the skins of Audacious too.
 - **MilkDrop.** `Ctrl+Shift+K` shows pictures that move with the music beside the other windows. See [MilkDrop](#milkdrop).
-- **Any size.** The **Size** menu goes from 100%, which is the size of Winamp, to 400%. `Ctrl++` and `Ctrl+-` go one step, and `Ctrl+D` goes to 100% and back. While that does not fit on your screen, the player is smaller. X11 counts all your screens as one. `Ctrl+W` or two clicks on a title show only the title.
+- **Any size.** The **Size** menu goes from 100%, which is the size of Winamp, to 400%. `Ctrl++` and `Ctrl+-` go one step, and `Ctrl+D` goes to 100% and back. While that does not fit on your screen, MilkDrop is narrower or everything is smaller. X11 counts all your screens as one. `Ctrl+W` or two clicks on a title show only the title.
 - **Menus.** The right button opens the menu for what is below the pointer: the playback, the visualization, the equalizer, the songs or MilkDrop. `Left` or `Escape` goes back one menu. Leave the pointer on a button to see what it does, and its key.
 
 The keys are those of Winamp:

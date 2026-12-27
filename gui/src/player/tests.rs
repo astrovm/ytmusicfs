@@ -14,9 +14,9 @@ use crate::visual::show::tests::Easel;
 use fake_youtube::eventually;
 use futures::FutureExt as _;
 use gpui::{
-    AccessibleAction, AnyWindowHandle, Entity, ExternalPaths, FileDropEvent, KeyUpEvent, Keystroke,
-    Modifiers, MouseButton, MouseDownEvent, Point, ScrollDelta, ScrollEvent, TestAppContext,
-    VisualContext as _, VisualTestContext, point, px, size,
+    AccessibleAction, AnyWindowHandle, DisplayId, Entity, ExternalPaths, FileDropEvent, KeyUpEvent,
+    Keystroke, Modifiers, MouseButton, MouseDownEvent, Point, ScrollDelta, ScrollEvent,
+    TestAppContext, VisualContext as _, VisualTestContext, point, px, size,
 };
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
@@ -2109,9 +2109,14 @@ fn the_player_has_many_sizes(cx: &TestAppContext) {
     assert_eq!(stage.words(), "Size: 250%, the largest for this screen");
     stage.keys("ctrl-+");
     assert_eq!(sizes(&mut stage), largest);
+    // The chosen one comes when there is place for it.
+    assert_eq!(stage.read(|player| player.settings.size), Some(400));
+    stage.keys("ctrl--");
+    assert_eq!(sizes(&mut stage).0, 200);
+    stage.perform(Act::Size(400));
     stage.keys("ctrl-d ctrl-d");
     assert_eq!(sizes(&mut stage), largest);
-    assert_eq!(stage.words(), "Size: 250%");
+    assert_eq!(stage.words(), "Size: 250%, the largest for this screen");
     // Buttons are where they look to be.
     stage.press(Pane::Main, Act::Shuffle);
     assert!(stage.read(|player| player.settings.shuffles));
@@ -2122,6 +2127,9 @@ fn the_player_has_many_sizes(cx: &TestAppContext) {
     stage.perform(Act::Show(Pane::Equalizer));
     assert_eq!(sizes(&mut stage), largest);
     assert_eq!(stage.words(), "Size: 250%, the largest for this screen");
+    stage.keys("ctrl-+ ctrl-d ctrl-d");
+    stage.perform(Act::Size(300));
+    assert_eq!(sizes(&mut stage), largest);
     stage.perform(Act::Shade(Pane::Equalizer));
     assert_eq!(sizes(&mut stage).0, 300);
     stage.perform(Act::Shade(Pane::Equalizer));
@@ -2788,6 +2796,61 @@ fn the_player_fits_on_the_screen_that_it_comes_to(cx: &TestAppContext) {
     stage.cx.update(|window, _| window.activate_window());
     stage.settle();
     assert_eq!(height(&mut stage), px(1015.));
+
+    // It comes from a larger screen. It is not too large for this one until someone uses it.
+    let move_from = |stage: &mut Stage, screen, chosen| {
+        stage.update(|player, window, _| {
+            player.settings.screen = Some(screen);
+            player.settings.size = Some(chosen);
+            player.fit(window);
+        });
+        let size = controls::whole;
+        let size = stage.read(|player| size(&player.settings));
+        stage.cx.simulate_resize(size);
+        stage.settle();
+        height(stage)
+    };
+    let large = size(px(3840.), px(2160.));
+    assert_eq!(move_from(&mut stage, large, 400), px(1015.));
+    assert_eq!(stage.read(|player| player.settings.size), Some(400));
+    // It could reach the screen from before again if it got larger now.
+    assert_eq!(move_from(&mut stage, small, 250), px(711.));
+    assert_eq!(stage.read(|player| player.settings.screen), Some(small));
+    stage.perform(Act::Shuffle);
+    assert_eq!(height(&mut stage), px(1015.));
+    // The size does not change, so there is no reason to wait.
+    assert_eq!(move_from(&mut stage, small, 100), px(406.));
+    let screen = stage.read(|player| player.settings.screen);
+    assert_eq!(screen, Some(size(px(1920.), px(1080.))));
+}
+
+/// A screen with a bar at the top, which no window covers.
+#[derive(Debug)]
+struct Screen(Bounds<Pixels>);
+
+impl PlatformDisplay for Screen {
+    fn id(&self) -> DisplayId {
+        DisplayId::new(1)
+    }
+
+    fn uuid(&self) -> anyhow::Result<uuid::Uuid> {
+        anyhow::bail!("nobody asks")
+    }
+
+    fn bounds(&self) -> Bounds<Pixels> {
+        let bar = px(30.);
+        let Bounds { origin, size } = self.0;
+        let first = point(origin.x, origin.y - bar);
+        Bounds::new(first, gpui::size(size.width, size.height + bar))
+    }
+
+    fn refresh_interval(&self) -> Option<Duration> {
+        None
+    }
+
+    fn visible_bounds(&self) -> Bounds<Pixels> {
+        self.0
+    }
 }
 
 #[test]
@@ -2801,7 +2864,11 @@ fn wayland_rounds_the_scale_of_a_screen_up() {
         (1.25, "X11", screen),
         (1.25, "", screen),
     ] {
-        assert_eq!(real(screen, scale, desktop), expected, "{scale} {desktop}");
+        assert_eq!(
+            free(&Screen(screen), scale, desktop),
+            expected,
+            "{scale} {desktop}"
+        );
     }
 }
 

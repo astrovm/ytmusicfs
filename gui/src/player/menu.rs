@@ -19,6 +19,7 @@ use crate::sound::equalizer;
 use crate::theme::Theme;
 use crate::visual::film::can_hide;
 use crate::visual::show::Step;
+use crate::visual::view::{LEAVE_WHOLE, WHOLE};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
@@ -94,6 +95,8 @@ pub struct Known<'a> {
     pub folder: &'a Path,
     /// The ID of the current song.
     pub song: Option<&'a str>,
+    /// Whether MilkDrop fills the screen.
+    pub is_whole: bool,
     /// The preset that MilkDrop shows, if there is one.
     pub preset: &'static str,
     /// The menu that opened this one.
@@ -296,7 +299,7 @@ fn groups(menu: Menu, known: &Known) -> Vec<Group> {
             let sizes = SIZES.map(|size| {
                 Item::new(format!("{size}%"), Act::Size(size)).hint(if size == ORIGINAL {
                     "Like Winamp"
-                } else if settings.fitting(size) < size {
+                } else if !settings.has_place_for(size) {
                     "Larger than the screen"
                 } else {
                     ""
@@ -414,8 +417,9 @@ fn milkdrop(known: &Known) -> Vec<Group> {
     } else {
         "In its own window"
     };
+    let whole = if known.is_whole { LEAVE_WHOLE } else { WHOLE };
     let mut places = vec![
-        Item::new("Full screen", Act::FillScreen),
+        Item::new(whole, Act::FillScreen),
         Item::new(other, Act::OwnWindow),
     ];
     if Act::Show(Pane::Milkdrop).is_on(known.settings) == Some(true) {
@@ -746,6 +750,7 @@ mod tests {
             skins,
             folder: Path::new("/skins"),
             song: None,
+            is_whole: false,
             preset: "",
             parent: None,
         }

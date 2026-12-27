@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use gpui::{Bounds, Pixels, Role, point, px};
 
+use super::layout::{Layout, Steps};
 use super::list::Order;
 use super::settings::{BarStyle, ORIGINAL, Picture, Settings, WaveStyle};
 use crate::desktop;
@@ -333,48 +334,74 @@ pub fn is_shaded(pane: Pane, settings: &Settings) -> bool {
     settings.shades.get(pane as usize) == Some(&true)
 }
 
-/// How many steps a window grew to the right and down.
+/// How many steps a window has more than the smallest one, to the right and down.
 #[must_use]
-pub fn steps(pane: Pane, settings: &Settings) -> (i32, i32) {
-    match pane {
-        Pane::Main | Pane::Equalizer => (0, 0),
-        Pane::List => (settings.columns, settings.rows),
-        Pane::Milkdrop => settings.panel.unwrap_or_else(|| {
-            // A wider playlist is below it.
-            let sizes = COLUMN.into_iter().filter(|pane| is_shown(*pane, settings));
-            let sizes = sizes.map(|pane| size(pane, settings));
-            let beside = sizes.take_while(|size| size.0 == SIZE.0);
-            let height: i32 = beside.map(|size| size.1).sum();
-            (PANEL.0, ((height - SIZE.1) / STEP.1).max(PANEL.1))
-        }),
-    }
+pub fn steps(pane: Pane, settings: &Settings) -> Steps {
+    settings.layout().steps(pane)
+}
+
+/// How many steps MilkDrop has beside a playlist with these, if there is place for them.
+#[must_use]
+pub fn panel(settings: &Settings, list: Steps) -> Steps {
+    settings.panel.unwrap_or_else(|| {
+        // A wider playlist is below it.
+        let sizes = COLUMN.into_iter().filter(|pane| is_shown(*pane, settings));
+        let sizes = sizes.map(|pane| {
+            let steps = if pane == Pane::List { list } else { (0, 0) };
+            size_of(pane, settings, steps)
+        });
+        let beside = sizes.take_while(|size| size.0 == SIZE.0);
+        let height: i32 = beside.map(|size| size.1).sum();
+        (PANEL.0, ((height - SIZE.1) / STEP.1).max(PANEL.1))
+    })
 }
 
 /// How many pixels of a skin a window has.
 #[must_use]
 pub fn size(pane: Pane, settings: &Settings) -> (i32, i32) {
-    let (right, down) = steps(pane, settings);
+    size_of(pane, settings, steps(pane, settings))
+}
+
+fn size_of(pane: Pane, settings: &Settings, (right, down): Steps) -> (i32, i32) {
     let (width, height) = (SIZE.0 + right * STEP.0, SIZE.1 + down * STEP.1);
     let is_shaded = is_shaded(pane, settings);
     (width, if is_shaded { TITLE } else { height })
 }
 
 /// Where the visible windows are, in pixels of a skin. MilkDrop is on the right of the others.
-fn frames(settings: &Settings) -> Vec<(Pane, Rect)> {
-    let mut frames = Vec::new();
+fn frames(settings: &Settings, layout: &Layout) -> Vec<(Pane, Rect)> {
+    let mut frames = Vec::with_capacity(PANES.len());
     let mut top = 0;
     for pane in COLUMN.into_iter().filter(|pane| is_shown(*pane, settings)) {
-        let (width, height) = size(pane, settings);
+        let (width, height) = size_of(pane, settings, layout.steps(pane));
         frames.push((pane, Rect::new(0, top, width, height)));
         top += height;
     }
-    if is_shown(Pane::Milkdrop, settings) {
-        let (width, height) = size(Pane::Milkdrop, settings);
+    let pane = Pane::Milkdrop;
+    if is_shown(pane, settings) {
+        let (width, height) = size_of(pane, settings, layout.steps(pane));
         let beside = frames.iter().filter(|(_, frame)| frame.y < height);
         let left = beside.map(|(_, frame)| frame.width).max().unwrap_or(0);
-        frames.push((Pane::Milkdrop, Rect::new(left, 0, width, height)));
+        frames.push((pane, Rect::new(left, 0, width, height)));
     }
     frames
+}
+
+/// How many pixels of a skin all visible windows need together.
+#[must_use]
+pub fn whole_of(settings: &Settings, layout: &Layout) -> (i32, i32) {
+    let frames = frames(settings, layout).into_iter();
+    frames.fold((0, 0), |(width, height), (_, frame)| {
+        (width.max(frame.right()), height.max(frame.bottom()))
+    })
+}
+
+/// Where a visible window ends.
+#[must_use]
+pub fn right_of(pane: Pane, settings: &Settings, layout: &Layout) -> Option<i32> {
+    let frames = frames(settings, layout);
+    let frame = frames.iter().find(|frame| frame.0 == pane)?;
+    Some(frame.1.right())
 }
 
 /// How large a pixel of the skin is.
@@ -385,13 +412,11 @@ pub fn zoom(settings: &Settings) -> f32 {
 
 /// Where the visible windows are in the real one.
 pub fn places(settings: &Settings) -> impl Iterator<Item = (Pane, Bounds<Pixels>)> {
-    places_at(settings, zoom(settings))
-}
-
-fn places_at(settings: &Settings, zoom: f32) -> impl Iterator<Item = (Pane, Bounds<Pixels>)> {
+    let layout = settings.layout();
+    let zoom = f32::from(layout.size) / 100.;
     // Without whole numbers, there would be gaps between them.
     let edge = move |pixels: i32| px((pixels as f32 * zoom).round());
-    let frames = frames(settings).into_iter();
+    let frames = frames(settings, &layout).into_iter();
     frames.map(move |(pane, frame)| {
         let first = point(edge(frame.x), edge(frame.y));
         let last = point(edge(frame.right()), edge(frame.bottom()));
@@ -402,14 +427,7 @@ fn places_at(settings: &Settings, zoom: f32) -> impl Iterator<Item = (Pane, Boun
 /// The size of all visible windows together.
 #[must_use]
 pub fn whole(settings: &Settings) -> gpui::Size<Pixels> {
-    whole_in(settings, settings.size())
-}
-
-/// The same in another size, in percent.
-#[must_use]
-pub fn whole_in(settings: &Settings, size: u16) -> gpui::Size<Pixels> {
-    let places = places_at(settings, f32::from(size) / 100.);
-    places.fold(gpui::Size::default(), |whole, (_, place)| {
+    places(settings).fold(gpui::Size::default(), |whole, (_, place)| {
         gpui::size(
             whole.width.max(place.right()),
             whole.height.max(place.bottom()),

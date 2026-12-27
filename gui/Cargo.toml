@@ -39,6 +39,8 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["N
 gpui = { version = "0.3.0", default-features = false, features = ["test-support"] }
 gpui_platform = { version = "0.3.0", default-features = false, features = ["test-support"] }
 fake-youtube = { path = "../tests/fake-youtube" }
+# A made-up screen has to name its type.
+uuid = "1"
 ytmusicfs = { path = ".." }
 
 [[bin]]

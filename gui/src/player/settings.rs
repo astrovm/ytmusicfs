@@ -8,6 +8,7 @@ use gpui::{Pixels, Size};
 use serde::{Deserialize, Serialize};
 
 use super::controls::{self, Pane};
+use super::layout::{Layout, Steps};
 use crate::sound::equalizer::Sliders;
 use crate::sound::music::Song;
 
@@ -87,7 +88,7 @@ pub struct Settings {
     pub size: Option<u16>,
     /// The size that comes back after the original one.
     pub larger: u16,
-    /// How large the screen is, as far as the player knew it the last time. It is never larger.
+    /// How large the screen is, as far as the player knew it the last time.
     pub screen: Option<Size<Pixels>>,
     /// Whether it stays above other windows. On Linux, only the desktop knows that.
     pub is_above: bool,
@@ -206,55 +207,44 @@ impl Settings {
         settings
     }
 
-    /// Whether everything would be on the screen in this size. The desktop does not always say how
-    /// large that is.
-    fn fits(&self, size: u16) -> bool {
-        self.screen.is_none_or(|screen| {
-            let whole = controls::whole_in(self, size);
-            whole.width <= screen.width && whole.height <= screen.height
-        })
-    }
-
-    /// This size, or the largest one that fits on the screen.
+    /// How large everything is now.
     #[must_use]
-    pub fn fitting(&self, size: u16) -> u16 {
-        let smaller = SIZES.into_iter().rev().filter(|other| *other < size);
-        let mut sizes = std::iter::once(size).chain(smaller);
-        sizes.find(|size| self.fits(*size)).unwrap_or(ORIGINAL)
+    pub fn layout(&self) -> Layout {
+        Layout::new(self, self.size.unwrap_or(USUAL))
     }
 
     /// The size in percent. It is smaller than the chosen one while that does not fit.
     #[must_use]
     pub fn size(&self) -> u16 {
-        self.fitting(self.size.unwrap_or(USUAL))
+        self.layout().size
     }
 
-    /// Shows MilkDrop beside the others. It is narrower when there is no place for it.
-    pub fn show_milkdrop(&mut self) {
-        (self.has_milkdrop, self.is_out) = (false, false);
-        let size = self.size();
-        self.has_milkdrop = true;
-        let (columns, rows) = controls::steps(Pane::Milkdrop, self);
-        let width = self.screen.map_or(Pixels::MAX, |screen| screen.width);
-        for columns in (0..columns).rev() {
-            if controls::whole_in(self, size).width <= width {
-                break;
-            }
-            self.panel = Some((columns, rows));
-        }
+    /// Whether the player could have this size now.
+    #[must_use]
+    pub fn has_place_for(&self, size: u16) -> bool {
+        Layout::new(self, size).size == size
+    }
+
+    /// Shows MilkDrop beside the others, and not in its own window.
+    pub const fn show_milkdrop(&mut self) {
+        (self.has_milkdrop, self.is_out) = (true, false);
     }
 
     /// Gives the playlist or MilkDrop this many steps more than the smallest size, or as many as
-    /// the screen has place for.
-    pub fn stretch(&mut self, pane: Pane, (columns, rows): (i32, i32)) {
-        let before = controls::steps(pane, self);
-        // Nothing else changes, even if the chosen size fits now.
-        let size = self.size();
-        self.size = Some(size);
+    /// the screen has place for. Everything else keeps its size, even if there is place for more.
+    pub fn stretch(&mut self, pane: Pane, (columns, rows): Steps) {
+        let wishes = (self.size, self.columns, self.rows, self.panel);
+        let (before, size) = (controls::steps(pane, self), self.size());
         let columns = columns.clamp(0, MOST_COLUMNS);
         let columns = self.last_fitting(size, pane, (before.0, columns), |to| (to, before.1));
         let rows = rows.clamp(0, MOST_ROWS);
-        self.last_fitting(size, pane, (before.1, rows), |to| (columns, to));
+        let rows = self.last_fitting(size, pane, (before.1, rows), |to| (columns, to));
+        if (columns, rows) == before {
+            // It can be smaller than what someone chose.
+            (self.size, self.columns, self.rows, self.panel) = wishes;
+        } else if self.size() != size {
+            self.size = Some(size);
+        }
     }
 
     /// Changes one of the steps from one number to another, or as far as there is place for it.
@@ -263,11 +253,12 @@ impl Settings {
         size: u16,
         pane: Pane,
         (from, to): (i32, i32),
-        steps: impl Fn(i32) -> (i32, i32),
+        steps: impl Fn(i32) -> Steps,
     ) -> i32 {
         for to in (from + 1..=to).rev() {
             self.set_steps(pane, steps(to));
-            if self.fits(size) {
+            let layout = self.layout();
+            if layout.size >= size && layout.steps(pane) == steps(to) {
                 return to;
             }
         }
@@ -276,7 +267,7 @@ impl Settings {
         to
     }
 
-    fn set_steps(&mut self, pane: Pane, steps: (i32, i32)) {
+    fn set_steps(&mut self, pane: Pane, steps: Steps) {
         if pane == Pane::Milkdrop {
             self.panel = Some(steps);
         } else {
@@ -284,6 +275,7 @@ impl Settings {
         }
     }
 
+    /// Chooses a size. The player has it as long as there is place for it.
     pub fn set_size(&mut self, size: u16) {
         self.size = Some(size);
         if size > ORIGINAL {
@@ -371,34 +363,94 @@ mod tests {
             assert_eq!(settings.size(), size, "{width} {height}");
         }
         let mut settings = on_screen(1100., 1624.);
-        assert_eq!([400, 100].map(|size| settings.fitting(size)), [400, 100]);
+        assert!(settings.has_place_for(400) && settings.has_place_for(100));
+        settings.set_size(400);
+        assert_eq!(settings.size(), 400);
+        settings.screen = on_screen(1099.9, 1624.).screen;
+        assert!(!settings.has_place_for(400));
+        assert_eq!(settings.size(), 300);
         // Some desktops do not say it.
         settings.screen = None;
-        assert_eq!(settings.fitting(400), 400);
+        assert_eq!(settings.size(), 400);
     }
 
+    /// It gets narrower before everything gets smaller, and wide again when there is place.
     #[test]
     fn milkdrop_is_as_wide_as_the_screen_allows() {
-        for (width, panel) in [
-            (None, None),
-            (Some(1350.), None),
-            (Some(1349.), Some((4, 10))),
-            (Some(1250.), Some((3, 10))),
-            (Some(1249.), Some((2, 10))),
-            (Some(1100.), Some((0, 10))),
+        let shown = |settings: &Settings| (settings.layout().panel, settings.size());
+        for (width, height, expected) in [
+            (1350., 812., ((5, 10), 200)),
+            (1349., 812., ((4, 10), 200)),
+            (1250., 812., ((3, 10), 200)),
+            (1249., 812., ((2, 10), 200)),
+            (1100., 812., ((0, 10), 200)),
             // It cannot be smaller.
-            (Some(549.), Some((0, 10))),
+            (1099., 812., ((3, 10), 175)),
+            // It would be too high at 200% anyway.
+            (1349., 811., ((5, 10), 175)),
+        ] {
+            let mut settings = on_screen(width, height);
+            settings.is_out = true;
+            settings.show_milkdrop();
+            assert_eq!(shown(&settings), expected, "{width} {height}");
+            assert_eq!((settings.has_milkdrop, settings.is_out), (true, false));
+            // Nobody chose this, so nobody has to choose it back.
+            assert_eq!(settings.panel, None);
+            settings.screen = None;
+            assert_eq!(shown(&settings), ((5, 10), 200));
+        }
+        // It is as high as the others, also when they get longer.
+        let mut settings = on_screen(1920., 1080.);
+        settings.show_milkdrop();
+        settings.set_size(300);
+        assert_eq!(shown(&settings), ((5, 10), 250));
+        settings.has_equalizer = false;
+        assert_eq!(shown(&settings), ((3, 6), 300));
+        settings.panel = Some((20, 4));
+        assert_eq!(shown(&settings), ((3, 4), 300));
+        settings.set_size(100);
+        assert_eq!(shown(&settings), ((20, 4), 100));
+    }
+
+    /// No size is small enough, but shorter windows are.
+    #[test]
+    fn windows_get_smaller_when_no_size_fits() {
+        for (width, height, list, panel, whole) in [
+            (1550., 2088., (40, 60), (0, 30), (1550., 2088.)),
+            // One pixel less, and it is one step shorter or narrower.
+            (1550., 2087., (40, 59), (0, 30), (1550., 2059.)),
+            (1549., 2088., (39, 60), (0, 30), (1525., 2088.)),
+            // MilkDrop is only shorter when that is not enough.
+            (1550., 986., (40, 22), (0, 30), (1550., 986.)),
+            (1550., 985., (40, 21), (0, 29), (1550., 957.)),
+            (549., 900., (0, 19), (0, 27), (550., 899.)),
+            // Smaller than this does not exist.
+            (10., 10., (0, 0), (0, 0), (550., 348.)),
         ] {
             let mut settings = Settings {
                 size: Some(200),
-                screen: width.map(|width| gpui::size(px(width), px(812.))),
-                is_out: true,
-                ..Settings::default()
+                columns: 40,
+                rows: 60,
+                panel: Some((9, 30)),
+                has_milkdrop: true,
+                ..on_screen(width, height)
             };
-            settings.show_milkdrop();
-            assert_eq!(settings.panel, panel, "{width:?}");
-            assert_eq!((settings.has_milkdrop, settings.is_out), (true, false));
+            let expected = Layout {
+                size: 100,
+                list,
+                panel,
+            };
+            assert_eq!(settings.layout(), expected, "{width} {height}");
+            let whole = gpui::size(px(whole.0), px(whole.1));
+            assert_eq!(controls::whole(&settings), whole, "{width} {height}");
+            settings.screen = None;
+            assert_eq!(controls::whole(&settings).height, px(4176.));
         }
+        // The one that nobody made longer is as high as the others beside it.
+        let mut settings = on_screen(1000., 500.);
+        (settings.rows, settings.has_milkdrop) = (60, true);
+        let layout = settings.layout();
+        assert_eq!((layout.list, layout.panel), ((0, 5), (5, 13)));
     }
 
     /// What was hidden can come back when the player already fills the screen.
@@ -412,6 +464,34 @@ mod tests {
         assert_eq!((settings.size(), settings.size), (250, Some(300)));
         settings.has_equalizer = false;
         assert_eq!(settings.size(), 300);
+    }
+
+    /// Someone holds the corner, and maybe moves it only a little.
+    #[test]
+    fn a_corner_that_stays_changes_nothing() {
+        let mut settings = on_screen(1920., 1080.);
+        settings.set_size(300);
+        (settings.rows, settings.columns) = (2, 9);
+        let before = settings.clone();
+        assert_eq!(settings.size(), 250);
+        for steps in [(9, 2), (9, 3), (9, 99)] {
+            settings.stretch(Pane::List, steps);
+            assert_eq!(settings, before, "{steps:?}");
+        }
+        // The size stays, and the chosen one can still come back.
+        settings.stretch(Pane::List, (8, 2));
+        assert_eq!((settings.size, settings.size()), (Some(300), 250));
+        settings.has_equalizer = false;
+        assert_eq!(settings.size(), 300);
+        settings.has_equalizer = true;
+        // Nothing jumps under the pointer when there is place for a larger size.
+        settings.stretch(Pane::List, (8, 0));
+        assert_eq!((settings.size, settings.size()), (Some(250), 250));
+        // A size that nobody chose stays like that.
+        let mut settings = on_screen(1366., 768.);
+        let size = settings.size();
+        settings.stretch(Pane::List, (1, 2));
+        assert_eq!((settings.size, settings.size()), (None, size));
     }
 
     #[test]
@@ -443,6 +523,20 @@ mod tests {
         settings.show_milkdrop();
         settings.stretch(Pane::Milkdrop, (9, 0));
         assert_eq!((settings.panel, settings.size()), (Some((6, 0)), 100));
+        // A wider playlist takes the place from it.
+        settings.has_equalizer = false;
+        settings.stretch(Pane::List, (0, 1));
+        settings.stretch(Pane::Milkdrop, (9, 5));
+        assert_eq!(settings.layout().panel, (6, 5));
+        settings.stretch(Pane::List, (4, 1));
+        let layout = settings.layout();
+        assert_eq!((layout.list, layout.panel), ((4, 1), (2, 5)));
+        settings.stretch(Pane::List, (40, 1));
+        let layout = settings.layout();
+        assert_eq!((layout.list, layout.panel), ((6, 1), (0, 5)));
+        // It does not get wider than the place that is left.
+        settings.stretch(Pane::Milkdrop, (1, 5));
+        assert_eq!(settings.layout().panel, (0, 5));
     }
 
     #[test]
