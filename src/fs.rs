@@ -1276,6 +1276,8 @@ pub mod tests {
         let core = &setup.core;
         let (file, final_size) = core.open(STATUS).unwrap();
         assert_eq!(final_size, None);
+        // It was written for this reader, so nothing has to load.
+        assert!(core.knows_size(&file));
         let text = core.read(&file, 0, 1 << 20).unwrap();
         assert_eq!(text.last(), Some(&b'\n'));
         assert_eq!(core.read(&file, 5, 10).unwrap(), text[5..15]);
