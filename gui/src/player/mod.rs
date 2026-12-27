@@ -749,19 +749,20 @@ impl Player {
     /// later. See [`Self::wake`].
     fn click(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.hold();
-        self.act(act, window, cx);
+        self.act(act, self.settings.size(), window, cx);
     }
 
     /// Does what a menu, a key or another window means. They do not need the pointer here.
     pub fn perform(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
+        let seen = self.settings.size();
         self.settings.clicked = None;
-        self.act(act, window, cx);
+        self.act(act, seen, window, cx);
     }
 
-    fn act(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
+    /// Does something for someone who sees the player in this size.
+    fn act(&mut self, act: Act, seen: u16, window: &mut Window, cx: &mut Context<Self>) {
         // The next song can have begun since the last tick.
         self.follow();
-        let seen = self.settings.size();
         self.learn_screen(window, cx);
         let mut before = self.settings.size();
         match act {

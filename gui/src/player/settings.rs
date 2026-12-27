@@ -193,7 +193,7 @@ struct Old {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Clicked {
     size: u16,
-    /// The place on the screen at the first of several clicks.
+    /// The smallest place on the screen at one of several clicks.
     place: Option<Size<Pixels>>,
 }
 
@@ -204,6 +204,12 @@ pub struct Wish {
     most: Option<u16>,
     list: Steps,
     panel: Option<Steps>,
+}
+
+/// The smaller one of two places, as far as they are known.
+fn least(places: [Option<Size<Pixels>>; 2]) -> Option<Size<Pixels>> {
+    let known = places.into_iter().flatten();
+    known.reduce(|one, other| one.min(&other))
 }
 
 impl Settings {
@@ -259,16 +265,15 @@ impl Settings {
 
     /// How much place the player has on the screen, if someone knows it.
     fn space(&self) -> Option<Size<Pixels>> {
-        let known = self.screen.into_iter().chain(self.place);
-        known.reduce(|one, other| one.min(&other))
+        least([self.screen, self.place])
     }
 
     /// Someone clicks on the player, and maybe again.
     pub fn hold(&mut self) {
-        let first = self.clicked.and_then(|clicked| clicked.place);
+        let before = self.clicked.and_then(|clicked| clicked.place);
         self.clicked = Some(Clicked {
             size: self.size(),
-            place: first.or(self.space()),
+            place: least([before, self.space()]),
         });
     }
 
@@ -721,6 +726,23 @@ mod tests {
         assert_eq!((settings.panel, settings.size()), (Some((5, 2)), 200));
         settings.most = None;
         assert_eq!(settings.size(), 250);
+    }
+
+    /// Someone can click, leave, and come back from a smaller screen much later.
+    #[test]
+    fn a_click_holds_what_someone_sees() {
+        let mut settings = on_screen(2560., 1440.);
+        settings.rows = 20;
+        let large = settings.layout();
+        settings.hold();
+        settings.place = Some(gpui::size(px(1366.), px(768.)));
+        let small = settings.layout();
+        assert!(small.size < large.size && small.list.1 < 20);
+        settings.hold();
+        settings.place = None;
+        assert_eq!(settings.layout(), small);
+        settings.clicked = None;
+        assert_eq!(settings.layout(), large);
     }
 
     #[test]

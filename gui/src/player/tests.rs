@@ -3010,6 +3010,23 @@ fn sizes_change_from_what_someone_sees(cx: &TestAppContext) {
     }
 }
 
+/// The player waits with the size that a click made possible. A key does not make it wait.
+#[gpui::test]
+fn sizes_change_from_what_someone_sees_after_a_click(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    for (keys, expected) in [("ctrl--", 200), ("ctrl-+", 300)] {
+        stage.update(|player, window, cx| {
+            player.settings.has_list = true;
+            player.perform(Act::Size(400), window, cx);
+        });
+        assert_eq!(size_of(&stage), 250);
+        stage.press(Pane::Main, Act::Show(Pane::List));
+        assert_eq!(size_of(&stage), 250);
+        stage.keys(keys);
+        assert_eq!(size_of(&stage), expected, "{keys}");
+    }
+}
+
 /// The player is in front again after a small screen, and there is place for its size now.
 fn come_back(stage: &mut Stage) {
     stage.cx.deactivate_window();
