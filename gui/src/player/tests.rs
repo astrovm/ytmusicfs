@@ -2927,10 +2927,13 @@ fn a_screen_can_change_below_the_player(cx: &TestAppContext) {
         player.settings.screen = Some(screen);
         player.settings.size = Some(400);
         player.fit(window);
-        player.move_ends = Task::ready(Ok(()));
         player.size
     });
-    stage.update(|player, _, _| player.move_ends = Task::ready(Ok(())));
+    // Nobody moves it or comes back to it.
+    stage.update(|player, _, _| {
+        player.move_ends = Task::ready(Ok(()));
+        player.wakes = Task::ready(Ok(()));
+    });
     stage.tick(3);
     assert_eq!(stage.read(|player| player.size), before);
     let id = stage
