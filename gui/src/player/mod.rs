@@ -238,6 +238,9 @@ pub struct Player {
     active: Pane,
     first_row: usize,
     held: Option<Held>,
+    /// Whether the desktop moves the player by its title. Nobody tells when that ends, but then the
+    /// pointer moves without a button.
+    is_dragged: bool,
     /// The control that was pressed last. It needs no tip until the pointer was elsewhere.
     pressed: Option<Key>,
     /// How far the wheel was turned since the last whole step.
@@ -355,6 +358,7 @@ impl Player {
             active: Pane::Main,
             first_row: 0,
             held: None,
+            is_dragged: false,
             pressed: None,
             wheel: 0.,
             open: None,
@@ -739,12 +743,27 @@ impl Player {
         entry.map(|entry| &entry.song)
     }
 
-    /// Does what a button, a menu or a key means.
+    /// Does what the pointer means. Someone can click there again at once, so the player gets the
+    /// place of its screen later. Only its size has to know that place.
+    fn click(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
+        if act == Act::Large {
+            self.perform(act, window, cx);
+        } else {
+            self.act(act, self.settings.size(), window, cx);
+        }
+    }
+
+    /// Does what a menu or a key means.
     pub fn perform(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
-        // The next song can have begun since the last tick.
-        self.follow();
         let seen = self.settings.size();
         self.learn_screen(window, cx);
+        self.act(act, seen, window, cx);
+    }
+
+    /// Does something for someone who has seen the player in this size.
+    fn act(&mut self, act: Act, seen: u16, window: &mut Window, cx: &mut Context<Self>) {
+        // The next song can have begun since the last tick.
+        self.follow();
         let mut before = self.settings.size();
         match act {
             Act::Previous => self.go(false),
@@ -967,7 +986,10 @@ impl Player {
             loop {
                 cx.background_executor().timer(PAUSE).await;
                 let is_done = this.update_in(cx, |this, window, cx| {
-                    let is_done = this.held.is_none() && this.menu.is_none() && this.open.is_none();
+                    let is_done = !this.is_dragged
+                        && this.held.is_none()
+                        && this.menu.is_none()
+                        && this.open.is_none();
                     if is_done {
                         this.settle(window, cx);
                         cx.notify();

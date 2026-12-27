@@ -3025,23 +3025,46 @@ fn wait(stage: &mut Stage) {
 /// The click that brings the player to the front is for what was there.
 #[gpui::test]
 fn the_first_click_goes_where_it_points(cx: &TestAppContext) {
-    let mut stage = Stage::new(&settings("a b c"), cx);
-    come_back(&mut stage);
-    stage.press(Pane::Main, Act::Shuffle);
-    assert!(stage.read(|player| player.settings.shuffles));
-    assert_eq!(size_of(&stage), 250);
-    // Also the second one of a slow double click.
+    let mut stage = Stage::new(&settings("tone mono x"), cx);
+    // Also the second one of a slow double click. Some desktops wait half a second for it.
+    let almost = Duration::from_millis(500);
     come_back(&mut stage);
     let row = stage.row(2);
-    let almost = PAUSE - Duration::from_millis(100);
     stage.cx.executor().advance_clock(almost);
     stage.click(Pane::List, row);
     stage.cx.executor().advance_clock(almost);
     stage.settle();
     assert_eq!(size_of(&stage), 175);
     stage.down(Pane::List, row, |event| event.click_count = 2);
+    stage.up();
     assert_eq!(stage.read(|player| player.list.current()), Some(2));
+    assert_eq!(size_of(&stage), 175);
+    wait(&mut stage);
     assert_eq!(size_of(&stage), 250);
+    // Someone can click fast on a button, and turn the wheel.
+    stage.update(|player, _, _| player.play(1));
+    come_back(&mut stage);
+    let next = stage.place(Pane::Main, &Control::Button(Act::Next));
+    for (count, row) in [(1, 1), (2, 2)] {
+        stage.down(Pane::Main, next, |event| event.click_count = count);
+        stage.up();
+        assert_eq!(stage.read(|player| player.list.current()), Some(row));
+        assert_eq!(size_of(&stage), 175);
+        stage.cx.executor().advance_clock(almost);
+    }
+    stage.wheel(Pane::Main, next, -1.);
+    assert_eq!(size_of(&stage), 175);
+    stage.up();
+    wait(&mut stage);
+    assert_eq!(size_of(&stage), 250);
+    // The size is about the place that there is now.
+    with_little_place(&mut stage, |settings| {
+        settings.size = Some(ORIGINAL);
+        settings.larger = 250;
+    });
+    stage.press(Pane::Main, Act::Large);
+    assert_eq!(size_of(&stage), 250);
+    assert_eq!(stage.words(), "Size: 250%");
     // Each press starts the wait again, also where nothing is held.
     come_back(&mut stage);
     let button = Control::Button(Act::Menu(Menu::Options));
@@ -3087,24 +3110,37 @@ fn the_player_waits_until_nobody_holds_it(cx: &TestAppContext) {
         wait(&mut stage);
         assert_eq!(size_of(&stage), 250, "{control:?}");
     }
-    // The desktop moves the window, and does not tell when it is done.
-    come_back(&mut stage);
-    let title = MouseDownEvent {
-        position: stage.at(Pane::Main, (100, 5)),
-        ..MouseDownEvent::default()
+    // The desktop moves the window, and does not tell when it is done. Later, the pointer moves
+    // without its button.
+    let move_on: fn(&mut Stage) = |stage| {
+        let position = stage.at(Pane::Main, (100, 20));
+        let modifiers = Modifiers::none();
+        stage.cx.simulate_mouse_move(position, None, modifiers);
+        stage.settle();
     };
-    stage.update(|player, window, cx| {
-        let press = AssertUnwindSafe(|| player.press(&title, window, cx));
-        // The desktop of the tests cannot do that.
-        assert!(catch_unwind(press).is_err());
-    });
-    for _ in 0..3 {
+    for end in [move_on, Stage::up] {
+        come_back(&mut stage);
+        let title = MouseDownEvent {
+            position: stage.at(Pane::Main, (100, 5)),
+            ..MouseDownEvent::default()
+        };
+        stage.update(|player, window, cx| {
+            let press = AssertUnwindSafe(|| player.press(&title, window, cx));
+            // The desktop of the tests cannot do that.
+            assert!(catch_unwind(press).is_err());
+            // A Mac says only now that the player is in front.
+            player.wake(window, cx);
+        });
+        stage.drag(Pane::Main, (100, 20));
+        for _ in 0..3 {
+            wait(&mut stage);
+        }
+        assert_eq!(size_of(&stage), 175);
+        end(&mut stage);
+        assert_eq!(size_of(&stage), 175);
         wait(&mut stage);
+        assert_eq!(size_of(&stage), 250);
     }
-    assert_eq!(size_of(&stage), 175);
-    stage.up();
-    wait(&mut stage);
-    assert_eq!(size_of(&stage), 250);
     // Menus and drawers are open for longer than that.
     let menu: fn(&mut Stage) = |stage| {
         stage.down(Pane::Main, (100, 5), |event| {

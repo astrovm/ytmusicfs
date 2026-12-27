@@ -7,7 +7,7 @@ use gpui::{
     AccessibleAction, App, Bounds, Context, Corners, CursorStyle, Entity, ExternalPaths,
     FocusHandle, Hsla, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Point, RenderImage, Rgba, Role, ScrollEvent, SharedString, Size,
-    Stateful, Task, Toggled, Window, canvas, div, point, prelude::*, px, size,
+    Stateful, Toggled, Window, canvas, div, point, prelude::*, px, size,
 };
 
 use super::controls::{
@@ -237,8 +237,7 @@ impl Player {
         match control {
             Control::Title if event.click_count == 2 => self.perform(Act::Shade(pane), window, cx),
             Control::Title => {
-                // Nobody tells how long that takes.
-                self.wakes = Task::ready(Ok(()));
+                self.is_dragged = true;
                 window.start_window_move();
             }
             Control::Button(Act::Menu(menu)) if old_menu != Some(menu) => {
@@ -253,7 +252,7 @@ impl Player {
                     // Songs that are already selected can be moved together.
                     held.has_moved = !self.press_row(row, event);
                     if event.click_count == 2 {
-                        self.perform(Act::PlaySelected, window, cx);
+                        self.click(Act::PlaySelected, window, cx);
                     } else {
                         self.held = Some(held);
                     }
@@ -374,13 +373,14 @@ impl Player {
     /// The button of the pointer goes up.
     fn release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.wake(window, cx);
+        self.is_dragged = false;
         let Some(held) = self.held.take() else {
             return;
         };
         self.open = None;
         self.stay_on_screen();
         match held.what.1 {
-            Control::Button(act) if held.is_inside => self.perform(act, window, cx),
+            Control::Button(act) if held.is_inside => self.click(act, window, cx),
             Control::Slider(slider) => {
                 self.message = None;
                 if slider == Slider::Position {
@@ -411,7 +411,7 @@ impl Player {
         match (pane, band) {
             (Pane::Equalizer, Some(band)) => self.adjust(Slider::Band(band), step),
             (Pane::List, _) => self.scroll_to(self.first_row as i64 - 3 * i64::from(step)),
-            _ => self.perform(Act::Louder(4 * step), window, cx),
+            _ => self.click(Act::Louder(4 * step), window, cx),
         }
         cx.notify();
     }
@@ -1322,7 +1322,10 @@ fn listen(entity: &Entity<Player>, window: &mut Window) {
     let player = entity.clone();
     window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
         if phase.capture() {
-            player.update(cx, |player, cx| player.drag(event.position, window, cx));
+            player.update(cx, |player, cx| {
+                player.is_dragged &= event.pressed_button.is_some();
+                player.drag(event.position, window, cx);
+            });
         }
     });
     let player = entity.clone();
