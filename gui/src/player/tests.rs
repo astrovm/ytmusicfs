@@ -2824,6 +2824,35 @@ fn the_player_fits_on_the_screen_that_it_comes_to(cx: &TestAppContext) {
     assert_eq!(screen, Some(size(px(1920.), px(1080.))));
 }
 
+/// A screen can also be only shorter or only narrower than the last one.
+#[gpui::test]
+fn the_player_fits_on_a_screen_with_another_shape(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    let shapes: [(_, fn(&mut Settings)); 2] = [
+        (size(px(1920.), px(3000.)), |settings| settings.rows = 50),
+        (size(px(5000.), px(1080.)), |settings| {
+            settings.rows = 0;
+            settings.has_milkdrop = true;
+            settings.panel = Some((60, 0));
+        }),
+    ];
+    for (screen, change) in shapes {
+        let before = stage.update(|player, window, _| {
+            player.settings.screen = Some(screen);
+            change(&mut player.settings);
+            player.fit(window);
+            player.size
+        });
+        // The desktop makes it so large, and then smaller again.
+        stage.settle();
+        let now = stage.cx.update(|window, _| window.viewport_size());
+        let is_short = screen.height > screen.width;
+        assert_eq!(now.height < before.height, is_short, "{before:?} {now:?}");
+        assert_eq!(now.width < before.width, !is_short, "{before:?} {now:?}");
+        assert!(now.width <= px(1920.) && now.height <= px(1080.));
+    }
+}
+
 /// A screen with a bar at the top, which no window covers.
 #[derive(Debug)]
 struct Screen(Bounds<Pixels>);
