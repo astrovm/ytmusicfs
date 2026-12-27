@@ -96,6 +96,8 @@ pub struct Handle {
     replacement: Mutex<Option<String>>,
     estimated_size: u64,
     version: Mutex<Version>,
+    /// The size that a Mac knows. It reads only as far as that.
+    told: Mutex<Option<u64>>,
     /// What has to change on this computer before the track can be read.
     problem: OnceLock<String>,
     /// When its folder was fetched.
@@ -124,6 +126,7 @@ impl Handle {
             replacement: Mutex::default(),
             estimated_size,
             version: Mutex::default(),
+            told: Mutex::default(),
             problem: OnceLock::new(),
             time,
             opened: Instant::now(),
@@ -151,10 +154,8 @@ impl Handle {
     /// Notes what this handle reads. The first format and the first size stay.
     fn remember(&self, format: &str, size: Option<u64>) {
         let mut version = lock(&self.version);
-        let own = version.format.get_or_insert_with(|| format.to_owned());
-        if own == format {
-            version.size = version.size.or(size);
-        }
+        version.format.get_or_insert_with(|| format.to_owned());
+        version.size = version.size.or(size);
     }
 
     fn id(&self) -> String {
@@ -168,11 +169,12 @@ impl Handle {
 
     /// Forgets what this handle has read, because it is not the track anymore. Someone else can
     /// begin with the file that YouTube has now.
-    fn outdate(&self, state: &mut State) {
+    fn outdate(&self, state: &mut State, error: Errno) -> Errno {
         *lock(&self.version) = Version::default();
         state.is_outdated = true;
         state.buffers.clear();
         state.downloading = false;
+        error
     }
 }
 
@@ -244,14 +246,22 @@ impl Reader {
         size.or_else(|| self.audio.size(&handle.id(), format.as_deref()))
     }
 
-    /// Notes the size that someone gets now. After that, the handle only reads the file that has
-    /// this size.
-    pub fn hold_size(&self, handle: &Handle) {
-        let format = handle.version().format;
-        let size = self.audio.sized(&handle.id(), format.as_deref());
-        if let Some((format, bytes)) = size.and_then(|size| Some((size.format?, size.bytes))) {
-            handle.remember(&format, Some(bytes));
+    /// Notes that a Mac gets the size of an open track now, if someone knows it.
+    pub fn tell_size(&self, handle: &Handle) {
+        *lock(&handle.told) = self.known_size(handle);
+    }
+
+    /// Refuses to read a track that has another size than a Mac was told, for example because it
+    /// is there in another format since then. Its end would be cut off without an error. This
+    /// works again as soon as someone asks for the size, and every program does that first.
+    fn check_size(&self, handle: &Handle, data: Vec<u8>) -> Result<Vec<u8>, Errno> {
+        let told = *lock(&handle.told);
+        let is_other = |told| self.known_size(handle).is_some_and(|size| size != told);
+        if told.is_some_and(is_other) {
+            warn!("{} has another size now", handle.path);
+            return Err(Errno::EIO);
         }
+        Ok(data)
     }
 
     /// Finds out the size of an open track. When nobody can, the handle does not read for some
@@ -284,7 +294,7 @@ impl Reader {
         let mut state = handle.state.try_lock().ok()?;
         let result = self.read_local(handle, &mut state, offset, size)?;
         state.record(offset, size);
-        Some(result)
+        Some(result.and_then(|data| self.check_size(handle, data)))
     }
 
     pub fn read(&self, handle: &Handle, offset: u64, size: usize) -> Result<Vec<u8>, Errno> {
@@ -292,6 +302,7 @@ impl Reader {
         state.record(offset, size);
         self.read_local(handle, &mut state, offset, size)
             .unwrap_or_else(|| self.read_remote(handle, &mut state, offset, size))
+            .and_then(|data| self.check_size(handle, data))
     }
 
     fn read_local(
@@ -387,10 +398,6 @@ impl Reader {
         let error = found.as_ref().err().copied();
         state.failure = error.map(|error| (error, Instant::now() + FAILURE));
         state.stream = found.as_ref().ok().cloned();
-        if error.is_some() && self.audio.is_complete(&handle.id()) {
-            // It is on disk in another format. Someone else can begin with that.
-            handle.outdate(state);
-        }
         found
     }
 
@@ -417,8 +424,7 @@ impl Reader {
             info!("Playing {new} instead of {id} for {path}");
             *lock(&handle.replacement) = Some(new.clone());
             if ours.is_some() {
-                handle.outdate(state);
-                return Err(Errno::ENOENT);
+                return Err(handle.outdate(state, Errno::ENOENT));
             }
             id = new;
             stream = self.streams.get(&id);
@@ -434,8 +440,7 @@ impl Reader {
         self.audio.keep_format(&id, new);
         if let Some(old) = ours.filter(|old| old != new) {
             warn!("{path} is cached in format {old} and streams in {new}; starting over");
-            handle.outdate(state);
-            return Err(Errno::EIO);
+            return Err(handle.outdate(state, Errno::EIO));
         }
         handle.remember(new, None);
         Ok(stream)
@@ -1154,28 +1159,26 @@ mod tests {
 
     /// A Mac reads only as far as the size it knows.
     #[test]
-    fn someone_who_has_a_size_gets_the_file_with_that_size() {
+    fn a_track_with_another_size_than_the_told_one_is_not_read() {
         let setup = setup();
         let data = audio(5000, 1);
         setup.youtube.set_track("a", "140", &data);
-        let [held, other] = [(); 2].map(|()| setup.open());
-        // There is nothing to hold yet.
-        setup.reader.hold_size(&held);
-        assert_eq!(setup.reader.size(&held), 100 * MIB);
-        // From an earlier day.
+        let handle = setup.open();
+        // Nobody knows it yet.
+        setup.reader.tell_size(&handle);
+        assert_eq!(*lock(&handle.told), None);
+        // From an earlier day. YouTube has another format now.
         setup.reader.audio.set_size("a", "141", 9000);
-        setup.reader.hold_size(&held);
-        assert!(setup.reader.read(&other, 0, 3).unwrap() == data[..3]);
-        assert_eq!(setup.reader.size(&other), 5000);
-        assert_eq!(setup.reader.size(&held), 9000);
-        assert_eq!(setup.reader.read(&held, 0, 3), Err(Errno::EIO));
-        assert_eq!(setup.reader.size(&held), 5000);
-        age_failure(&held, FAILURE);
-        assert!(setup.reader.read(&held, 0, 3).unwrap() == data[..3]);
-        // What someone reads already stays.
-        setup.reader.audio.set_size("a", "141", 9000);
-        setup.reader.hold_size(&held);
-        assert_eq!(setup.reader.size(&held), 5000);
+        setup.reader.tell_size(&handle);
+        let read = |offset| setup.reader.read(&handle, offset, 3);
+        assert_eq!(read(0), Err(Errno::EIO));
+        assert_eq!(read(6000), Err(Errno::EIO));
+        assert_eq!(setup.reader.try_read(&handle, 0, 3), Some(Err(Errno::EIO)));
+        // The next question is enough.
+        assert_eq!(setup.reader.size(&handle), 5000);
+        setup.reader.tell_size(&handle);
+        assert!(read(0).unwrap() == data[..3]);
+        assert_eq!(read(6000), Ok(Vec::new()));
     }
 
     #[test]
@@ -1184,29 +1187,18 @@ mod tests {
         let data = audio(5000, 1);
         setup.youtube.set_ytdlp("a", &["ERROR: no".into()]);
         setup.reader.audio.set_size("a", "141", 9000);
-        let [held, other] = [(); 2].map(|()| setup.open());
-        setup.reader.hold_size(&held);
+        let [mac, linux] = [(); 2].map(|()| setup.open());
+        setup.reader.tell_size(&mac);
         // Another process has downloaded it.
         let folder = setup.folder.path().join("audio");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("a.m4a"), &data).unwrap();
         std::fs::write(folder.join("a.status"), "complete:140").unwrap();
-        assert_eq!(setup.reader.read(&held, 0, 3), Err(Errno::EIO));
-        assert_eq!(setup.reader.size(&held), 5000);
-        assert!(setup.reader.read(&other, 0, 9000).unwrap() == data);
-        age_failure(&held, FAILURE);
-        assert_eq!(setup.reader.read(&held, 3, 3), Err(Errno::EIO));
-        assert!(setup.reader.read(&held, 0, 9000).unwrap() == data);
-    }
-
-    #[test]
-    fn a_size_of_another_format_is_not_noted() {
-        let handle = Handle::new(PATH, "a", 1, UNIX_EPOCH);
-        handle.remember("140", None);
-        handle.remember("141", Some(9000));
-        assert_eq!(handle.version().size, None);
-        handle.remember("140", Some(5000));
-        assert_eq!(handle.version().size, Some(5000));
+        assert_eq!(setup.reader.read(&mac, 0, 3), Err(Errno::EIO));
+        assert!(setup.reader.read(&linux, 0, 9000).unwrap() == data);
+        setup.reader.tell_size(&mac);
+        assert!(setup.reader.read(&mac, 0, 9000).unwrap() == data);
+        assert!(setup.youtube.calls().is_empty());
     }
 
     #[test]

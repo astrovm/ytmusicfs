@@ -171,11 +171,9 @@ impl Shared {
         self.platform == Platform::Mac && handle.is_none() && !self.core.knows_size(&open.file)
     }
 
-    /// A Mac reads a song only as far as the size it gets here, so it must not get a longer one
-    /// after that.
     fn open_attributes(&self, open: &Open) -> Attributes {
         if self.platform == Platform::Mac {
-            self.core.hold_size(&open.file);
+            self.core.tell_size(&open.file);
         }
         self.core.open_attributes(&open.file)
     }
@@ -618,8 +616,8 @@ mod tests {
     }
 
     #[test]
-    fn a_mac_reads_the_file_whose_size_it_was_told() {
-        for (platform, expected) in [(Platform::Mac, 2_000_000), (Platform::Linux, 3_000_000)] {
+    fn a_mac_only_reads_a_song_with_the_size_it_was_told() {
+        for platform in [Platform::Mac, Platform::Linux] {
             let setup = setup(quick());
             let shared = Fuse::new(Arc::clone(&setup.core), platform).shared;
             let open = || Open {
@@ -630,7 +628,8 @@ mod tests {
                     .unwrap()
                     .0,
             };
-            setup.youtube.set_track("a1", "140", &audio(2_000_000, 1));
+            let old = audio(2_000_000, 1);
+            setup.youtube.set_track("a1", "140", &old);
             setup.core.learn_size(&open().file);
             let song = open();
             assert_eq!(shared.open_attributes(&song).size, 2_000_000);
@@ -640,9 +639,13 @@ mod tests {
             let expired = Answer::Error(403, String::new());
             let answers = vec![expired, Answer::Audio(data)];
             setup.youtube.set_answers("/audio/a1", answers);
-            let read = || setup.core.read(&open().file, 1_000_000, 9);
-            assert!(read().is_err() && read().is_ok());
-            assert_eq!(shared.open_attributes(&song).size, expected);
+            let other = || setup.core.read(&open().file, 1_000_000, 9);
+            assert!(other().is_err() && other().is_ok());
+
+            let read = || setup.core.read(&song.file, 0, 9);
+            assert_eq!(read().is_err(), platform == Platform::Mac);
+            assert_eq!(shared.open_attributes(&song).size, 3_000_000);
+            assert!(read().is_ok());
         }
     }
 

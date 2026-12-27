@@ -89,10 +89,10 @@ struct Download {
 
 /// How large a track is in one format.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Size {
-    pub bytes: u64,
+struct Size {
+    bytes: u64,
     /// Earlier versions did not save it.
-    pub format: Option<String>,
+    format: Option<String>,
 }
 
 impl Size {
@@ -235,14 +235,9 @@ impl AudioCache {
     /// The exact size of a track, once YouTube has told us. Without a format, it is the one in
     /// which someone streamed it last.
     pub fn size(&self, id: &str, format: Option<&str>) -> Option<u64> {
-        self.sized(id, format).map(|size| size.bytes)
-    }
-
-    /// Like [`Self::size`], with the format that has it.
-    pub fn sized(&self, id: &str, format: Option<&str>) -> Option<Size> {
         let state = lock(&self.state);
         let size = state.sizes.get(id).filter(|size| size.fits(format));
-        size.cloned()
+        size.map(|size| size.bytes)
     }
 
     pub fn set_size(&self, id: &str, format: &str, bytes: u64) {

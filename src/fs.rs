@@ -523,10 +523,10 @@ impl Core {
         }
     }
 
-    /// Lets whoever gets the size of an open file now only read the file that has this size.
-    pub fn hold_size(&self, file: &OpenFile) {
+    /// Notes that a Mac gets the size of an open file now.
+    pub fn tell_size(&self, file: &OpenFile) {
         if let OpenFile::Track(handle) = file {
-            self.reader.hold_size(handle);
+            self.reader.tell_size(handle);
         }
     }
 
