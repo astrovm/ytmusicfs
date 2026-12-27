@@ -577,7 +577,7 @@ impl Harness {
             assert_eq!(status, 0);
             body
         };
-        let out = create_session_args(clientid, sequence, [0, 1 << 20, 1 << 20, 1 << 16, 32, 64]);
+        let out = create_session_args(clientid, sequence, [0, 1 << 20, 1 << 20, 1 << 16, 32, 256]);
         let body = sessionless(self, &[(OP_CREATE_SESSION, out.clone())]);
         let mut reader = Reader::new(&body);
         let session: [u8; 16] = reader.fixed(16).unwrap().try_into().unwrap();
@@ -585,9 +585,9 @@ impl Harness {
         // Not persistent; the backchannel taken
         assert_eq!(reader.u32(), Ok(2));
         // The fore channel: no padding, the sizes asked for, no more operations than 128 and
-        // slots than 32
+        // slots than 128
         let fore: Vec<u32> = (0..6).map(|_| reader.u32().unwrap()).collect();
-        assert_eq!(fore, [0, 1 << 20, 1 << 20, 1 << 16, 32, 32]);
+        assert_eq!(fore, [0, 1 << 20, 1 << 20, 1 << 16, 32, 128]);
         // A retransmitted CREATE_SESSION gets the same reply
         let again = sessionless(self, &[(OP_CREATE_SESSION, out)]);
         assert_eq!(again, body);
@@ -1267,7 +1267,7 @@ fn compound_errors() {
         10052
     );
     let mut slot = sequence_args(&session, 1, false);
-    slot[20..24].copy_from_slice(&99u32.to_be_bytes());
+    slot[20..24].copy_from_slice(&999u32.to_be_bytes());
     let ops = [(OP_SEQUENCE, slot)];
     assert_eq!(
         compound_result(&ops, &harness.compound_raw(1, &ops)).0,
@@ -3320,11 +3320,11 @@ fn getattr_on(session: &[u8; 16], slot: u32, sequence: u32) -> Ops {
 }
 
 /// Through the RPC server, with the slots as the macOS client takes them, lowest free first: a
-/// write on slot 0 that the filesystem holds, and 15 more of the file on slots 1 to 15 that wait
-/// for its lock, take every thread. Calls on slots 16 to 31, given up on for others, wait for
-/// one, then the client gives up on the 16 too. The calls given up on while queued are dropped,
-/// which leaves room to read the next requests, which tell the 16: those waiting for the lock
-/// fail, and the next requests are answered while the filesystem still holds the write
+/// write on slot 0 that the filesystem holds, and more of the file on the next slots that wait for
+/// its lock, take every thread. Calls on as many slots again, given up on for others, wait for
+/// one, then the client gives up on the first ones too. The calls given up on while queued are
+/// dropped, which leaves room to read the next requests, which tell those: the ones waiting for
+/// the lock fail, and the next requests are answered while the filesystem still holds the write
 #[test]
 fn calls_given_up_on_while_they_wait_for_a_thread_leave_room() {
     let mut harness = start(false);
@@ -3358,7 +3358,7 @@ fn calls_given_up_on_while_they_wait_for_a_thread_leave_room() {
     wait_until("the others wait for the file's lock", || {
         harness.fuse.lock_waiters() == rpc::WORKERS - 1
     });
-    // Calls on slots 16 to 31 then wait for a thread, and their processes are interrupted: each
+    // Calls on as many slots again then wait for a thread, and their processes are interrupted: each
     // is given up on for the slot's next, which takes its place in the queue
     let (mut wanted, mut given_up) = (Vec::new(), Vec::new());
     for n in [1, 2] {

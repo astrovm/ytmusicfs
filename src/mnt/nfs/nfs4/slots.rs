@@ -33,7 +33,7 @@ use super::session::Session;
 /// Requests out of order, or not placed, are not replaced, though, and a second session on the
 /// connection has slots of its own: with these the queue may fill, but the macOS client sends
 /// none of them on a mount
-pub(super) const MAX_SLOTS: u32 = 32;
+pub(super) const MAX_SLOTS: u32 = 128;
 const _: () = assert!(MAX_SLOTS as usize > WORKERS && MAX_SLOTS as usize <= QUEUE_DEPTH);
 /// Replies cached even when the client did not ask, as they are small
 const SMALL_REPLY: usize = 4096;

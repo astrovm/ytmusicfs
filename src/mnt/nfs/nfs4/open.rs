@@ -441,13 +441,13 @@ impl Nfs4 {
 
     /// The handle last opened of the open that this COMPOUND has made or ended, if it is one of
     /// `node`
-    pub(super) fn passing_handle(&self, node: u64, context: &Context) -> Option<OpenFile> {
-        let file = |open: &Open| (open.node == node).then(|| open.last_handle().file);
-        if let Some(closed) = context.closed.iter().find_map(file) {
+    pub(super) fn passing_handle(&self, node: u64, context: &Context) -> Option<Arc<Handle>> {
+        let handle = |open: &Open| (open.node == node).then(|| open.last_handle().clone());
+        if let Some(closed) = context.closed.iter().find_map(handle) {
             return Some(closed);
         }
         let id = context.stateid?;
-        self.state.lock().opens.get(&id).and_then(file)
+        self.state.lock().opens.get(&id).and_then(handle)
     }
 
     /// The handle to read, or with `write` to write, through of the open that a stateid names,

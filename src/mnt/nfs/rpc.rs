@@ -70,8 +70,9 @@ const AUTH_SYS: u32 = 1;
 const LAST_FRAGMENT: u32 = 1 << 31;
 /// The largest record taken: a call carrying 1 MiB of data, with room for its headers
 pub(crate) const MAX_RECORD: usize = 1024 * 1024 + 64 * 1024;
-/// Threads answering a connection's calls that may block
-pub(crate) const WORKERS: usize = 16;
+/// Threads answering a connection's calls that may block. A filesystem that fetches files from
+/// the network can keep many of them waiting, while others want to list its folders
+pub(crate) const WORKERS: usize = 64;
 /// Calls that may block read from a connection, beyond those being answered, before reading
 /// waits for them to be answered, those that a call read since replaces aside: see
 /// `Program::arrived`. A client with more outstanding has the calls it sends next wait to be
