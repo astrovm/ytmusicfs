@@ -907,6 +907,7 @@ pub mod tests {
     use crate::store::tests::{DAY, age};
     use crate::tools;
     use fake_youtube::{Answer, YouTube, audio, eventually, search};
+    use std::sync::mpsc::channel;
     use tempfile::TempDir;
 
     const LONG: Duration = Duration::from_secs(20);
@@ -1445,12 +1446,17 @@ pub mod tests {
     fn stopping_does_not_wait_forever() {
         let mut timing = quick();
         timing.shutdown = Duration::ZERO;
-        timing.refresh_delay = NEVER;
         let setup = setup(timing);
-        setup.core.start(false);
-        let start = Instant::now();
-        setup.core.stop();
-        assert!(start.elapsed() < LONG);
+        let (started, start) = channel();
+        let (_end, ended) = channel::<()>();
+        setup.core.tasks.spawn(Pool::Download, move || {
+            started.send(()).unwrap();
+            let _ended = ended.recv();
+        });
+        start.recv().unwrap();
+        let lines = logged(|| setup.core.stop());
+        let late = "Some background work did not end in time";
+        assert_eq!(lines, ["Shutting down", late]);
     }
 
     #[test]
