@@ -90,6 +90,13 @@ pub struct Settings {
     pub larger: u16,
     /// How large the screen is, as far as the player knew it the last time.
     pub screen: Option<Size<Pixels>>,
+    /// Less place than that, until someone uses the player on this screen.
+    #[serde(skip)]
+    pub place: Option<Size<Pixels>>,
+    /// The player does not get larger than this size by itself. A shorter playlist makes place for
+    /// that, but nothing must jump under the pointer.
+    #[serde(skip)]
+    pub most: Option<u16>,
     /// Whether it stays above other windows. On Linux, only the desktop knows that.
     pub is_above: bool,
     pub has_equalizer: bool,
@@ -140,6 +147,8 @@ impl Default for Settings {
             size: None,
             larger: USUAL,
             screen: None,
+            place: None,
+            most: None,
             is_above: false,
             has_equalizer: true,
             has_list: true,
@@ -173,6 +182,15 @@ impl Default for Settings {
 #[serde(default)]
 struct Old {
     is_double: Option<bool>,
+}
+
+/// What someone chose about how large everything is.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Wish {
+    size: Option<u16>,
+    most: Option<u16>,
+    list: Steps,
+    panel: Option<Steps>,
 }
 
 impl Settings {
@@ -210,7 +228,33 @@ impl Settings {
     /// How large everything is now.
     #[must_use]
     pub fn layout(&self) -> Layout {
-        Layout::new(self, self.size.unwrap_or(USUAL))
+        let size = self.size.unwrap_or(USUAL);
+        Layout::new(self, self.most.map_or(size, |most| size.min(most)))
+    }
+
+    /// The player has all of this screen again, if someone knows how large it is.
+    pub fn use_screen(&mut self, screen: Option<Size<Pixels>>) {
+        if let Some(screen) = screen.filter(|screen| self.screen != Some(*screen)) {
+            (self.screen, self.most) = (Some(screen), None);
+        }
+        self.place = None;
+    }
+
+    /// What someone chose about how large everything is.
+    #[must_use]
+    pub const fn wish(&self) -> Wish {
+        Wish {
+            size: self.size,
+            most: self.most,
+            list: (self.columns, self.rows),
+            panel: self.panel,
+        }
+    }
+
+    pub const fn set_wish(&mut self, wish: Wish) {
+        (self.size, self.most) = (wish.size, wish.most);
+        (self.columns, self.rows) = wish.list;
+        self.panel = wish.panel;
     }
 
     /// The size in percent. It is smaller than the chosen one while that does not fit.
@@ -233,17 +277,26 @@ impl Settings {
     /// Gives the playlist or MilkDrop this many steps more than the smallest size, or as many as
     /// the screen has place for. Everything else keeps its size, even if there is place for more.
     pub fn stretch(&mut self, pane: Pane, (columns, rows): Steps) {
-        let wishes = (self.size, self.columns, self.rows, self.panel);
+        let wish = self.wish();
+        let chosen = match pane {
+            Pane::Milkdrop => controls::panel(self, wish.list),
+            _ => wish.list,
+        };
         let (before, size) = (controls::steps(pane, self), self.size());
         let columns = columns.clamp(0, MOST_COLUMNS);
         let columns = self.last_fitting(size, pane, (before.0, columns), |to| (to, before.1));
         let rows = rows.clamp(0, MOST_ROWS);
         let rows = self.last_fitting(size, pane, (before.1, rows), |to| (columns, to));
         if (columns, rows) == before {
-            // It can be smaller than what someone chose.
-            (self.size, self.columns, self.rows, self.panel) = wishes;
-        } else if self.size() != size {
-            self.size = Some(size);
+            self.set_wish(wish);
+            return;
+        }
+        // It can be smaller than what someone chose, and only one direction has changed.
+        let keep = |new, before, chosen| if new == before { chosen } else { new };
+        let columns = keep(columns, before.0, chosen.0);
+        self.set_steps(pane, (columns, keep(rows, before.1, chosen.1)));
+        if self.size() != size {
+            self.most = Some(size);
         }
     }
 
@@ -277,7 +330,7 @@ impl Settings {
 
     /// Chooses a size. The player has it as long as there is place for it.
     pub fn set_size(&mut self, size: u16) {
-        self.size = Some(size);
+        (self.size, self.most) = (Some(size), None);
         if size > ORIGINAL {
             self.larger = size;
         }
@@ -486,12 +539,87 @@ mod tests {
         settings.has_equalizer = true;
         // Nothing jumps under the pointer when there is place for a larger size.
         settings.stretch(Pane::List, (8, 0));
-        assert_eq!((settings.size, settings.size()), (Some(250), 250));
+        assert_eq!((settings.size, settings.size()), (Some(300), 250));
+        settings.use_screen(settings.screen);
+        assert_eq!(settings.size(), 250);
+        settings.set_size(300);
+        assert_eq!(settings.size(), 300);
         // A size that nobody chose stays like that.
         let mut settings = on_screen(1366., 768.);
         let size = settings.size();
         settings.stretch(Pane::List, (1, 2));
         assert_eq!((settings.size, settings.size()), (None, size));
+    }
+
+    /// Only what someone changes is theirs, and the rest waits for a larger screen.
+    #[test]
+    fn one_direction_does_not_change_the_other() {
+        let mut settings = on_screen(1366., 768.);
+        let large = on_screen(2560., 1440.).screen;
+        settings.show_milkdrop();
+        settings.panel = Some((20, 10));
+        let shown = settings.layout().panel;
+        assert_eq!((shown.0 < 20, shown.1), (true, 10));
+        settings.stretch(Pane::Milkdrop, (shown.0, 9));
+        assert_eq!(settings.panel, Some((20, 9)));
+        settings.stretch(Pane::Milkdrop, (shown.0 - 1, 9));
+        assert_eq!(settings.panel, Some((shown.0 - 1, 9)));
+        // Nobody chose this one, which is as high as the others.
+        settings.panel = None;
+        let shown = settings.layout().panel;
+        settings.stretch(Pane::Milkdrop, (1, shown.1));
+        assert_eq!(settings.panel, Some((1, shown.1)));
+
+        let mut settings = on_screen(1366., 768.);
+        settings.rows = 40;
+        let shown = settings.layout().list;
+        assert!(shown.1 < 40);
+        settings.stretch(Pane::List, (1, shown.1));
+        assert_eq!((settings.columns, settings.rows), (1, 40));
+        settings.stretch(Pane::List, (1, shown.1 - 1));
+        assert_eq!((settings.columns, settings.rows), (1, shown.1 - 1));
+        settings.columns = 40;
+        let shown = settings.layout().list;
+        settings.use_screen(large);
+        assert!(settings.layout().list.0 >= shown.0);
+        assert_eq!(settings.columns, 40);
+    }
+
+    /// Another screen has the usual size again.
+    #[test]
+    fn a_shorter_playlist_chooses_no_size() {
+        for (rows, size) in [(10, 100), (6, 125)] {
+            let mut settings = on_screen(1366., 768.);
+            settings.rows = rows;
+            assert_eq!(settings.size(), size);
+            for less in 1..=rows {
+                settings.stretch(Pane::List, (0, rows - less));
+                assert_eq!((settings.size, settings.size()), (None, size));
+            }
+            settings.use_screen(None);
+            settings.use_screen(settings.screen);
+            assert_eq!(settings.size(), size);
+            settings.use_screen(on_screen(2560., 1440.).screen);
+            assert_eq!((settings.size, settings.size()), (None, 200));
+        }
+    }
+
+    /// Two screens could send it back and forth.
+    #[test]
+    fn less_place_is_less_in_both_directions() {
+        let mut settings = on_screen(1366., 768.);
+        settings.show_milkdrop();
+        (settings.panel, settings.rows) = (Some((19, 13)), 6);
+        let before = controls::whole(&settings);
+        settings.screen = on_screen(1280., 800.).screen;
+        let after = controls::whole(&settings);
+        assert!(after.width < before.width && after.height > before.height);
+        settings.place = Some(gpui::size(px(1280.), before.height));
+        let after = controls::whole(&settings);
+        assert!(after.width < before.width && after.height <= before.height);
+        settings.use_screen(None);
+        assert_eq!(settings.place, None);
+        assert!(controls::whole(&settings).height > before.height);
     }
 
     #[test]

@@ -38,7 +38,7 @@ use crate::window::open_finder;
 use controls::{Act, Control, Key, Menu, PANES, Page, Pane, is_shown};
 use list::List;
 use menu::{Found, Known};
-use settings::{ORIGINAL, Picture, Settings};
+use settings::{ORIGINAL, Picture, Settings, USUAL};
 use view::{Held, Shown};
 
 /// How often moving pictures change.
@@ -53,6 +53,8 @@ const MESSAGE: u32 = 120;
 const SAVE: u32 = 150;
 /// After this many seconds, a song is probably played to its end.
 const SETTLED: f64 = 2.;
+/// How long after a window has moved nothing else happens to it.
+const MOVE: Duration = Duration::from_millis(300);
 /// After this many songs in a row that do not play, it is not the fault of the songs.
 const MOST_FAILURES: usize = 5;
 
@@ -258,6 +260,8 @@ pub struct Player {
     /// MilkDrop, as long as someone sees it here or in its own window.
     film: Option<Entity<Film>>,
     seen: Seen,
+    /// Waits until the desktop has moved the player to another screen.
+    move_ends: Task<anyhow::Result<()>>,
     _ticks: Task<anyhow::Result<()>>,
 }
 
@@ -285,8 +289,7 @@ impl Player {
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 // It can be on another screen now.
-                this.learn_screen(window, cx);
-                this.fit(window);
+                this.settle(window, cx);
             } else {
                 desktop::follow();
                 Self::leave(window.window_handle(), cx);
@@ -299,7 +302,7 @@ impl Player {
             std::future::ready(())
         })
         .detach();
-        cx.observe_window_display(window, Self::notice_screen)
+        cx.observe_window_display(window, |this, window, cx| this.notice_screen(window, cx))
             .detach();
         cx.observe_window_bounds(window, |this, window, cx| {
             // It can have another scale now.
@@ -361,6 +364,7 @@ impl Player {
             visual: None,
             film: None,
             seen: Seen::default(),
+            move_ends: Task::ready(Ok(())),
             _ticks: ticks,
         };
         this.set_volume();
@@ -936,21 +940,34 @@ impl Player {
     /// Finds out how large the player can be.
     fn learn_screen(&mut self, window: &Window, cx: &App) {
         let screen = screen_of(window, cx).map(|screen| screen.size);
-        self.settings.screen = screen.or(self.settings.screen);
+        self.settings.use_screen(screen);
     }
 
-    /// Makes the player smaller when its screen is smaller now. It gets larger when someone uses
-    /// it again. At once, it could reach the screen from before, and go back and forth.
-    fn notice_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let before = self.settings.screen;
+    /// Someone uses the player, so it can have all the place of its screen.
+    fn settle(&mut self, window: &mut Window, cx: &App) {
         self.learn_screen(window, cx);
-        let (now, whole) = (self.size, controls::whole(&self.settings));
-        if whole.width < now.width || whole.height < now.height {
-            self.fit(window);
-            cx.notify();
-        } else if whole != now {
-            self.settings.screen = before;
-        }
+        self.fit(window);
+    }
+
+    /// Makes the player smaller when it is too large for its screen. It gets larger again when
+    /// someone uses it. At once, it could reach the screen from before, and go back and forth.
+    fn notice_screen(&mut self, window: &Window, cx: &Context<Self>) {
+        self.move_ends = cx.spawn_in(window, async move |this, cx| {
+            // Wayland tells which screen it is before it tells the scale of that one.
+            cx.background_executor().timer(MOVE).await;
+            this.update_in(cx, |this, window, cx| {
+                let screen = screen_of(window, cx).map(|screen| screen.size);
+                let now = this.size;
+                if let Some(place) = screen.map(|screen| screen.min(&now))
+                    && place != now
+                {
+                    this.settings.use_screen(screen);
+                    this.settings.place = Some(place);
+                    this.fit(window);
+                    cx.notify();
+                }
+            })
+        });
     }
 
     /// Changes the size of all windows. They stay on the screen.
@@ -959,7 +976,9 @@ impl Player {
         let wanted = match act {
             Act::Size(size) => *size,
             // The chosen one can be larger still, and comes when there is place for it.
-            Act::Grow(true) => settings.next_size(true).max(settings.size.unwrap_or(0)),
+            Act::Grow(true) => settings.next_size(true).max(settings.size.unwrap_or(USUAL)),
+            // Nobody sees it when the smallest one is not the chosen one.
+            Act::Grow(false) if settings.size() == ORIGINAL => return self.say_size(0),
             Act::Grow(false) => settings.next_size(false),
             _ if settings.size() > ORIGINAL => ORIGINAL,
             _ => settings.larger,
@@ -1256,10 +1275,7 @@ impl Player {
     /// Moves MilkDrop from the player to a window. When that is only there to fill the screen, the
     /// player shows it again after that.
     fn show_visual(&mut self, is_for_whole: bool, window: &Window, cx: &mut Context<Self>) {
-        let main = window.window_handle().downcast::<Self>();
-        let Some(main) = main.filter(|_| !self.settings.is_out) else {
-            return;
-        };
+        let main = WindowHandle::<Self>::new(window.window_handle().window_id());
         self.settings.is_out = true;
         self.settings.has_milkdrop &= is_for_whole;
         let (film, player) = (self.film(cx), cx.entity());
@@ -1394,9 +1410,12 @@ impl Player {
         if menu == Menu::Skins {
             self.look_for_skins();
         }
-        self.learn_screen(window, cx);
+        // It has the sizes for this screen. The player itself waits until someone chooses one.
+        let mut settings = self.settings.clone();
+        settings.use_screen(screen_of(window, cx).map(|screen| screen.size));
         let known = Known {
             parent: trail.last().copied(),
+            settings: &settings,
             ..self.known(cx)
         };
         let menu = menu::Open {

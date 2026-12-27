@@ -15,7 +15,7 @@ use super::controls::{
 };
 use super::draw::{self, Scene, WORDS};
 use super::list::{Choice, Order};
-use super::settings::ORIGINAL;
+use super::settings::{ORIGINAL, Wish};
 use super::{BLINK, Player};
 use crate::desktop;
 use crate::skin::can_write;
@@ -49,6 +49,8 @@ pub struct Held {
     /// Where the pointer was at the start, and the size of the playlist or the row.
     start: (i32, i32),
     before: (i32, i32),
+    /// How large everything should be at the start.
+    wish: Wish,
     has_moved: bool,
 }
 
@@ -223,6 +225,7 @@ impl Player {
             value: 0.,
             start: spot,
             before: controls::steps(pane, &self.settings),
+            wish: self.settings.wish(),
             has_moved: false,
         };
         match control {
@@ -258,7 +261,14 @@ impl Player {
                 held.before.0 = self.letter;
                 self.held = Some(held);
             }
-            Control::Button(_) | Control::Resize => {
+            Control::Resize => {
+                self.settle(window, cx);
+                held.start = self.pixel(pane, event.position);
+                held.before = controls::steps(pane, &self.settings);
+                held.wish = self.settings.wish();
+                self.held = Some(held);
+            }
+            Control::Button(_) => {
                 // The buttons that opened from another one stay until the end.
                 self.open = drawer.filter(|_| is_in_drawer);
                 self.held = Some(held);
@@ -328,6 +338,8 @@ impl Player {
                     steps(spot.0 - start.0, controls::STEP.0),
                     steps(spot.1 - start.1, controls::STEP.1),
                 );
+                // All on the way does not count.
+                self.settings.set_wish(held.wish);
                 self.stretch(held.what.0, (before.0 + right, before.1 + down), window);
             }
             Control::Words => self.letter = before.0 - (spot.0 - start.0) / LETTER_WIDTH,
@@ -610,6 +622,7 @@ impl Player {
         // Nobody would see it on a title.
         let more = more.filter(|_| !is_shaded(self.active, &self.settings));
         if let Some((right, down)) = more {
+            self.settle(window, cx);
             let (columns, rows) = controls::steps(self.active, &self.settings);
             self.stretch(self.active, (columns + right, rows + down), window);
             cx.notify();

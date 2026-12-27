@@ -85,7 +85,8 @@ impl Layout {
 /// How many pixels of a skin fit on the screen in this size. The desktop does not always say how
 /// large that is.
 fn space(settings: &Settings, size: u16) -> (i32, i32) {
-    let Some(screen) = settings.screen else {
+    let known = settings.screen.into_iter().chain(settings.place);
+    let Some(screen) = known.reduce(|one, other| one.min(&other)) else {
         return (i32::MAX, i32::MAX);
     };
     let zoom = f32::from(size) / 100.;

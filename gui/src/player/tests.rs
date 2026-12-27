@@ -2808,6 +2808,9 @@ fn the_player_fits_on_the_screen_that_it_comes_to(cx: &TestAppContext) {
         let size = stage.read(|player| size(&player.settings));
         stage.cx.simulate_resize(size);
         stage.settle();
+        // The desktop can still be at it.
+        assert_eq!(height(stage), size.height);
+        stage.tick(2);
         height(stage)
     };
     let large = size(px(3840.), px(2160.));
@@ -2818,10 +2821,147 @@ fn the_player_fits_on_the_screen_that_it_comes_to(cx: &TestAppContext) {
     assert_eq!(stage.read(|player| player.settings.screen), Some(small));
     stage.perform(Act::Shuffle);
     assert_eq!(height(&mut stage), px(1015.));
-    // The size does not change, so there is no reason to wait.
     assert_eq!(move_from(&mut stage, small, 100), px(406.));
-    let screen = stage.read(|player| player.settings.screen);
-    assert_eq!(screen, Some(size(px(1920.), px(1080.))));
+}
+
+/// Nobody used the player on this screen yet, so it still has less place than there is.
+fn with_little_place(stage: &mut Stage, change: impl FnOnce(&mut Settings)) -> Size<Pixels> {
+    stage.update(|player, window, _| {
+        player.settings.place = Some(size(px(1366.), px(768.)));
+        change(&mut player.settings);
+        player.fit(window);
+        player.size
+    })
+}
+
+#[gpui::test]
+fn a_menu_waits_with_a_larger_player(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    let small = with_little_place(&mut stage, |settings| settings.size = Some(250));
+    stage.update(|player, window, cx| {
+        assert!(!player.settings.has_place_for(250));
+        player.show_menu(Menu::Size, Bounds::default(), window, cx);
+        // What someone sees is still what they click on.
+        assert_eq!(controls::whole(&player.settings), small);
+        let menu = player.menu.as_ref().unwrap();
+        let mut items = menu.items.iter();
+        let item = items.find(|item| item.act == Act::Size(250)).unwrap();
+        assert_eq!(item.hint, "");
+    });
+    stage.pick("250%");
+    assert_eq!(stage.read(|player| player.settings.size()), 250);
+    assert_eq!(stage.words(), "Size: 250%");
+}
+
+#[gpui::test]
+fn a_corner_uses_the_whole_screen(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    let shown = |stage: &Stage| {
+        stage.read(|player| (player.settings.layout().list.1, player.settings.rows))
+    };
+    let little = |stage: &mut Stage| {
+        with_little_place(stage, |settings| {
+            (settings.size, settings.rows) = (Some(100), 20);
+        });
+        assert!(shown(stage).0 < 20);
+    };
+    little(&mut stage);
+    stage.update(|player, _, _| player.active = Pane::List);
+    stage.keys("ctrl-shift-down");
+    assert_eq!(shown(&stage), (21, 21));
+    little(&mut stage);
+    let corner = stage.place(Pane::List, &Control::Resize);
+    // The corner goes away from the pointer, which only has to move one step.
+    let pointer = stage.at(Pane::List, corner) + point(px(0.), px(controls::STEP.1 as f32));
+    stage.down(Pane::List, corner, |_| {});
+    assert_eq!(shown(&stage), (20, 20));
+    let none = Modifiers::none();
+    stage
+        .cx
+        .simulate_mouse_move(pointer, MouseButton::Left, none);
+    assert_eq!(shown(&stage), (21, 21));
+    // A size in another scale begins at the pointer too.
+    stage.up();
+    with_little_place(&mut stage, |settings| {
+        settings.size = Some(250);
+        (settings.columns, settings.rows) = (1, 0);
+    });
+    assert_eq!(stage.read(|player| player.settings.size()), 200);
+    let corner = stage.place(Pane::List, &Control::Resize);
+    let pointer = stage.at(Pane::List, corner);
+    stage.down(Pane::List, corner, |_| {});
+    assert_eq!(stage.read(|player| player.settings.size()), 250);
+    stage
+        .cx
+        .simulate_mouse_move(pointer, MouseButton::Left, none);
+    let steps = stage.read(|player| (player.settings.columns, player.settings.rows));
+    assert_eq!(steps, (1, 0));
+}
+
+/// All on the way does not count, only where the pointer ends.
+#[gpui::test]
+fn a_corner_that_comes_back_changes_nothing(cx: &TestAppContext) {
+    let songs = Settings {
+        rows: 60,
+        ..settings("a")
+    };
+    let mut stage = Stage::new(&songs, cx);
+    let rows = |stage: &Stage| {
+        stage.read(|player| (player.settings.layout().list.1, player.settings.rows))
+    };
+    let before = rows(&stage);
+    assert!(before.0 < 60);
+    let (x, y) = stage.place(Pane::List, &Control::Resize);
+    stage.down(Pane::List, (x, y), |_| {});
+    stage.drag(Pane::List, (x, y - controls::STEP.1));
+    assert_eq!(rows(&stage), (before.0 - 1, before.0 - 1));
+    stage.drag(Pane::List, (x, y));
+    stage.up();
+    assert_eq!(rows(&stage), before);
+}
+
+/// Nobody has to move or change the window for that.
+#[gpui::test]
+fn a_screen_can_change_below_the_player(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    let screen = size(px(3840.), px(2160.));
+    let before = stage.update(|player, window, _| {
+        player.settings.screen = Some(screen);
+        player.settings.size = Some(400);
+        player.fit(window);
+        player.move_ends = Task::ready(Ok(()));
+        player.size
+    });
+    stage.update(|player, _, _| player.move_ends = Task::ready(Ok(())));
+    stage.tick(3);
+    assert_eq!(stage.read(|player| player.size), before);
+    let id = stage
+        .cx
+        .update(|window, cx| window.display(cx).unwrap().id());
+    let rate = Some(Duration::from_millis(8));
+    stage.cx.simulate_display_refresh_interval_change(id, rate);
+    stage.tick(2);
+    assert_eq!(stage.read(|player| player.settings.size()), 250);
+    assert!(stage.read(|player| player.size.height) < before.height);
+}
+
+/// On a small screen, nobody sees whether the wish or the screen is smaller.
+#[gpui::test]
+fn a_size_that_does_not_change_is_no_wish(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    let wish = |stage: &Stage| {
+        let sizes = |player: &Player| (player.settings.size(), player.settings.size);
+        (stage.read(sizes), stage.words())
+    };
+    with_little_place(&mut stage, |settings| {
+        (settings.rows, settings.size) = (60, None);
+    });
+    stage.keys("ctrl-+");
+    let words = "Size: 100%, the largest for this screen".to_owned();
+    assert_eq!(wish(&stage), ((100, Some(200)), words));
+    stage.update(|player, _, _| player.settings.size = Some(400));
+    stage.keys("ctrl--");
+    assert_eq!(wish(&stage), ((100, Some(400)), "Size: 100%".into()));
 }
 
 /// A screen can also be only shorter or only narrower than the last one.
@@ -2838,13 +2978,13 @@ fn the_player_fits_on_a_screen_with_another_shape(cx: &TestAppContext) {
     ];
     for (screen, change) in shapes {
         let before = stage.update(|player, window, _| {
-            player.settings.screen = Some(screen);
+            player.settings.use_screen(Some(screen));
             change(&mut player.settings);
             player.fit(window);
             player.size
         });
         // The desktop makes it so large, and then smaller again.
-        stage.settle();
+        stage.tick(2);
         let now = stage.cx.update(|window, _| window.viewport_size());
         let is_short = screen.height > screen.width;
         assert_eq!(now.height < before.height, is_short, "{before:?} {now:?}");
