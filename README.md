@@ -15,7 +15,7 @@ A command for the terminal does everything except the player.
 
 - One of these systems:
   - **Linux** on a 64-bit Intel, AMD or ARM processor, with FUSE 3 for the folder, and with PipeWire or PulseAudio for the player. Desktops have one of them.
-  - **macOS** 26 or later for the player, and 27 or later for the folder
+  - **macOS** 26 or later for the player, and 27 or later for the folder. Macs with an Intel processor only get the player, because macOS 26 is their last version.
 - A YouTube Music account, logged in with Firefox, Chrome, Brave, Chromium, Edge, Vivaldi or Opera
 
 ## ⬇️ Install
