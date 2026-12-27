@@ -171,9 +171,12 @@ pub fn stay_on_screen() {
         return;
     };
     for player in players(main) {
-        if let Some(screen) = player.screen() {
-            player.setFrameOrigin(inside(player.frame(), screen.visibleFrame()));
-        }
+        let now = player.frame();
+        // Without a screen, nobody sees it.
+        let place = player
+            .screen()
+            .map(|screen| inside(now, screen.visibleFrame()));
+        player.setFrameOrigin(place.unwrap_or(now.origin));
     }
 }
 
@@ -359,6 +362,18 @@ mod tests {
         let panel = stage.other();
         stage.cx.update(|window, _| window.remove_window());
         panel.dispatch_action(About);
+        // Also when nothing knows it anymore.
+        panel.update(|window, _| window.remove_window());
+        let Stage {
+            player: there, cx, ..
+        } = stage;
+        let is_gone = there.downgrade();
+        drop(there);
+        cx.cx.run_until_parked();
+        assert!(is_gone.upgrade().is_none());
+        cx.cx.update(|cx| cx.dispatch_action(&About));
+        // Nor does one that was closed at once get a menu bar.
+        cx.cx.update(|cx| adapt(player, cx));
     }
 
     /// The names in a menu, with `-` for a line, `*` for what is on and `>` for a menu.
