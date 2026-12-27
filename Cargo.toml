@@ -85,3 +85,8 @@ debug = "none"
 codegen-units = 1
 lto = "thin"
 strip = "symbols"
+
+# On a Mac, it says when a question about a file is a part of opening or closing it. Until a
+# release has this, see the last commit of the branch `fuser-0.23.0`.
+[patch.crates-io]
+fuser = { git = "https://github.com/astrovm/ytmusicfs", rev = "2eff8d3bd630a6d34202c7d522be9b0d7e940dc6" }

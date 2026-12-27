@@ -1822,8 +1822,7 @@ dependencies = [
 [[package]]
 name = "fuser"
 version = "0.23.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "312abb68756e6f68014cc95c1399eb559fc3d737b86aa42932b816d08a47c7a8"
+source = "git+https://github.com/astrovm/ytmusicfs?rev=2eff8d3bd630a6d34202c7d522be9b0d7e940dc6#2eff8d3bd630a6d34202c7d522be9b0d7e940dc6"
 dependencies = [
  "bitflags",
  "libc",

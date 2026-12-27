@@ -1057,12 +1057,15 @@ mod tests {
     fn a_library_knows_when_it_changed() {
         let setup = setup();
         let library = &setup.library;
+        // The clock of a Mac can stand still between two looks at it.
+        let wait = || std::thread::sleep(Duration::from_millis(2));
         let changes = |change: &dyn Fn()| {
-            let before = (SystemTime::now(), library.changed());
-            assert!(before.1 < before.0);
-            std::thread::sleep(Duration::from_millis(2));
+            wait();
+            let before = SystemTime::now();
+            assert!(library.changed() < before);
+            wait();
             change();
-            library.changed() > before.0
+            library.changed() > before
         };
         assert!(changes(&|| library.reload()));
         assert!(changes(&|| library.set_folders(vec![mix()])));
