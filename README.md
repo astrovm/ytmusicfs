@@ -31,11 +31,11 @@ brew install --cask astrovm/ytmusicfs/ytmusicfs
 [Homebrew](https://brew.sh) installs the player and the command `ytmusicfs`. Trusting the tap lets `brew upgrade` update them.
 Then open **YTMusicFS**, press `Command+P`, and **Download** the two programs that it needs. They are the ones of step 3 below.
 
-macOS asks you before YTMusicFS can read the cookies of your browser:
+macOS protects the cookies of your browser. YTMusicFS tells you what is missing, and opens the right page of **System Settings**:
 
-- **Chrome, Brave, Edge and others like them.** It asks for the password of your Mac, to use the browser's key in your keychain. **Allow** asks again when YTMusicFS reads the cookies again, about every 20 minutes while you use it. **Always Allow** asks only once, but it allows the program `security` of macOS, so other programs that you run can read this key too.
-- **Firefox** needs nothing.
-- **Safari** is not offered, because it needs more. Give **YTMusicFS** access in **System Settings** > **Privacy & Security** > **Full Disk Access**, and run `ytmusicfs config set browser safari`.
+- **All browsers, on macOS 27.** Turn on your browser for **YTMusicFS** in **Privacy & Security** > **Files & Folders**.
+- **Chrome, Brave, Edge and others like them.** macOS also asks for the password of your Mac, to use the browser's key in your keychain. **Allow** asks again when YTMusicFS reads the cookies again, about every 20 minutes while you use it. **Always Allow** asks only once, but it allows the program `security` of macOS, so other programs that you run can read this key too.
+- **Safari** is not offered, because it needs more. Give **YTMusicFS** access in **Privacy & Security** > **Full Disk Access**, and run `ytmusicfs config set browser safari`.
 
 ### On Linux
 
@@ -414,7 +414,7 @@ ytmusicfs service {install,uninstall,start,stop,restart,status}
 - **Instant library.** On mount, YTMusicFS shows your saved library right away.
 - **Background refresh.** It refreshes the playlist and album lists from YouTube Music in the background, so new playlists appear a few seconds after mounting.
 - **First mount waits.** With nothing saved yet, the first mount waits for that fetch.
-- **Liked songs later.** The expensive liked-song refresh runs later in a delayed background worker that waits for the mounted filesystem to be idle, so file managers do not wait on YouTube Music. After `ytmusicfs cache refresh` or `ytmusicfs cache clear`, it starts at once.
+- **Liked songs later.** The expensive liked-song refresh runs later in a delayed background worker that waits for the mounted filesystem to be idle, so file managers do not wait on YouTube Music. On the first mount, and after `ytmusicfs cache refresh` or `ytmusicfs cache clear`, it starts at once.
 - **Songs inside a playlist or album.** The mounted folder shows what was saved for up to 30 days. To see changes sooner, run `ytmusicfs cache refresh`.
 - **Same names.** When two songs, playlists or albums would have the same name, the later ones get their YouTube ID added, such as `Artist - Song [dQw4w9WgXcQ].m4a`.
 - **Check progress.** The `/.ytmusicfs/status.json` file shows current refresh state.
@@ -422,7 +422,7 @@ ytmusicfs service {install,uninstall,start,stop,restart,status}
 
 ## Limitations
 
-- **Folders on a Mac.** A folder waits while a song in it opens for the first time, because macOS must know the real size of the song. Other folders do not wait.
+- **Songs on a Mac.** A program that opens a song for the first time waits some seconds for its real size, because macOS must know it. Finder also opens the songs that it shows, one after the other, but the folder does not wait for them.
 - **Links expire.** Stream URLs from YouTube Music expire after some time.
 - **Estimated sizes.** File sizes are estimated from track duration until a song is first streamed or cached; reads still end at the real end of the audio.
 - **Seeking.** May not be perfectly smooth in all players.

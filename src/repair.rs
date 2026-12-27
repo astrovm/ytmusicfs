@@ -190,7 +190,9 @@ impl Repairer {
                 debug!("{id} does not play: {reason}");
                 Ok(false)
             }
-            Err(StreamError::Failed(reason)) => Err(anyhow!("{id}: {reason}")),
+            Err(StreamError::Failed(reason) | StreamError::Here(reason)) => {
+                Err(anyhow!("{id}: {reason}"))
+            }
         }
     }
 

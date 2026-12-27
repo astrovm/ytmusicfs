@@ -1822,8 +1822,7 @@ dependencies = [
 [[package]]
 name = "fuser"
 version = "0.23.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "312abb68756e6f68014cc95c1399eb559fc3d737b86aa42932b816d08a47c7a8"
+source = "git+https://github.com/astrovm/ytmusicfs?rev=f23c2a99d936333bbb4df6c748b91998b9229788#f23c2a99d936333bbb4df6c748b91998b9229788"
 dependencies = [
  "bitflags",
  "libc",
@@ -7347,6 +7346,8 @@ dependencies = [
  "log",
  "md-5",
  "nix",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "proptest",
  "regex",
  "rusqlite",

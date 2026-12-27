@@ -16,7 +16,8 @@ use crate::desktop;
 use crate::frame;
 use crate::theme::Theme;
 use crate::widgets::{
-    FindFocus, Press, SPACE, Scroll, TextSize, announced, button, card, choice, row, switch, text,
+    FindFocus, Press, SPACE, Scroll, TextSize, announced, button, card, choice, row,
+    settings_button, switch, text,
 };
 
 actions!(
@@ -206,7 +207,8 @@ impl Report {
     }
 
     fn can_mount(&self) -> bool {
-        self.checks.fusermount && self.has_tools() && self.browser().is_some()
+        let can_read = self.browser().is_some() && self.browser_problem.is_none();
+        self.checks.fusermount && self.has_tools() && can_read
     }
 }
 
@@ -294,7 +296,11 @@ impl Panel {
     }
 
     fn fail(&mut self, error: String) {
-        self.notice = Some(Notice {
+        let report = self.report.as_ref().filter(|_| self.page == Page::Home);
+        let problem = report.and_then(|report| report.browser_problem.as_ref());
+        // That page explains it already, until someone solves it.
+        let is_new = problem.is_none_or(|problem| !error.contains(problem));
+        self.notice = is_new.then(|| Notice {
             text: error.into(),
             failed: true,
         });
@@ -637,7 +643,8 @@ impl Panel {
             .flex_1()
             .min_w_0()
             .text_color(color)
-            .child(words);
+            .child(words.clone());
+        let help = settings_button(&words, theme);
         let words = announced(words_box, live);
         let bar = div()
             .id("notice-bar")
@@ -654,7 +661,8 @@ impl Panel {
             .bg(theme.card)
             .border_1()
             .border_color(color)
-            .child(words);
+            .child(words)
+            .children(help);
         Some(bar.when(can_dismiss, |bar| {
             let dismiss = Some(Box::new(dismiss) as Press);
             bar.child(button("dismiss", "Dismiss", false, theme, dismiss))
@@ -742,6 +750,9 @@ impl Panel {
                 None => missing.child(text("run", desktop::GET_FOLDER)),
             });
         }
+        if let Some(words) = &report.browser_problem {
+            problems.push(solvable(words, theme));
+        }
         if report.browser().is_none() {
             problems.push(problem(
                 "No browser was found. Install Firefox, Chrome, Brave or another browser, and log in to YouTube Music with it.",
@@ -752,8 +763,12 @@ impl Panel {
                 "YTMusicFS cannot write to its cache folder, ~/.cache/ytmusicfs.",
             ));
         }
-        (!problems.is_empty())
-            .then(|| card("setup-card", "Before the first mount", theme).children(problems))
+        let name = if report.mount_point.is_some() {
+            "Before the next mount"
+        } else {
+            "Before the first mount"
+        };
+        (!problems.is_empty()).then(|| card("setup-card", name, theme).children(problems))
     }
 
     fn settings_card(
@@ -925,6 +940,7 @@ impl Panel {
             Page::Home => [
                 Some(self.mount_card(report, theme, cx)),
                 self.setup_card(report, theme, cx),
+                login_card(report, theme),
                 Some(self.settings_card(report, theme, cx)),
             ]
             .into_iter()
@@ -939,9 +955,22 @@ impl Panel {
     }
 }
 
-fn problem(words: &'static str) -> Stateful<gpui::Div> {
+/// Why the mount does not start at login. The switch for it can be out of sight.
+fn login_card(report: &Report, theme: Theme) -> Option<Stateful<gpui::Div>> {
+    let words = report.service.problem.as_ref()?;
+    Some(card("login-card", "Mount at login", theme).child(solvable(words, theme)))
+}
+
+/// A problem, with a button when macOS has a switch for it.
+fn solvable(words: &str, theme: Theme) -> Stateful<gpui::Div> {
+    let help = settings_button(words, theme).map(|button| row([button.into_any_element()]));
+    problem(words.to_owned()).children(help)
+}
+
+fn problem(words: impl Into<SharedString>) -> Stateful<gpui::Div> {
+    let words = words.into();
     div()
-        .id(words)
+        .id(words.clone())
         .flex()
         .flex_col()
         .gap_3()
@@ -1034,6 +1063,7 @@ mod tests {
     use serde_json::{Value, json};
     use std::cell::RefCell;
     use std::rc::Rc;
+    use ytmusicfs::system::{FILES_AND_FOLDERS, LOGIN_ITEMS};
 
     fn open_view<'a>(
         fake: &Fake,
@@ -1311,6 +1341,87 @@ mod tests {
             ],
         );
         assert_not_shown(cx, "RadioGroup");
+    }
+
+    /// macOS only lets a program read another app's data once someone allows it.
+    #[gpui::test]
+    fn a_browser_that_macos_closes_has_a_button_for_it(cx: &mut TestAppContext) {
+        let fake = Fake::default();
+        let problem = format!("macOS does not let it. Turn on Brave in {FILES_AND_FOLDERS}.");
+        fake.set_report(|report| report["browser_problem"] = json!(problem));
+        let (panel, cx) = open_view(&fake, cx);
+        let label = format!("Label: {problem}");
+        assert_shown(
+            cx,
+            &[
+                "Heading: Before the first mount",
+                &label,
+                "Button: Mount (off)",
+                "Switch: Mount at login (off)",
+            ],
+        );
+        click(cx, "Open System Settings");
+        let page = cx.opened_url().unwrap();
+        assert!(page.ends_with("?Privacy_FilesAndFolders"), "{page}");
+
+        // Someone allowed it.
+        fake.set_report(|report| report["mount_point"] = json!("/music"));
+        wait_for_poll(cx);
+        assert_shown(cx, &["Button: Mount"]);
+        assert_not_shown(cx, "Before the");
+        assert_not_shown(cx, "Open System Settings");
+
+        // Then someone changed their mind, and the window finds out while it mounts.
+        fake.answer("mount", &format!("echo 'Mount failed: {problem}'; exit 1"));
+        let refuse = |report: &mut Value| {
+            report["mount_point"] = json!("/music");
+            report["browser_problem"] = json!(problem);
+        };
+        fake.set_report(refuse);
+        click(cx, "Mount");
+        assert_shown(cx, &["Heading: Before the next mount", &label]);
+        let notice = |cx: &mut VisualTestContext| {
+            panel.read_with(cx, |panel, _| {
+                panel.notice.clone().map(|notice| notice.text.to_string())
+            })
+        };
+        assert_eq!(notice(cx), None);
+
+        // Another page does not say it.
+        click(cx, "Cache");
+        fake.answer("cache", &format!("echo '{problem}'; exit 1"));
+        fake.set_report(|report| {
+            refuse(report);
+            report["active_mount"] = json!("/music");
+        });
+        wait_for_poll(cx);
+        click(cx, "Refresh lists");
+        assert_eq!(notice(cx), Some(problem.clone()));
+        assert_shown(cx, &[&format!("Alert: {problem}"), "Button: Dismiss"]);
+        click(cx, "Open System Settings");
+        // Another problem is new on the first page too.
+        click(cx, "Home");
+        fake.answer("unmount", "echo 'It is busy'; exit 1");
+        click(cx, "Unmount");
+        assert_eq!(notice(cx).as_deref(), Some("It is busy"));
+    }
+
+    #[gpui::test]
+    fn a_start_that_macos_stops_has_a_button_for_it(cx: &mut TestAppContext) {
+        let fake = Fake::default();
+        let problem = format!("macOS does not start it. Turn it on in {LOGIN_ITEMS}.");
+        fake.set_report(|report| {
+            report["service"]["enabled"] = json!(true);
+            report["service"]["problem"] = json!(problem);
+        });
+        let cx = open(&fake, cx);
+        assert_shown(
+            cx,
+            &["Switch: Mount at login (on)", &format!("Label: {problem}")],
+        );
+        click(cx, "Open System Settings");
+        let page = cx.opened_url().unwrap();
+        assert!(page.ends_with("LoginItems-Settings.extension"), "{page}");
     }
 
     #[gpui::test]

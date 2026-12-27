@@ -517,14 +517,24 @@ fn delay(rate: u32, seconds: f64) -> usize {
     ((LATENCY - seconds).max(0.) * f64::from(rate)) as usize
 }
 
-/// How many bits these blocks need for each second, in thousands.
+/// The bit rates that songs are made with, in thousands of bits per second.
+const BIT_RATES: [u32; 14] = [
+    32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+];
+
+/// The bit rate that these blocks were made with. What they really need is a bit more or less all
+/// the time, and nobody wants to see a number that never stands still.
 fn kilobits<'a>(blocks: impl Iterator<Item = &'a Block>) -> u32 {
     let (mut bytes, mut seconds) = (0, 0.);
     for block in blocks {
         bytes += block.bytes;
         seconds += block.frames.len() as f64 / f64::from(block.rate);
     }
-    (bytes as f64 * 8. / 1000. / seconds).round() as u32
+    let needed = (bytes as f64 * 8. / 1000. / seconds).round() as u32;
+    let rates = BIT_RATES.into_iter();
+    rates
+        .min_by_key(|rate| rate.abs_diff(needed))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -658,7 +668,7 @@ pub mod tests {
         assert_eq!(status.state, State::Playing);
         assert!((status.seconds - 1.).abs() < 0.03, "{status:?}");
         assert_eq!((status.rate, status.channels), (44_100, 2));
-        assert!((60..140).contains(&status.kilobits), "{status:?}");
+        assert!((64..=128).contains(&status.kilobits), "{status:?}");
         assert_eq!(heard(&deck).len(), spectrum::FRAMES);
         assert_eq!(heard(&deck), frames[44_100 - spectrum::FRAMES..]);
 
@@ -667,6 +677,23 @@ pub mod tests {
         assert_eq!((status.state, status.turn), (State::Stopped, turn));
         assert_eq!(status.end, Some(End::Finished));
         assert_eq!(status.seconds, 0.);
+    }
+
+    #[test]
+    fn the_bit_rate_stands_still() {
+        let block = |bytes| Block {
+            frames: vec![[0.; 2]; 44_100],
+            rate: 44_100,
+            bytes,
+            ..Block::default()
+        };
+        // Two seconds of a song that needs 255, 256 and 257 thousand bits.
+        for bytes in [31_875, 32_000, 32_125] {
+            assert_eq!(kilobits([block(bytes), block(bytes)].iter()), 256);
+        }
+        assert_eq!(kilobits([block(16_125), block(16_000)].iter()), 128);
+        assert_eq!(kilobits([block(100)].iter()), 32);
+        assert_eq!(kilobits([block(1_000_000)].iter()), 320);
     }
 
     #[test]

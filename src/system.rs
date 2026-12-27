@@ -9,6 +9,10 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+use nix::errno::Errno;
+
+/// The name by which macOS knows the app.
+pub const APP: &str = "io.github.astrovm.YTMusicFS";
 
 /// The first version that can mount a folder without a kernel extension.
 const FIRST_MAC: u32 = 27;
@@ -43,6 +47,62 @@ impl Platform {
             Self::Mac => "/System/Library/CoreServices/SystemVersion.plist",
         }
     }
+}
+
+/// The pages of macOS's settings that have a switch for this program. The window has a button for
+/// each, and finds it by these words.
+pub const FILES_AND_FOLDERS: &str = "System Settings > Privacy & Security > Files & Folders";
+pub const FULL_DISK_ACCESS: &str = "System Settings > Privacy & Security > Full Disk Access";
+pub const LOGIN_ITEMS: &str = "System Settings > General > Login Items & Extensions";
+
+/// What macOS knows about apps, and what it keeps from this program. Tests use a pretend one.
+#[derive(Clone, Copy, Debug)]
+pub struct Privacy {
+    /// Whether an app with this ID is there.
+    pub has_app: fn(&str) -> bool,
+    /// Whether this program may not look into a folder that is there.
+    pub refuses: fn(&Path) -> bool,
+    /// macOS then has the switches under the name of the terminal.
+    pub in_terminal: bool,
+}
+
+/// Whether a terminal started this program. An app that a terminal opens gets the variables of
+/// the terminal too, but this one has its own name.
+pub fn in_terminal(variable: impl Fn(&str) -> Option<OsString>) -> bool {
+    variable("TERM").is_some() && variable("__CFBundleIdentifier").is_none_or(|name| name != APP)
+}
+
+impl Privacy {
+    /// Whose name the switches are under.
+    pub const fn who(self) -> &'static str {
+        if self.in_terminal {
+            "your terminal"
+        } else {
+            "YTMusicFS"
+        }
+    }
+}
+
+pub fn refuses(folder: &Path) -> bool {
+    std::fs::read_dir(folder).is_err_and(|error| is_refusal(&error))
+}
+
+/// Whether macOS refused it. Files that belong to someone else give another error.
+fn is_refusal(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(Errno::EPERM as i32)
+}
+
+#[cfg(target_os = "macos")]
+pub fn has_app(id: &str) -> bool {
+    let id = objc2_foundation::NSString::from_str(id);
+    let apps = objc2_app_kit::NSWorkspace::sharedWorkspace();
+    apps.URLForApplicationWithBundleIdentifier(&id).is_some()
+}
+
+/// Only macOS has a list of its apps.
+#[cfg(not(target_os = "macos"))]
+pub const fn has_app(_: &str) -> bool {
+    false
 }
 
 /// Finds a program the way a shell does.
@@ -280,6 +340,75 @@ mod tests {
         assert!(Path::new(Platform::HERE.mounts()).exists());
         assert_ne!(Platform::Linux.mounts(), Platform::Mac.mounts());
         assert_ne!(Platform::Linux.release(), Platform::Mac.release());
+    }
+
+    #[test]
+    fn a_folder_can_be_closed_to_this_program() {
+        let folder = tempfile::tempdir().unwrap();
+        assert!(!refuses(folder.path()));
+        assert!(!refuses(&folder.path().join("missing")));
+        // No setting of macOS opens what belongs to someone else.
+        let closed = folder.path().join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::set_permissions(&closed, PermissionsExt::from_mode(0o000)).unwrap();
+        let answer = std::thread::spawn(move || {
+            // In a container, tests have all rights. This thread gives them up.
+            #[cfg(target_os = "linux")]
+            nix::unistd::setfsuid(nix::unistd::Uid::from_raw(65_534));
+            let error = std::fs::read_dir(&closed).unwrap_err();
+            (refuses(&closed), error.kind(), is_refusal(&error))
+        });
+        let denied = (false, io::ErrorKind::PermissionDenied, false);
+        assert_eq!(answer.join().unwrap(), denied);
+        assert!(is_refusal(&Errno::EPERM.into()));
+    }
+
+    /// Starts this test again in a sandbox that refuses the folder, as the settings of macOS do.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_can_refuse_a_folder() {
+        const REFUSED: &str = "YTMUSICFS_TEST_REFUSED";
+        if let Some(folder) = std::env::var_os(REFUSED) {
+            assert!(refuses(Path::new(&folder)));
+            return;
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().canonicalize().unwrap();
+        let closed = path.display();
+        let rules =
+            format!(r#"(version 1) (allow default) (deny file-read-data (subpath "{closed}"))"#);
+        let status = std::process::Command::new("sandbox-exec")
+            .args(["-p", &rules])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "system::tests::a_mac_can_refuse_a_folder"])
+            .env(REFUSED, &path)
+            .status();
+        assert!(status.unwrap().success());
+    }
+
+    #[test]
+    fn an_app_that_a_terminal_opens_is_not_the_terminal() {
+        let terminal = ("TERM", "xterm-256color");
+        let name = |name| ("__CFBundleIdentifier", name);
+        for (variables, expected) in [
+            (vec![], false),
+            (vec![name(APP)], false),
+            (vec![terminal], true),
+            (vec![terminal, name("com.apple.Terminal")], true),
+            (vec![terminal, name(APP)], false),
+        ] {
+            let find = |wanted: &str| {
+                let found = variables.iter().find(|(name, _)| *name == wanted);
+                found.map(|(_, value)| (*value).into())
+            };
+            assert_eq!(in_terminal(find), expected, "{variables:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_mac_knows_its_apps() {
+        assert_eq!(has_app("com.apple.Safari"), cfg!(target_os = "macos"));
+        assert!(!has_app("io.github.astrovm.missing"));
     }
 
     #[test]

@@ -186,6 +186,12 @@ impl YouTube {
         }
     }
 
+    /// Makes macOS refuse the key to the cookies from now on. Only those that need none are left.
+    pub fn lock_cookies(&self) {
+        fs::write(self.folder.path().join("locked"), "").unwrap();
+        self.set_cookies(Some("# Netscape HTTP Cookie File\n"));
+    }
+
     /// Sets what `yt-dlp` says about a playlist or track, for one call after another.
     /// `HANG` never answers, and a text that starts with `ERROR:` is a failure. An answer after a
     /// line with `WAIT` comes after [`Self::go_on`].

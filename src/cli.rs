@@ -13,14 +13,15 @@ use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use log::{error, info};
 use serde_json::{Value, json};
 
+use crate::browsers::{self, Guard};
 use crate::config::{self, BROWSER, Config, MOUNT_POINT};
 use crate::fs::{Core, Settings, Timing, Trigger, VERSION};
 use crate::mount::{SignalWatch, leave_terminal};
 use crate::repair::Plan;
 use crate::service::{self, Action};
-use crate::system::Platform;
+use crate::system::{self, FILES_AND_FOLDERS, Platform, Privacy};
 use crate::tools::{self, Tools};
-use crate::{audio, browsers, logging, player, skins, store, system};
+use crate::{audio, logging, player, skins, store};
 
 const JS_RUNTIMES: [&str; 4] = ["node", "bun", "deno", "qjs"];
 const MOUNT_HINT: &str = "ytmusicfs mount --mount-point ~/Music/ytmusic --browser brave";
@@ -49,6 +50,7 @@ pub struct Host {
     pub program: PathBuf,
     pub tools: Tools,
     pub timing: Timing,
+    pub privacy: Privacy,
 }
 
 /// Where a command reads answers and prints results.
@@ -270,6 +272,11 @@ pub fn main(origin: &str, museum: &str) -> ExitCode {
         ),
         tools,
         timing: Timing::default(),
+        privacy: Privacy {
+            has_app: system::has_app,
+            refuses: system::refuses,
+            in_terminal: system::in_terminal(|name| std::env::var_os(name)),
+        },
     };
     let mut terminal = Terminal {
         input: &mut io::stdin().lock(),
@@ -450,12 +457,21 @@ impl Host {
         Ok(())
     }
 
+    fn guard(&self, browser: &str) -> Option<Guard> {
+        Guard::new(self.platform, &self.home, self.privacy, browser)
+    }
+
+    fn browsers(&self) -> Vec<Value> {
+        browsers::installed(self.platform, &self.home, self.privacy)
+    }
+
     fn core(&self, config: &Config, browser: &str) -> Result<Arc<Core>> {
         let ytdlp = system::which("yt-dlp", &self.path)
             .context("Missing yt-dlp in PATH. Run: ytmusicfs setup")?;
         Core::new(Settings {
             cache_dir: config.cache_dir.clone(),
             browser: browser.to_owned(),
+            guard: self.guard(browser),
             origin: self.origin.clone(),
             ytdlp,
             tools: self.tools.clone(),
@@ -486,6 +502,21 @@ fn mount_in_background(arguments: &[OsString], terminal: &mut Terminal) -> Resul
     Ok(code.and_then(|code| u8::try_from(code).ok()).unwrap_or(1))
 }
 
+fn create_mount_point(host: &Host, folder: &Path) -> Result<()> {
+    let created = std::fs::create_dir_all(folder);
+    // A Mac has folders, such as Documents, that programs may only use when someone allows it.
+    let mut nearest = folder.ancestors().filter(|folder| folder.exists());
+    if host.platform == Platform::Mac && nearest.next().is_some_and(host.privacy.refuses) {
+        bail!(
+            "macOS does not let YTMusicFS use {}. Choose another folder, or allow this one for {} \
+             in {FILES_AND_FOLDERS}.",
+            folder.display(),
+            host.privacy.who()
+        );
+    }
+    created.with_context(|| format!("Failed to create {}", folder.display()))
+}
+
 fn mount(
     host: &Host,
     config: &Config,
@@ -502,8 +533,7 @@ fn mount(
     };
     host.check_free()?;
     let mount_point = host.resolve(&mount_point);
-    std::fs::create_dir_all(&mount_point)
-        .with_context(|| format!("Failed to create {}", mount_point.display()))?;
+    create_mount_point(host, &mount_point)?;
 
     let core = host.core(config, &browser)?;
     let result = (|| {
@@ -670,7 +700,8 @@ fn report(host: &Host, config: &Config) -> Value {
         "mount_point": config::text(&saved, MOUNT_POINT),
         "default_mount_point": host.home.join("Music/ytmusic"),
         "browser": config::text(&saved, BROWSER),
-        "browsers": browsers::installed(host.platform, &host.home),
+        "browsers": host.browsers(),
+        "browser_problem": browser_problem(host, config),
         "active_mount": host.active_mount(),
         "checks": {
             "fusermount": fusermount,
@@ -687,6 +718,12 @@ fn report(host: &Host, config: &Config) -> Value {
     })
 }
 
+/// What keeps `yt-dlp` from reading the browser of the next mount.
+fn browser_problem(host: &Host, config: &Config) -> Option<String> {
+    let browser = likely_browser(host, config).ok()?;
+    host.guard(&browser)?.problem()
+}
+
 fn doctor(host: &Host, config: &Config, terminal: &mut Terminal) -> Result<u8> {
     let checks = checks(host, config);
     for (name, works) in checks {
@@ -697,7 +734,12 @@ fn doctor(host: &Host, config: &Config, terminal: &mut Terminal) -> Result<u8> {
     if let Some(command) = command.filter(|_| !host.can_mount()) {
         terminal.print(format!("Install FUSE with: {command}"))?;
     }
-    Ok(u8::from(checks.iter().any(|(_, works)| !works)))
+    let problem = browser_problem(host, config);
+    if let Some(problem) = &problem {
+        terminal.print(problem)?;
+    }
+    let is_ready = problem.is_none() && checks.iter().all(|(_, works)| *works);
+    Ok(u8::from(!is_ready))
 }
 
 fn cache(host: &Host, config: &Config, action: CacheAction, terminal: &mut Terminal) -> Result<u8> {
@@ -798,7 +840,7 @@ fn saved_browser(config: &Config) -> Result<String> {
 /// in the window.
 fn likely_browser(host: &Host, config: &Config) -> Result<String> {
     saved_browser(config).or_else(|error| {
-        let found = browsers::installed(host.platform, &host.home);
+        let found = host.browsers();
         let first = found.first().and_then(|browser| browser["value"].as_str());
         first.map(str::to_owned).ok_or(error)
     })
@@ -954,8 +996,8 @@ mod tests {
     use super::*;
     use crate::fs::tests::quick;
     use crate::tools::tests::sha256;
-    use fake_youtube::{Answer, READ_ONLY, YouTube, playlist, search};
-    use std::os::unix::net::UnixListener;
+    use fake_youtube::{Answer, READ_ONLY, YouTube, eventually, playlist, search};
+    use std::os::unix::net::{UnixListener, UnixStream};
     use tempfile::TempDir;
 
     struct Computer {
@@ -1003,6 +1045,11 @@ mod tests {
                 program: "/apps/ytmusicfs".into(),
                 tools: Tools::new(home.path(), &youtube.origin),
                 timing: quick(),
+                privacy: Privacy {
+                    has_app: |app| app == "com.brave.Browser",
+                    refuses: |folder| folder.join("refused").exists(),
+                    in_terminal: false,
+                },
             };
             Self {
                 youtube,
@@ -2028,6 +2075,7 @@ mod tests {
                 "default_mount_point": computer.path("Music/ytmusic"),
                 "browser": null,
                 "browsers": [],
+                "browser_problem": null,
                 "active_mount": null,
                 "checks": {
                     "fusermount": false,
@@ -2036,7 +2084,12 @@ mod tests {
                     "cache_writable": true,
                 },
                 "fuse_install_command": null,
-                "service": {"available": false, "enabled": false, "broken": false},
+                "service": {
+                    "available": false,
+                    "enabled": false,
+                    "broken": false,
+                    "problem": null,
+                },
                 "cache": {"songs": 0, "bytes": 0},
             })
         );
@@ -2065,6 +2118,7 @@ mod tests {
                 "default_mount_point": computer.path("Music/ytmusic"),
                 "browser": "vivaldi",
                 "browsers": [{"label": "Vivaldi", "value": "vivaldi"}],
+                "browser_problem": null,
                 "active_mount": computer.path("music"),
                 "checks": {
                     "fusermount": true,
@@ -2074,7 +2128,12 @@ mod tests {
                 },
                 "fuse_install_command": "sudo apt install fuse3",
                 // Nothing is at /apps/ytmusicfs.
-                "service": {"available": true, "enabled": true, "broken": true},
+                "service": {
+                    "available": true,
+                    "enabled": true,
+                    "broken": true,
+                    "problem": null,
+                },
                 "cache": {"songs": 2, "bytes": 9},
             })
         );
@@ -2086,7 +2145,8 @@ mod tests {
         assert_eq!(answer(&host, "service install", "").0, Ok(0));
         assert_eq!(report()["service"]["broken"], false);
         std::fs::remove_file(computer.path(".config/systemd/user/ytmusicfs.service")).unwrap();
-        let removed = json!({"available": true, "enabled": false, "broken": false});
+        let removed =
+            json!({"available": true, "enabled": false, "broken": false, "problem": null});
         assert_eq!(report()["service"], removed);
     }
 
@@ -2137,7 +2197,11 @@ esac"#;
             let report: Value = serde_json::from_str(&computer.print("status --json")).unwrap();
             report["service"].clone()
         };
-        let expected = |available: bool, enabled: bool| json!({"available": available, "enabled": enabled, "broken": enabled});
+        let expected = |available: bool, enabled: bool| {
+            json!({
+                "available": available, "enabled": enabled, "broken": enabled, "problem": null
+            })
+        };
         assert_eq!(service(), expected(false, false));
         for action in ["start", "stop", "restart", "status"] {
             let (code, output, errors) = computer.run(&format!("service {action}"));
@@ -2215,6 +2279,51 @@ esac"#;
             computer.youtube.calls(),
             vec![format!("launchctl {print}"); 2]
         );
+    }
+
+    /// People can switch off what starts at login, in the settings of macOS.
+    #[test]
+    fn a_mac_says_when_it_does_not_start_an_agent() {
+        let computer = Computer::mac("27.0");
+        computer.print("config set mount-point music");
+        computer.print("config set browser brave");
+        let programs = computer.youtube.programs();
+        let question = |answer: &str| {
+            let script = format!("echo \"$1 $2 $3 $5\" >\"${{0%/*}}/asked\"\n{answer}");
+            fake_youtube::write_program(&programs.join("osascript"), &script);
+        };
+        let problem = || {
+            let report: Value = serde_json::from_str(&computer.print("status --json")).unwrap();
+            report["service"]["problem"].clone()
+        };
+        question("echo 2");
+        fake_youtube::write_program(&programs.join("launchctl"), LAUNCHCTL);
+        // There is no agent yet.
+        assert_eq!(problem(), Value::Null);
+        assert!(!programs.join("asked").exists());
+        let file = "Library/LaunchAgents/io.github.astrovm.YTMusicFS.mount.plist";
+        let file = computer.display(file);
+        let expected = "macOS does not start YTMusicFS at login. Turn it on in System Settings > \
+                        General > Login Items & Extensions.";
+        assert_eq!(
+            computer.print("service install"),
+            format!("Installed {file}\n{expected}\n")
+        );
+        assert_eq!(problem(), expected);
+        let asked = std::fs::read_to_string(programs.join("asked")).unwrap();
+        assert_eq!(asked, format!("-l JavaScript -e {file}\n"));
+        for answer in ["echo 1", "echo 0", "echo 22", "exit 1"] {
+            question(answer);
+            assert_eq!(problem(), Value::Null, "{answer}");
+        }
+        question("echo 2");
+        // It is there, so macOS allows it.
+        std::fs::write(programs.join("state"), "state = not running\n").unwrap();
+        assert_eq!(problem(), Value::Null);
+        std::fs::remove_file(programs.join("state")).unwrap();
+        assert_eq!(problem(), expected);
+        std::fs::remove_file(programs.join("osascript")).unwrap();
+        assert_eq!(problem(), Value::Null);
     }
 
     #[test]
@@ -2304,6 +2413,10 @@ esac"#;
         assert_eq!(computer.error(line), active);
         assert!(start.elapsed() < Duration::from_secs(5));
         drop(program);
+        // A program that another test starts can still have the socket for a moment.
+        eventually("the end of the socket", || {
+            UnixStream::connect(computer.path("nfs")).is_err()
+        });
         for is_there in [true, false] {
             if !is_there {
                 std::fs::remove_file(computer.path("nfs")).unwrap();
@@ -2396,6 +2509,85 @@ esac"#;
         let computer = Computer::mac("27.0");
         std::fs::remove_file(computer.path("SystemVersion.plist")).unwrap();
         assert!(computer.run("doctor").1.contains("later: missing\n"));
+    }
+
+    /// From macOS 27 on, nobody reads the data of another app until someone allows it.
+    #[test]
+    fn a_mac_can_refuse_the_browser() {
+        let computer = Computer::mac("27.0");
+        computer.youtube.add_program("deno");
+        let support = "Library/Application Support";
+        for folder in ["Firefox", "BraveSoftware/Brave-Browser"] {
+            for file in ["profiles.ini", "Local State", "refused"] {
+                computer.write(&format!("{support}/{folder}/{file}"), "");
+            }
+        }
+        let report = || {
+            let report: Value = serde_json::from_str(&computer.print("status --json")).unwrap();
+            (
+                report["browsers"].clone(),
+                report["browser_problem"].clone(),
+            )
+        };
+        // Firefox is not there anymore.
+        let brave = json!([{"label": "Brave", "value": "brave"}]);
+        let problem = "macOS does not let YTMusicFS read the data of Brave. Turn on Brave for \
+                       YTMusicFS in System Settings > Privacy & Security > Files & Folders.";
+        assert_eq!(report(), (brave.clone(), problem.into()));
+        let (code, output, _) = computer.run("doctor");
+        assert_eq!(code, Ok(1));
+        assert!(output.ends_with(&format!("cache dir writable: ok\n{problem}\n")));
+        assert_eq!(
+            computer.error("mount --foreground --mount-point music --browser brave"),
+            format!("Mount failed: {problem}")
+        );
+        let request = json!({"id": 1, "do": "search", "text": "x"}).to_string();
+        let (_, answer, _) = computer.answer("player", &request);
+        assert!(answer.contains(problem), "{answer}");
+
+        computer.print("config set browser firefox");
+        let gone = "macOS does not let YTMusicFS read the data of Firefox, because Firefox is not \
+                    installed. Choose another browser.";
+        assert_eq!(report(), (brave.clone(), gone.into()));
+
+        computer.print("config set browser brave");
+        let refused = format!("{support}/BraveSoftware/Brave-Browser/refused");
+        std::fs::remove_file(computer.path(&refused)).unwrap();
+        assert_eq!(report(), (brave, Value::Null));
+        computer.print("doctor");
+        computer.print("config set browser other");
+        assert_eq!(report().1, Value::Null);
+    }
+
+    #[test]
+    fn a_mac_can_refuse_the_folder_for_the_music() {
+        let mut computer = Computer::mac("27.0");
+        computer.write("Documents/refused", "");
+        // Nobody can make this one.
+        std::os::unix::fs::symlink("/missing/music", computer.path("Documents/music")).unwrap();
+        let mount = |computer: &Computer, folder: &str| {
+            computer.error(&format!(
+                "mount --foreground --mount-point {folder} --browser brave"
+            ))
+        };
+        let documents = computer.display("Documents");
+        let end = "in System Settings > Privacy & Security > Files & Folders.";
+        for (in_terminal, who) in [(false, "YTMusicFS"), (true, "your terminal")] {
+            computer.host.privacy.in_terminal = in_terminal;
+            for folder in ["Documents", "Documents/music"] {
+                let path = computer.display(folder);
+                assert_eq!(
+                    mount(&computer, folder),
+                    format!(
+                        "macOS does not let YTMusicFS use {path}. Choose another folder, or allow \
+                         this one for {who} {end}"
+                    )
+                );
+            }
+        }
+        computer.host.platform = Platform::Linux;
+        let error = mount(&computer, "Documents/music");
+        assert!(error.starts_with(&format!("Failed to create {documents}/music: ")));
     }
 
     #[test]

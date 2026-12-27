@@ -16,6 +16,28 @@ const QUESTION: &str = "[y/N] ";
 /// Leaves the sandbox of a Flatpak. A mount from inside it would not be visible outside.
 const LEAVE_SANDBOX: [&str; 2] = ["flatpak-spawn", "--host"];
 
+/// The pages of macOS's settings that the command sends people to.
+const PAGES: [(&str, &str); 3] = [
+    (
+        "System Settings > Privacy & Security > Files & Folders",
+        "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_FilesAndFolders",
+    ),
+    (
+        "System Settings > Privacy & Security > Full Disk Access",
+        "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles",
+    ),
+    (
+        "System Settings > General > Login Items & Extensions",
+        "x-apple.systempreferences:com.apple.LoginItems-Settings.extension",
+    ),
+];
+
+/// The address of the page that a message of the command names.
+pub fn settings_page(message: &str) -> Option<&'static str> {
+    let page = PAGES.iter().find(|(name, _)| message.contains(name));
+    page.map(|(_, address)| *address)
+}
+
 /// Everything `ytmusicfs status --json` says.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Report {
@@ -24,6 +46,8 @@ pub struct Report {
     pub default_mount_point: PathBuf,
     pub browser: Option<String>,
     pub browsers: Vec<Browser>,
+    /// What keeps the command from reading the browser.
+    pub browser_problem: Option<String>,
     pub active_mount: Option<PathBuf>,
     pub checks: Checks,
     pub fuse_install_command: Option<String>,
@@ -50,6 +74,8 @@ pub struct Service {
     pub available: bool,
     pub enabled: bool,
     pub broken: bool,
+    /// Why the system does not start it.
+    pub problem: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -321,6 +347,7 @@ pub mod tests {
     use std::cell::RefCell;
     use std::collections::HashMap;
     use tempfile::TempDir;
+    use ytmusicfs::system::{FILES_AND_FOLDERS, FULL_DISK_ACCESS, LOGIN_ITEMS};
 
     /// Stands in for `ytmusicfs`. It writes down what it is asked, and answers with the script
     /// that a test wrote for the first word.
@@ -372,6 +399,7 @@ pub mod tests {
                     {"label": "Brave", "value": "brave"},
                     {"label": "Firefox", "value": "firefox"},
                 ],
+                "browser_problem": null,
                 "active_mount": null,
                 "checks": {
                     "fusermount": true,
@@ -380,7 +408,9 @@ pub mod tests {
                     "cache_writable": true,
                 },
                 "fuse_install_command": "sudo apt install fuse3",
-                "service": {"available": true, "enabled": false, "broken": false},
+                "service": {
+                    "available": true, "enabled": false, "broken": false, "problem": null,
+                },
                 "cache": {"songs": 0, "bytes": 0},
             });
             change(&mut report);
@@ -665,5 +695,20 @@ pub mod tests {
         assert_eq!(result("nothing"), "");
         let plan = changes("- A\n  like:   id\n");
         assert_eq!(plan[0].replacement.as_deref(), Some("id"));
+    }
+
+    #[test]
+    fn the_command_and_the_window_name_the_same_pages() {
+        let pages = [
+            (FILES_AND_FOLDERS, "Privacy_FilesAndFolders"),
+            (FULL_DISK_ACCESS, "Privacy_AllFiles"),
+            (LOGIN_ITEMS, "com.apple.LoginItems-Settings.extension"),
+        ];
+        for (page, end) in pages {
+            let address = settings_page(&format!("Turn it on in {page}.")).unwrap();
+            assert!(address.starts_with("x-apple.systempreferences:"));
+            assert!(address.ends_with(end), "{address}");
+        }
+        assert_eq!(settings_page("brave is not logged in"), None);
     }
 }
