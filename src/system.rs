@@ -354,6 +354,29 @@ mod tests {
         assert!(is_refusal(&Errno::EPERM.into()));
     }
 
+    /// Starts this test again in a sandbox that refuses the folder, as the settings of macOS do.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_can_refuse_a_folder() {
+        const REFUSED: &str = "YTMUSICFS_TEST_REFUSED";
+        if let Some(folder) = std::env::var_os(REFUSED) {
+            assert!(refuses(Path::new(&folder)));
+            return;
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().canonicalize().unwrap();
+        let closed = path.display();
+        let rules =
+            format!(r#"(version 1) (allow default) (deny file-read-data (subpath "{closed}"))"#);
+        let status = std::process::Command::new("sandbox-exec")
+            .args(["-p", &rules])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "system::tests::a_mac_can_refuse_a_folder"])
+            .env(REFUSED, &path)
+            .status();
+        assert!(status.unwrap().success());
+    }
+
     #[test]
     fn only_a_mac_knows_its_apps() {
         assert_eq!(has_app("com.apple.Safari"), cfg!(target_os = "macos"));
