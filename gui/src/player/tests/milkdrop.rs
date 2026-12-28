@@ -19,7 +19,7 @@ fn with_panel(songs: &str) -> Settings {
 
 impl Stage {
     /// Lets this many pictures follow each other.
-    fn pictures(&mut self, count: u32) {
+    pub(super) fn pictures(&mut self, count: u32) {
         for _ in 0..count {
             self.cx.executor().advance_clock(PAUSE);
             self.settle();
@@ -27,7 +27,7 @@ impl Stage {
     }
 
     /// What the player wanted for the last pictures.
-    fn wishes(&mut self) -> Vec<Wish> {
+    pub(super) fn wishes(&mut self) -> Vec<Wish> {
         self.easel.wishes.lock().unwrap().clear();
         self.pictures(3);
         self.easel.wishes.lock().unwrap().clone()
@@ -88,8 +88,8 @@ fn the_panel_shows_the_newest_picture(cx: &TestAppContext) {
     let picture = |stage: &mut Stage| {
         stage.update(|player, window, cx| {
             let film = player.film.clone().unwrap();
-            let image = player.seen.update(Some(film.read(cx)), window).unwrap();
-            image.as_bytes(0).unwrap()[0]
+            let shot = player.seen.update(Some(film.read(cx)), window).unwrap();
+            shot.image.as_bytes(0).unwrap()[0]
         })
     };
     stage.pictures(1);
@@ -104,7 +104,7 @@ fn the_panel_shows_the_newest_picture(cx: &TestAppContext) {
     let is_loud = |wish: &Wish| wish.sound.iter().flatten().any(|ear| ear.abs() > 0.1);
     assert!(!stage.wishes().iter().any(is_loud));
     stage.press(Pane::Main, Act::Play);
-    listen(&stage.deck, 0.5);
+    stage.hear(0.5);
     assert!(stage.wishes().iter().any(is_loud));
 }
 

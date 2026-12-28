@@ -42,6 +42,7 @@ copy_licenses() {
         echo
         cat "$crates"symphonia-0.*/LICENSE
     } >"$folder/SYMPHONIA-LICENSE"
+    cp "$crates"re_rav1d-0.*/COPYING "$folder/RAV1D-LICENSE"
     cp milkdrop/LICENSES.txt "$folder/MILKDROP-LICENSES"
 }
 
@@ -119,7 +120,7 @@ case "${1:-}" in
         cp packaging/AppRun "$app/"
         cp "$programs"/ytmusicfs{,-gui} "$app/usr/bin/"
         cp -r "$programs/lib" "$app/usr/"
-        cp LICENSE "$programs"/{GPUI-LICENSE,SYMPHONIA-LICENSE,MILKDROP-LICENSES} \
+        cp LICENSE "$programs"/{GPUI-LICENSE,SYMPHONIA-LICENSE,RAV1D-LICENSE,MILKDROP-LICENSES} \
             "$share/licenses/ytmusicfs/"
         install -Dm644 -t "$share/metainfo" "packaging/$id.metainfo.xml"
         install -Dm644 -t "$share/applications" "packaging/$id.desktop"

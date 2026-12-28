@@ -22,7 +22,7 @@ fn set_mix(stage: &Stage, ids: &str) {
     answer(stage, "mix", &json!(tunes(ids)));
 }
 
-fn turn(stage: &Stage) -> u64 {
+pub(super) fn turn(stage: &Stage) -> u64 {
     stage.deck.status().turn
 }
 
@@ -405,7 +405,7 @@ fn similar_songs_can_come_late(cx: &TestAppContext) {
 
     // The last song is over, and so is the wait.
     stage.perform(Act::GoOn);
-    listen(&stage.deck, 3.5);
+    stage.hear(3.5);
     stage.until("the end", |player| player.status.end == Some(End::Finished));
     stage.perform(Act::GoOn);
     assert_eq!(add(&mut stage, now, "mono"), "a tone >mono");
@@ -419,7 +419,7 @@ fn silence_after_a_song_stays(cx: &TestAppContext) {
     stage.perform(Act::Play);
     let turn = turn(&stage);
     stage.perform(Act::StopAfter);
-    listen(&stage.deck, 3.5);
+    stage.hear(3.5);
     stage.until("the end", |player| player.status.end == Some(End::Finished));
     set_mix(&stage, "tone x");
     stage.perform(Act::GoOn);
@@ -447,7 +447,7 @@ fn nothing_goes_on_without_music(cx: &TestAppContext) {
     // This is an earlier end.
     stage.perform(Act::GoOn);
     stage.perform(Act::Play);
-    listen(&stage.deck, 3.5);
+    stage.hear(3.5);
     stage.until("the end", |player| player.status.end == Some(End::Finished));
     stage.perform(Act::GoOn);
     stage.tick(3);
@@ -602,7 +602,7 @@ fn stopped_music_does_not_go_on(cx: &TestAppContext) {
         stage.perform(Act::GoOn);
         stage.perform(Act::Play);
         let turn = turn(&stage);
-        listen(&stage.deck, 3.5);
+        stage.hear(3.5);
         stage.until("the end", |player| player.status.end == Some(End::Finished));
         stage.perform(act);
         stage.update(|player, _, _| similar_come(player, turn, tunes("x")));
@@ -631,7 +631,7 @@ fn the_music_goes_on_after_a_song_that_fails(cx: &TestAppContext) {
     set_mix(&stage, "tone missing mono");
     stage.perform(Act::Play);
     stage.listen(2.2);
-    listen(&stage.deck, 1.3);
+    stage.hear(1.3);
     stage.until("a similar song", |player| player.list.current() == Some(2));
     // YouTube can have forgotten the other one.
     assert_eq!(mixes(&stage), ["tone"]);
@@ -885,7 +885,7 @@ fn no_similar_song_is_left_out(cx: &TestAppContext) {
     let mut stage = Stage::new(&before, cx);
     stage.perform(Act::Play);
     let turn = turn(&stage);
-    listen(&stage.deck, 3.5);
+    stage.hear(3.5);
     stage.until("the end", |player| player.status.end == Some(End::Finished));
     stage.perform(Act::GoOn);
     let more: Vec<_> = (0..20).map(|_| "mono").collect();
@@ -949,7 +949,7 @@ fn songs_can_play_next(cx: &TestAppContext) {
     assert_eq!(stage.list(), ">tone c* a b");
     stage.update(|player, _, cx| player.add_next(tunes("mono"), cx));
     assert_eq!(stage.list(), ">tone mono c* a b");
-    listen(&stage.deck, 3.5);
+    stage.hear(3.5);
     stage.until("the next song", |player| player.list.current() == Some(1));
 }
 

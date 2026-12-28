@@ -15,13 +15,15 @@ use super::film::{Film, Seen, can_hide};
 use super::show::Step;
 use crate::frame;
 use crate::player::Player;
-use crate::player::controls::Pane;
+use crate::player::controls::{Act, Pane};
 use crate::player::settings::{STAYS, Settings};
 use crate::player::view::{act, key_name};
 use crate::theme::Theme;
 use crate::widgets::{Press, SPACE, button, row};
 
 pub const NAME: &str = "MilkDrop";
+/// What it is called while it shows one.
+pub const VIDEO: &str = "Video";
 /// Fills the screen, or not anymore.
 pub const WHOLE: &str = "Full screen";
 pub const LEAVE_WHOLE: &str = "Leave full screen";
@@ -47,6 +49,8 @@ pub struct Visual {
     is_for_whole: bool,
     /// Whether it fills the screen now.
     pub is_whole: bool,
+    /// What the desktop calls this window.
+    name: &'static str,
 }
 
 impl Visual {
@@ -80,6 +84,7 @@ impl Visual {
             is_waking: false,
             is_for_whole,
             is_whole: false,
+            name: NAME,
         }
     }
 
@@ -131,6 +136,14 @@ impl Visual {
         rest >= REST && !self.bar.contains_focused(window, cx)
     }
 
+    /// Does something in the player. Returns whether that is still there.
+    fn perform(&self, act: Act, cx: &mut Context<Self>) -> bool {
+        let done = self
+            .main
+            .update(cx, |player, window, cx| player.perform(act, window, cx));
+        done.is_ok()
+    }
+
     fn step(&self, step: Step, cx: &mut Context<Self>) {
         self.film.update(cx, |film, _| film.step = Some(step));
     }
@@ -170,10 +183,7 @@ impl Visual {
                 let Some(act) = act(name, Pane::Main) else {
                     return false;
                 };
-                let done = self
-                    .main
-                    .update(cx, |player, window, cx| player.perform(act, window, cx));
-                return done.is_ok();
+                return self.perform(act, cx);
             }
         }
         true
@@ -182,7 +192,8 @@ impl Visual {
     /// The name of the preset and the buttons.
     fn bar(&self, theme: Theme, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let settings = &self.player.read(cx).settings;
-        let preset = self.film.read(cx).preset;
+        let film = self.film.read(cx);
+        let (preset, is_video) = (film.preset, film.is_video());
         let can_hide = can_hide(preset, settings);
         let stays = STAYS.iter().find(|(stay, _)| *stay == settings.stay);
         let stays = stays.map_or("", |stay| stay.1);
@@ -215,6 +226,14 @@ impl Visual {
                 this.change(cx, |settings, _| settings.hidden_presets.clear());
             })
         });
+        let video = if settings.shows_video {
+            "Show MilkDrop"
+        } else {
+            "Show the video"
+        };
+        let video = Self::button("video", video, true, cx, |this, _, cx| {
+            this.perform(Act::Video, cx);
+        });
         let whole = Self::button("whole", whole, true, cx, |this, window, _| {
             this.fill_screen(window);
         });
@@ -229,7 +248,9 @@ impl Visual {
                 },
             )
         });
-        let buttons = buttons.into_iter().chain(all).chain([whole]).chain(back);
+        // Those of the presets mean nothing for a video.
+        let presets = buttons.into_iter().chain(all).filter(|_| !is_video);
+        let buttons = presets.chain([video, whole]).chain(back);
         div()
             .id("bar")
             .track_focus(&self.bar)
@@ -283,23 +304,29 @@ impl Render for Visual {
         self.film
             .update(cx, |film, cx| film.draw(place, stay, hidden, cx));
         let film = self.film.read(cx);
-        let (image, trouble) = (self.seen.update(Some(film), window), film.trouble.clone());
+        let name = if film.is_video() { VIDEO } else { NAME };
+        if std::mem::replace(&mut self.name, name) != name {
+            window.set_window_title(name);
+        }
+        let (shot, trouble) = (self.seen.update(Some(film), window), film.trouble());
         let theme = Theme::of(WindowAppearance::Dark);
         let is_quiet = self.is_quiet(window, cx);
         let size = Rc::clone(&self.size);
         let picture = canvas(
             move |place, _, _| size.set(place.size),
             move |place, (), window, _| {
-                if let Some(image) = image {
+                if let Some(shot) = shot {
+                    let place = shot.place(place);
                     let corners = Corners::default();
-                    let _too_large = window.paint_image(place, place, corners, image, 0, false);
+                    let _too_large =
+                        window.paint_image(place, place, corners, shot.image, 0, false);
                 }
             },
         );
         let picture = div()
             .id("picture")
             .role(Role::Image)
-            .aria_label(NAME)
+            .aria_label(name)
             .absolute()
             .size_full()
             .child(picture.size_full())
@@ -335,7 +362,7 @@ impl Render for Visual {
             window.set_client_inset(px(0.));
             div().size_full().child(body)
         } else {
-            frame::around(NAME, body, theme, window)
+            frame::around(name, body, theme, window)
         };
         // The frame has a button too.
         whole.on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -351,7 +378,6 @@ impl Render for Visual {
 mod tests {
     use super::*;
     use crate::frame::tests::focus_the_frame;
-    use crate::player::controls::Act;
     use crate::player::tests::{Stage, nodes, settings};
     use crate::sound::deck::State;
     use crate::visual::film::PAUSE;
@@ -463,7 +489,7 @@ mod tests {
                     visual.seen.update(Some(visual.film.read(cx)), window)
                 })
             });
-            let image = image.unwrap();
+            let image = image.unwrap().image;
             assert_eq!(image.size(0), size(2.into(), 1.into()));
             let bytes = image.as_bytes(0).unwrap();
             assert!(bytes.len() == 8 && bytes.iter().all(|byte| *byte == bytes[0]));

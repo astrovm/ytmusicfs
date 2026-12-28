@@ -15,9 +15,10 @@ use symphonia::core::io::MediaSource;
 
 use super::lock;
 use crate::backend::Backend;
+use crate::video::{Projector, Video};
 
 /// How much of a song is asked for at once.
-const PIECE: usize = 128 * 1024;
+const PIECE: u64 = 128 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Song {
@@ -263,11 +264,9 @@ impl Music {
         let open = json!({
             "do": "open", "song": song.id, "path": song.path, "seconds": song.seconds,
         });
-        let ((service, number), _) = self.ask(open)?;
+        let (opened, _) = self.ask(open)?;
         let mut file = SongFile {
-            music: self.clone(),
-            service,
-            number,
+            file: OpenFile::new(self, opened),
             size: 0,
             position: 0,
             start: 0,
@@ -275,6 +274,19 @@ impl Music {
         };
         file.fetch()?;
         Ok(file)
+    }
+
+    /// Opens the video of a song, if it has one. Finding it takes some seconds.
+    pub fn video(&self, song: &str) -> Result<Option<Video>, String> {
+        let (opened, mut answer) = self.ask(json!({"do": "video", "song": song}))?;
+        if answer.is_null() {
+            return Ok(None);
+        }
+        let file = OpenFile::new(self, opened);
+        let source = move |start, size| file.read_whole(start, size);
+        let projector = Projector::new(Arc::new(source))?;
+        let parts = read(answer["parts"].take())?;
+        Ok(Some(Video::new(projector, parts)))
     }
 }
 
@@ -379,12 +391,53 @@ fn listen(mut output: BufReader<ChildStdout>, waiting: &Mutex<Waiting>) {
     }
 }
 
-/// An open song, which is downloaded while it is read.
-pub struct SongFile {
+/// Something that the command has open for as long as this is there.
+struct OpenFile {
     music: Music,
     service: Arc<Service>,
     /// What the command calls it.
     number: u64,
+}
+
+impl OpenFile {
+    fn new(music: &Music, (service, number): Opened) -> Self {
+        Self {
+            music: music.clone(),
+            service,
+            number,
+        }
+    }
+
+    /// Reads bytes from a place, or less of them. The answer can have the size of all of it.
+    fn read(&self, start: u64, size: u64) -> Reply {
+        let request = json!({"do": "read", "file": self.number, "offset": start, "size": size});
+        self.service.ask(self.music.number(), request)
+    }
+
+    /// Reads so many bytes, or all until the end.
+    fn read_whole(&self, start: u64, size: u64) -> Result<Vec<u8>, String> {
+        let mut whole = Vec::new();
+        loop {
+            let done = whole.len() as u64;
+            let (_, bytes) = self.read(start + done, size - done)?;
+            whole.extend_from_slice(&bytes);
+            if bytes.is_empty() || whole.len() as u64 >= size {
+                return Ok(whole);
+            }
+        }
+    }
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        let request = json!({"do": "close", "file": self.number});
+        let _reply = self.service.send(self.music.number(), request);
+    }
+}
+
+/// An open song, which is downloaded while it is read.
+pub struct SongFile {
+    file: OpenFile,
     size: u64,
     position: u64,
     /// The last piece that was read, and where it starts.
@@ -395,10 +448,7 @@ pub struct SongFile {
 impl SongFile {
     /// Reads the piece at the current position.
     fn fetch(&mut self) -> Result<(), String> {
-        let request = json!({
-            "do": "read", "file": self.number, "offset": self.position, "size": PIECE,
-        });
-        let (answer, bytes) = self.service.ask(self.music.number(), request)?;
+        let (answer, bytes) = self.file.read(self.position, PIECE)?;
         self.size = answer["size"].as_u64().unwrap_or(self.size);
         (self.start, self.piece) = (self.position, bytes);
         Ok(())
@@ -445,18 +495,13 @@ impl MediaSource for SongFile {
     }
 }
 
-impl Drop for SongFile {
-    fn drop(&mut self) {
-        let request = json!({"do": "close", "file": self.number});
-        let _reply = self.service.send(self.music.number(), request);
-    }
-}
-
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::backend::tests::Fake;
+    use crate::video::tests::{STEPS, number};
+    use fake_youtube::eventually;
 
     fn music() -> (Fake, Music) {
         let fake = Fake::default();
@@ -712,9 +757,71 @@ mod tests {
     }
 
     #[test]
+    fn a_video_is_read_in_pieces() {
+        let (fake, music) = music();
+        std::fs::write(fake.path("video.json"), r#"{"parts":[[0,2000]]}"#).unwrap();
+        std::fs::write(fake.path("video"), STEPS).unwrap();
+        let mut video = music.video("song-id").unwrap().unwrap();
+        let mut picture = None;
+        eventually("a picture", || {
+            picture = video.show(0.5, std::time::Instant::now).unwrap();
+            picture.is_some()
+        });
+        let picture = picture.unwrap();
+        assert_eq!(number(&picture.pixels), 30);
+        let close = |request: &Value| request["do"] == "close";
+        let requests = fake.requests();
+        assert_eq!(requests[0], json!({"do": "video", "song": "song-id"}));
+        assert_eq!(
+            (&requests[1]["do"], &requests[1]["offset"]),
+            (&json!("read"), &json!(0))
+        );
+        assert!(!requests.iter().any(close));
+        drop(video);
+        eventually("the end of the video", || fake.requests().iter().any(close));
+
+        // The command sends less at once than someone wants.
+        let (opened, _) = music
+            .ask(json!({"do": "video", "song": "song-id"}))
+            .unwrap();
+        std::fs::write(fake.path("most"), "1000").unwrap();
+        let file = OpenFile::new(&music, opened);
+        assert_eq!(file.read_whole(100, 2100).unwrap(), STEPS[100..2200]);
+        assert_eq!(file.read_whole(2000, 5000).unwrap(), STEPS[2000..]);
+        assert!(file.read_whole(5000, 5000).unwrap().is_empty());
+        let places = fake.requests().into_iter();
+        let places = places.filter(|request| request["do"] == "read");
+        let places = places.map(|request| (request["offset"].clone(), request["size"].clone()));
+        let places: Vec<_> = places.collect();
+        let first = [(100, 2100), (1100, 1100), (2100, 100)];
+        assert_eq!(
+            places[..3],
+            first.map(|(at, size)| (json!(at), json!(size)))
+        );
+
+        std::fs::write(fake.path("video.json"), "{}").unwrap();
+        assert!(
+            music
+                .video("song-id")
+                .err()
+                .unwrap()
+                .starts_with("Unexpected answer: ")
+        );
+        std::fs::write(fake.path("video.json"), "null").unwrap();
+        eventually("the end of this one", || fake.requests().iter().any(close));
+        assert!(music.video("song-id").unwrap().is_none());
+        std::fs::write(fake.path("video.error"), "No network").unwrap();
+        assert_eq!(music.video("song-id").err(), Some("No network".into()));
+        // There was nothing to read or to close.
+        let requests = fake.requests().into_iter();
+        let does: Vec<_> = requests.map(|request| request["do"].clone()).collect();
+        assert_eq!(does, ["video", "video"]);
+    }
+
+    #[test]
     fn a_song_knows_why_its_command_ended() {
         let (fake, music) = music();
-        std::fs::write(fake.path("song"), vec![1; 2 * PIECE]).unwrap();
+        std::fs::write(fake.path("song"), vec![1; 2 * PIECE as usize]).unwrap();
         let mut file = music.open(&song()).unwrap();
         // The command ends without an answer.
         let error = music.find("x").unwrap_err();
