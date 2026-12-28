@@ -381,13 +381,16 @@ impl Player {
         self.list.swap(&mut self.similar.other);
         let settings = &mut self.settings;
         std::mem::swap(&mut settings.is_mix, &mut settings.is_other_mix);
-        if self.status.state == State::Stopped {
+        let is_stopped = self.status.state == State::Stopped;
+        if is_stopped {
             // This one does not start the music when the last song of the other one has failed, also
             // when nobody has counted that.
             self.similar.over = Some(self.status.turn);
             self.ended = self.last_end();
-        } else if let Some(song) = self.similar.plays.clone() {
-            // The list does not have to have it.
+        }
+        // The list does not have to have it.
+        let song = self.similar.plays.clone();
+        if let Some(song) = song.filter(|_| !is_stopped) {
             self.list.hold(song);
         }
         self.plan();
