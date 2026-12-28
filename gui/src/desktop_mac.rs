@@ -371,9 +371,10 @@ mod tests {
         drop(there);
         cx.cx.run_until_parked();
         assert!(is_gone.upgrade().is_none());
-        cx.cx.update(|cx| cx.dispatch_action(&About));
+        let other = cx.cx.add_empty_window();
+        other.dispatch_action(About);
         // Nor does one that was closed at once get a menu bar.
-        cx.cx.update(|cx| adapt(player, cx));
+        other.cx.update(|cx| adapt(player, cx));
     }
 
     /// The names in a menu, with `-` for a line, `*` for what is on and `>` for a menu.
