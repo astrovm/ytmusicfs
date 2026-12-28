@@ -1,9 +1,9 @@
 cask "ytmusicfs" do
   arch arm: "aarch64", intel: "x86_64"
 
-  version "0.4.0"
-  sha256 arm:   "710acc3ee77ffae6dee141b139eb66d4a624ff7b8017488b5eb00a3923125527",
-         intel: "795c09cc99b7cf487ae24bca85c338ce326742a1e7f536d8d8cb1977083773d8"
+  version "0.5.0"
+  sha256 arm:   "20477aef0925139e563bd59e278e4767daf5fe32071af7989af3bfd5fa479055",
+         intel: "fcc91698ecc43520d61f70cde1d98734b588e66427e01b2b989284fad62b8ad0"
 
   url "https://github.com/astrovm/ytmusicfs/releases/download/v#{version}/YTMusicFS-v#{version}-macos-#{arch}.zip"
   name "YTMusicFS"
