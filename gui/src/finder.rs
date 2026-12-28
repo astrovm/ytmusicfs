@@ -16,6 +16,7 @@ use crate::theme::Theme;
 use crate::widgets::{
     Press, SPACE, TextSize, announced, button, choice, row, settings_button, text,
 };
+use crate::window::finder_size;
 
 /// The title of the window.
 pub const NAME: &str = "YTMusicFS music";
@@ -79,6 +80,26 @@ impl Finder {
         finder
     }
 
+    /// Goes to a page that someone wants from outside. The window gets the size for it.
+    pub fn turn_to(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        let was_question = self.page.is_question();
+        self.show(page, window, cx);
+        if page.is_question() != was_question {
+            self.fit(window);
+        }
+    }
+
+    /// Gives the window the size for this page.
+    fn fit(&self, window: &mut Window) {
+        let text = if self.page.is_question() {
+            // Nothing in it scrolls, so it grows with its text.
+            self.text_size / TextSize::USUAL
+        } else {
+            1.
+        };
+        window.resize(finder_size(self.page).map(|side| side * text));
+    }
+
     /// Goes to a page.
     pub fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.page = page;
@@ -89,6 +110,7 @@ impl Finder {
             Page::Search | Page::Library => "Search for songs, or paste a link",
             Page::Jump => "Find in the playlist",
             Page::Preset => "Name of the preset",
+            Page::Time => "Time in the song, for example 1:30",
         };
         self.field.update(cx, |field, cx| field.reset(name, cx));
         window.focus(&self.field.focus_handle(cx), cx);
@@ -158,6 +180,19 @@ impl Finder {
                     player.settings.presets.insert(words, sliders);
                 });
                 window.remove_window();
+            }
+            Page::Time => {
+                let result = self.player.update(cx, |player, cx| {
+                    cx.notify();
+                    player.go_to_time(&words)
+                });
+                match result {
+                    Ok(()) => window.remove_window(),
+                    Err(error) => {
+                        self.message = Some((error.into(), true));
+                        cx.notify();
+                    }
+                }
             }
             Page::Search | Page::Library => {
                 self.page = Page::Search;
@@ -303,8 +338,11 @@ impl Finder {
         lines.collect()
     }
 
-    fn resize_text(&mut self, size: TextSize, cx: &mut Context<Self>) {
+    fn resize_text(&mut self, size: TextSize, window: &mut Window, cx: &mut Context<Self>) {
         self.text_size = size;
+        if self.page.is_question() {
+            self.fit(window);
+        }
         cx.notify();
     }
 
@@ -412,16 +450,18 @@ impl Render for Finder {
             Page::Search | Page::Library => "Search",
             Page::Jump => "Play",
             Page::Preset => "Save",
+            Page::Time => "Go",
         };
         let message = self.message.clone().map(|(words, failed)| {
             let color = if failed { theme.bad } else { theme.muted };
             let id = div()
                 .id("message")
+                .debug_selector(|| "message".into())
                 .role(Role::Status)
                 .aria_label(words.clone());
             let line = announced(id, Live::Polite).text_color(color);
             let line = line.child(words.clone());
-            let help = failed.then(|| {
+            let help = (failed && !page.is_question()).then(|| {
                 let ours = || {
                     let settings = Self::press(cx, |this, _, cx| {
                         this.player.update(cx, |player, cx| player.show_panel(cx));
@@ -440,7 +480,7 @@ impl Render for Finder {
                 .children(help)
         });
         let lines = match (page, &self.opened) {
-            (Page::Preset, _) => Vec::new(),
+            (Page::Preset | Page::Time, _) => Vec::new(),
             (Page::Jump, _) => self.jump(theme, cx),
             (_, Some(opened)) => Self::songs(opened, theme, cx),
             (Page::Library, None) => self.library(theme, cx),
@@ -461,7 +501,7 @@ impl Render for Finder {
             .p(SPACE)
             .bg(theme.background)
             .text_color(theme.text)
-            .when(page != Page::Preset, |body| {
+            .when(!page.is_question(), |body| {
                 let tabs = div().id("tabs").role(Role::TabList).child(row(tabs));
                 body.child(tabs)
             })
@@ -493,14 +533,18 @@ impl Render for Finder {
             |this, event: &KeyDownEvent, window, cx| {
                 let is_writing = this.field.focus_handle(cx).is_focused(window);
                 match key_name(&event.keystroke).as_str() {
-                    "enter" if is_writing => this.submit(window, cx),
+                    "enter" if is_writing => {
+                        // Otherwise it would write a space too.
+                        cx.stop_propagation();
+                        this.submit(window, cx);
+                    }
                     "escape" | "ctrl-w" => window.remove_window(),
                     "ctrl-q" => cx.quit(),
                     "ctrl-=" | "ctrl-+" | "ctrl-shift-=" | "ctrl-shift-+" => {
-                        this.resize_text(this.text_size.larger(), cx);
+                        this.resize_text(this.text_size.larger(), window, cx);
                     }
-                    "ctrl--" => this.resize_text(this.text_size.smaller(), cx),
-                    "ctrl-0" => this.resize_text(TextSize::USUAL, cx),
+                    "ctrl--" => this.resize_text(this.text_size.smaller(), window, cx),
+                    "ctrl-0" => this.resize_text(TextSize::USUAL, window, cx),
                     "shift-tab" => window.focus_prev(cx),
                     "tab" => window.focus_next(cx),
                     _ => {}
@@ -518,7 +562,7 @@ mod tests {
     use crate::player::controls::Act;
     use crate::player::tests::{Stage, nodes, settings};
     use crate::sound::deck::State;
-    use gpui::{KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext};
+    use gpui::{KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext, size};
     use serde_json::{Value, json};
     use ytmusicfs::system::FILES_AND_FOLDERS;
 
@@ -723,6 +767,41 @@ mod tests {
             let place = desk.cx.debug_bounds(name).unwrap();
             assert!(place.right() <= window.width, "{name}: {place:?}");
         }
+        assert_eq!(window, size(px(640.), px(640.)));
+    }
+
+    #[gpui::test]
+    fn a_small_window_grows_with_its_text(cx: &TestAppContext) {
+        let mut desk = Desk::new(Page::Time, "tone", cx);
+        let fit = |desk: &mut Desk| {
+            let wanted = desk.cx.update(|window, _| window.bounds().size);
+            desk.cx.simulate_resize(wanted);
+            wanted
+        };
+        desk.keys("ctrl-=");
+        assert_eq!(fit(&mut desk), size(px(540.), px(180.)));
+        for _ in 0..20 {
+            desk.keys("ctrl-=");
+        }
+        desk.cx.simulate_input("a");
+        desk.keys("enter");
+        assert!(desk.message().is_some());
+        let whole = fit(&mut desk);
+        assert_eq!(whole, size(px(960.), px(320.)));
+        for name in ["Go", "message"] {
+            let place = desk.cx.debug_bounds(name).unwrap();
+            let is_inside = place.right() <= whole.width && place.bottom() <= whole.height;
+            assert!(is_inside, "{name}: {place:?}");
+        }
+        // A page with a list scrolls, and the other question needs the same.
+        for (page, expected) in [
+            (Page::Search, 640.),
+            (Page::Preset, 320.),
+            (Page::Time, 320.),
+        ] {
+            desk.stage.perform(Act::Find(page));
+            assert_eq!(fit(&mut desk).height, px(expected));
+        }
     }
 
     #[gpui::test]
@@ -849,6 +928,40 @@ mod tests {
         assert_eq!(desk.stage.others().len(), 0);
         let presets = desk.stage.read(|player| player.settings.presets.clone());
         assert_eq!(presets["Loud"].bands, [12.; 10]);
+    }
+
+    #[gpui::test]
+    fn a_time_in_the_song_can_be_written(cx: &TestAppContext) {
+        let mut desk = Desk::new(Page::Time, "tone", cx);
+        assert!(!desk.has("Library") && !desk.has("Play: tone"));
+        let failed = |words: &str| Some((words.to_owned(), true));
+        desk.cx.simulate_input("0:0");
+        desk.keys("backspace enter");
+        assert_eq!(desk.message(), failed("Write a time, for example 1:30"));
+        // The settings have nothing to do with that.
+        assert!(!desk.has("Open the settings"));
+        desk.cx.simulate_input("2");
+        desk.click("Go");
+        assert_eq!(desk.message(), failed("No song plays now"));
+        desk.stage.perform(Act::Play);
+        desk.write("");
+        desk.keys("backspace");
+        desk.cx.simulate_input("4");
+        desk.keys("enter");
+        assert_eq!(desk.message(), failed("The song has only 0:03"));
+        desk.keys("backspace");
+        desk.cx.simulate_input("2");
+        desk.keys("enter");
+        assert_eq!(desk.stage.others().len(), 0);
+        assert_eq!(
+            (desk.stage.state(), desk.stage.seconds()),
+            (State::Playing, 2.)
+        );
+        // The end is a part of the song too.
+        desk.stage.perform(Act::Find(Page::Time));
+        desk.stage.other().simulate_input("3");
+        desk.stage.other().simulate_keystrokes("enter");
+        assert_eq!(desk.stage.others().len(), 0);
     }
 
     #[gpui::test]

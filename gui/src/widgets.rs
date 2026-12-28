@@ -44,6 +44,15 @@ impl TextSize {
     }
 }
 
+/// How many times larger a text is than another one.
+impl std::ops::Div for TextSize {
+    type Output = f32;
+
+    fn div(self, other: Self) -> f32 {
+        self.0 / other.0
+    }
+}
+
 /// Asks the control that has the keyboard where it is.
 #[derive(Clone, Debug, Default, PartialEq, gpui::Action)]
 #[action(namespace = ytmusicfs, no_json)]
@@ -114,14 +123,14 @@ pub fn control(
 
 /// A button. The `main` one is what most people want next.
 pub fn button(
-    id: &'static str,
-    name: &'static str,
+    id: impl Into<ElementId>,
+    name: impl Into<SharedString>,
     main: bool,
     theme: Theme,
     press: Option<Press>,
 ) -> Stateful<Div> {
-    let enabled = press.is_some();
-    control(id, name, Role::Button, theme, press)
+    let (name, enabled) = (name.into(), press.is_some());
+    control(id, &name, Role::Button, theme, press)
         .px(SPACE)
         .child(name)
         .map(|button| {
@@ -181,8 +190,8 @@ pub fn choice(
 
 /// Something that is on or off, with its name to the left.
 pub fn switch(
-    id: &'static str,
-    name: &'static str,
+    id: impl Into<ElementId>,
+    name: impl Into<SharedString>,
     on: bool,
     theme: Theme,
     press: Option<Press>,
@@ -198,7 +207,8 @@ pub fn switch(
         .bg(if on { theme.accent } else { theme.muted })
         .when(on, |track| track.justify_end())
         .child(knob);
-    control(id, name, Role::Switch, theme, press)
+    let name = name.into();
+    control(id, &name, Role::Switch, theme, press)
         .aria_toggled(if on { Toggled::True } else { Toggled::False })
         .justify_between()
         .child(name)

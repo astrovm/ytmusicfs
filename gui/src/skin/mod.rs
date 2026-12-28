@@ -14,7 +14,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use canvas::{Canvas, Color, Rect, rgb};
-use sprites::{LETTER_HEIGHT, LETTER_WIDTH, SHEETS, Sheet, Sprite};
+use sprites::{
+    LETTER_HEIGHT, LETTER_WIDTH, LIST_BOTTOM, LIST_BOTTOM_LEFT, LIST_BOTTOM_RIGHT, LIST_CLOSE,
+    LIST_LEFT, LIST_RIGHT, LIST_TOP, LIST_TOP_LEFT, LIST_TOP_RIGHT, PANEL_BOTTOM,
+    PANEL_BOTTOM_LEFT, PANEL_BOTTOM_RIGHT, PANEL_CLOSE, PANEL_LAST_LEFT, PANEL_LAST_RIGHT,
+    PANEL_LEFT, PANEL_LEFT_END, PANEL_LETTER_HEIGHT, PANEL_LETTERS, PANEL_LINE, PANEL_RIGHT,
+    PANEL_RIGHT_END, PANEL_TITLE, PANEL_TOP_LEFT, PANEL_TOP_RIGHT, SHEETS, Sheet, Sprite,
+};
 
 /// Made by `scripts/default-skin.py`.
 const USUAL: &[u8] = include_bytes!("../../assets/default.wsz");
@@ -114,6 +120,8 @@ pub struct Skin {
     pub list: ListStyle,
     /// What can be seen of the windows that have a shape.
     shapes: [Option<Canvas>; SHAPES.len()],
+    /// Where the letters for the title of a panel are, without and with the keyboard.
+    letters: [Vec<Rect>; 2],
 }
 
 static DEFAULT: LazyLock<Arc<Skin>> = LazyLock::new(|| {
@@ -155,13 +163,21 @@ impl Skin {
         let sheets = SHEETS.map(|(sheet, _)| {
             picture(files, sheet).map_or_else(|| missing(sheet), |(_, picture)| picture)
         });
+        let mut sheets = Vec::from(sheets);
+        let has = |sheet| picture(files, sheet).is_some();
+        if has(Sheet::List) && !has(Sheet::Panel) {
+            // It is older than the panels. One of another skin would look strange.
+            let [list, text] = [Sheet::List, Sheet::Text].map(|sheet| &sheets[sheet as usize]);
+            sheets[Sheet::Panel as usize] = panel(list, text);
+        }
         let text = |name| {
             files
                 .get(name)
                 .map(|file| String::from_utf8_lossy(file).into_owned())
         };
         Self {
-            sheets: sheets.into(),
+            letters: PANEL_LETTERS.map(|row| letters(&sheets[Sheet::Panel as usize], row)),
+            sheets,
             has_minus: picture(files, Sheet::Digits)
                 .map_or_else(|| usual.is_none(), |(name, _)| name == "nums_ex"),
             colors: colors(&text("viscolor.txt").unwrap_or_default()),
@@ -214,6 +230,22 @@ impl Skin {
             );
             canvas.draw(self.sheet(Sheet::Text), part, x + start, y);
         }
+    }
+
+    /// The title of a panel, which can have the letters from A to Z.
+    #[must_use]
+    pub fn title(&self, text: &str, has_focus: bool) -> Canvas {
+        let letters = &self.letters[usize::from(has_focus)];
+        let find = |letter: u8| letters.get(usize::from(letter.wrapping_sub(b'A')));
+        let parts: Vec<_> = text.bytes().filter_map(find).collect();
+        let width = parts.iter().map(|part| part.width).sum();
+        let mut title = Canvas::new(width, PANEL_LETTER_HEIGHT);
+        let mut x = 0;
+        for part in parts {
+            title.draw(self.sheet(Sheet::Panel), *part, x, 0);
+            x += part.width;
+        }
+        title
     }
 
     /// Cuts a window into its shape.
@@ -290,6 +322,108 @@ fn picture(files: &Files, sheet: Sheet) -> Option<(&'static str, Canvas)> {
         })
     });
     pictures.next()
+}
+
+/// No letter in the title of a panel is wider.
+const WIDEST: i32 = 20;
+
+/// The letters for the title of a panel in this row. Each one ends where the color of the first
+/// pixel is again.
+fn letters(sheet: &Canvas, row: i32) -> Vec<Rect> {
+    let between = sheet.get(0, row);
+    let mut start = 1;
+    let letters = ('A'..='Z').map(|_| {
+        let end = (start..sheet.width()).find(|x| sheet.get(*x, row) == between);
+        let end = end.unwrap_or(sheet.width()).max(start);
+        // Without letters, there is only one color, or all of them.
+        let width = if end - start > WIDEST { 0 } else { end - start };
+        let letter = Rect::new(start, row, width, PANEL_LETTER_HEIGHT);
+        start = end + 1;
+        letter
+    });
+    letters.collect()
+}
+
+/// Makes the frame of a panel from the parts of the playlist, which has the same measures.
+fn panel(list: &Canvas, text: &Canvas) -> Canvas {
+    /// No skin has this color between its letters.
+    const BETWEEN: Color = [3, 2, 1, 255];
+    let mut panel = Canvas::new(194, 109);
+    for (focus, letters) in PANEL_LETTERS.into_iter().enumerate() {
+        let line = LIST_TOP[focus].place;
+        for part in [PANEL_LINE, PANEL_LEFT_END, PANEL_TITLE, PANEL_RIGHT_END] {
+            let place = part[focus].place;
+            panel.draw(list, line, place.x, place.y);
+        }
+        let corner = PANEL_TOP_LEFT[focus].place;
+        panel.draw(list, LIST_TOP_LEFT[focus].place, corner.x, corner.y);
+        let corner = PANEL_TOP_RIGHT[focus].place;
+        panel.draw(list, LIST_TOP_RIGHT[focus].place, corner.x, corner.y);
+        // A panel cannot be only its title, so nothing is where the button for that was.
+        let button = Rect::new(line.x + 4, line.y, 9, 14);
+        panel.draw(list, button, corner.x + 4, corner.y);
+        // And nothing scrolls below it.
+        let edge = Rect::new(line.x, line.y + 14, 25 - PANEL_RIGHT.place.width, 6);
+        panel.draw(list, edge, corner.x, corner.y + 14);
+
+        panel.fill(Rect::new(0, letters, panel.width(), 1), BETWEEN);
+        for index in 0..26 {
+            let x = 1 + index * (LETTER_WIDTH + 1);
+            let letter = Rect::new(index * LETTER_WIDTH, 0, LETTER_WIDTH, LETTER_HEIGHT);
+            panel.draw(text, letter, x, letters);
+            let last = Rect::new(letter.x, LETTER_HEIGHT - 1, LETTER_WIDTH, 1);
+            panel.draw(text, last, x, letters + LETTER_HEIGHT);
+        }
+    }
+    let (left, right) = (LIST_LEFT.place, LIST_RIGHT.place);
+    for part in [PANEL_LEFT, PANEL_LAST_LEFT] {
+        let Rect {
+            x,
+            y,
+            width,
+            height,
+        } = part.place;
+        panel.draw(list, Rect::new(left.x, left.y, width, height), x, y);
+    }
+    for part in [PANEL_RIGHT, PANEL_LAST_RIGHT] {
+        let Rect {
+            x,
+            y,
+            width,
+            height,
+        } = part.place;
+        // The rest of it is where the playlist scrolls.
+        panel.draw(
+            list,
+            Rect::new(right.right() - width, right.y, width, height),
+            x,
+            y,
+        );
+    }
+    for (part, from, column) in [
+        (PANEL_BOTTOM_LEFT, LIST_BOTTOM_LEFT, 0),
+        (PANEL_BOTTOM, LIST_BOTTOM, 0),
+        (PANEL_BOTTOM_RIGHT, LIST_BOTTOM_RIGHT, 25),
+    ] {
+        let (from, part) = (from.place, part.place);
+        for row in 0..part.height {
+            // Above these rows are the buttons of the playlist.
+            let y = from.bottom() - (part.height - row).min(6);
+            let from = Rect::new(from.x + column, y, part.width, 1);
+            panel.draw(list, from, part.x, part.y + row);
+        }
+    }
+    // The corner that shows where to pull.
+    let (from, part) = (LIST_BOTTOM_RIGHT.place, PANEL_BOTTOM_RIGHT.place);
+    let corner = Rect::new(from.right() - 12, from.bottom() - 12, 12, 12);
+    panel.draw(list, corner, part.right() - 12, part.bottom() - 12);
+    panel.draw(
+        list,
+        LIST_CLOSE.place,
+        PANEL_CLOSE.place.x,
+        PANEL_CLOSE.place.y,
+    );
+    panel
 }
 
 /// The colors of the spectrum analyzer that come with Winamp skins without their own.
@@ -465,6 +599,44 @@ pub fn can_write(text: &str) -> bool {
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
+impl Skin {
+    /// The skin of this app without some of its files, or with others.
+    fn changed(change: impl FnOnce(&mut Files)) -> Arc<Self> {
+        let mut files = zipped(std::io::Cursor::new(USUAL)).unwrap();
+        change(&mut files);
+        Arc::new(Self::new(&files, Some(&DEFAULT)))
+    }
+
+    /// One from before there were panels.
+    pub fn old() -> Arc<Self> {
+        Self::changed(|files| {
+            files.remove("gen.png").unwrap();
+        })
+    }
+
+    /// One whose panels have these colors where their sides end.
+    pub fn with_ends(left: Color, right: Color) -> Arc<Self> {
+        let mut skin = Self::changed(|_| {});
+        let new = Arc::get_mut(&mut skin).unwrap();
+        for (part, color) in [(PANEL_LAST_LEFT, left), (PANEL_LAST_RIGHT, right)] {
+            new.sheets[Sheet::Panel as usize].fill(part.place, color);
+        }
+        skin
+    }
+
+    /// One whose panels have no titles.
+    pub fn without_letters() -> Arc<Self> {
+        let mut skin = Self::changed(|_| {});
+        let sheet = Sheet::Panel as usize;
+        let new = Arc::get_mut(&mut skin).unwrap();
+        new.sheets[sheet].fill(Rect::new(0, 88, 210, 21), rgb(1, 2, 3));
+        new.letters = PANEL_LETTERS.map(|row| letters(&new.sheets[sheet], row));
+        skin
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::canvas::tests::{BLUE, RED, encoded};
     use super::*;
@@ -584,6 +756,59 @@ mod tests {
         assert!(has_minus(&["nums_ex.bmp", "numbers.bmp"]));
         assert!(!has_minus(&["numbers.bmp"]));
         assert!(Skin::usual().has_minus);
+    }
+
+    #[test]
+    fn the_title_of_a_panel_has_letters_of_any_width() {
+        let mut sheet = Canvas::new(80, 109);
+        let [still, active] = PANEL_LETTERS;
+        // Between the letters is red, and the row says how wide they are.
+        for (row, widths) in [(active, [3, 0, 20, 21]), (still, [1, 1, 1, 1])] {
+            sheet.fill(Rect::new(0, row, 80, 7), BLUE);
+            let mut x = 0;
+            for width in widths {
+                sheet.fill(Rect::new(x, row, 1, 1), RED);
+                x += 1 + width;
+            }
+            sheet.fill(Rect::new(x, row, 1, 1), RED);
+        }
+        let main = encoded(&plain(RED, 275, 116), Bmp);
+        let files = [
+            ("main.bmp", main.as_slice()),
+            ("gen.bmp", &encoded(&sheet, Bmp)),
+        ];
+        let skin = Skin::load(write_folder(&files).path()).unwrap();
+        let width = |text, has_focus| skin.title(text, has_focus).width();
+        assert_eq!(["A", "B", "C"].map(|text| width(text, true)), [3, 0, 20]);
+        assert_eq!(width("ACA", true), 26);
+        assert_eq!(width("ACA", false), 3);
+        // Nothing is that wide, and the others are not there. Only capital letters are.
+        assert_eq!(
+            ["D", "E", "Z", "a", "@", "["].map(|text| width(text, true)),
+            [0; 6]
+        );
+        assert!(skin.title("AC", true) == plain(BLUE, 23, 7));
+        assert_eq!(skin.title("", true).width(), 0);
+    }
+
+    #[test]
+    fn older_skins_get_a_panel_from_their_playlist() {
+        let main = encoded(&plain(RED, 275, 116), Bmp);
+        let list = encoded(&plain(BLUE, 280, 186), Bmp);
+        let panel = encoded(&plain(RED, 194, 109), Bmp);
+        let color = |files: &[(&str, &[u8])]| {
+            let mut all = vec![("main.bmp", main.as_slice())];
+            all.extend(files);
+            let skin = Skin::load(write_folder(&all).path()).unwrap();
+            skin.color(PANEL_LINE[1], 3)
+        };
+        assert_eq!(color(&[("pledit.bmp", &list)]), Some(BLUE));
+        assert_eq!(
+            color(&[("pledit.bmp", &list), ("gen.bmp", &panel)]),
+            Some(RED)
+        );
+        // The playlist is that of this app too.
+        assert_eq!(color(&[]), Skin::usual().color(PANEL_LINE[1], 3));
     }
 
     #[test]

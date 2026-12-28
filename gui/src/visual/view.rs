@@ -2,31 +2,29 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::accesskit::ActionData;
 use gpui::{
     AccessibleAction, App, ClickEvent, Context, Corners, Div, Entity, FocusHandle, KeyDownEvent,
-    MouseDownEvent, MouseMoveEvent, Pixels, RenderImage, Role, SharedString, Size, Stateful,
-    Window, WindowAppearance, WindowHandle, canvas, div, prelude::*, px, rgb,
+    MouseDownEvent, MouseMoveEvent, Pixels, Role, Size, Stateful, Window, WindowAppearance,
+    WindowHandle, canvas, div, prelude::*, px, rgb,
 };
-use image::{Frame, ImageBuffer};
 
-use super::show::{self, Artist, Picture, Step, Wish};
+use super::film::{Film, Seen, can_hide};
+use super::show::Step;
 use crate::frame;
+use crate::player::Player;
 use crate::player::controls::Pane;
 use crate::player::settings::{STAYS, Settings};
 use crate::player::view::{act, key_name};
-use crate::player::{Player, Services};
-use crate::sound::Frame as Sound;
-use crate::sound::deck::{Deck, State};
 use crate::theme::Theme;
 use crate::widgets::{Press, SPACE, button, row};
 
 pub const NAME: &str = "MilkDrop";
-/// The shortest time between two pictures. Most screens show 60 in a second.
-const PAUSE: Duration = Duration::from_millis(11);
+/// Fills the screen, or not anymore.
+pub const WHOLE: &str = "Full screen";
+pub const LEAVE_WHOLE: &str = "Leave full screen";
 /// How long the buttons stay after the pointer moved.
 const REST: Duration = Duration::from_secs(3);
 
@@ -34,34 +32,29 @@ pub struct Visual {
     player: Entity<Player>,
     /// The window of the player, for its keys.
     main: WindowHandle<Player>,
-    deck: Arc<Deck>,
+    film: Entity<Film>,
+    seen: Seen,
     focus: FocusHandle,
-    /// Not here before it has started and while it draws.
-    artist: Option<Artist>,
-    image: Option<Arc<RenderImage>>,
-    preset: SharedString,
     /// The name of the preset and the buttons, to know when one of them has the keyboard.
     bar: FocusHandle,
-    /// Why there are no pictures.
-    trouble: Option<SharedString>,
-    step: Option<Step>,
     /// How much of the window the picture has. The desktop can leave the frame to the window.
     size: Rc<Cell<Size<Pixels>>>,
-    /// What the last picture heard.
-    sound: Vec<Sound>,
-    /// When the last picture was drawn.
-    drawn: Instant,
     /// When someone used the pointer or the keyboard here.
     touched: Instant,
     /// Whether the pointer went down while the buttons were not there.
     is_waking: bool,
+    /// It is only here to fill the screen, and the pictures go back to the player after that.
+    is_for_whole: bool,
+    /// Whether it fills the screen now.
+    pub is_whole: bool,
 }
 
 impl Visual {
     pub fn new(
         player: Entity<Player>,
         main: WindowHandle<Player>,
-        services: &Services,
+        film: Entity<Film>,
+        is_for_whole: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -70,123 +63,29 @@ impl Visual {
         // A button that is gone or disabled takes the focus with it.
         cx.on_focus_lost(window, |this, window, cx| this.focus.focus(window, cx))
             .detach();
-        let start = Arc::clone(&services.artist);
-        let artist = cx.background_spawn(async move { start() });
-        cx.spawn(async move |this, cx| {
-            let artist = artist.await;
-            this.update(cx, |this, cx| {
-                match artist {
-                    Ok(artist) => this.artist = Some(artist),
-                    Err(error) => this.trouble = Some(format!("{error:#}").into()),
-                }
-                cx.notify();
-            })
-        })
-        .detach();
+        cx.observe(&film, |_, _, cx| cx.notify()).detach();
+        if is_for_whole {
+            window.toggle_fullscreen();
+        }
         let now = cx.background_executor().now();
         Self {
             player,
             main,
-            deck: Arc::clone(&services.deck),
+            film,
+            seen: Seen::default(),
             focus,
-            artist: None,
-            image: None,
-            preset: SharedString::default(),
             bar: cx.focus_handle(),
-            trouble: None,
-            step: None,
             size: Rc::new(Cell::new(window.viewport_size())),
-            sound: Vec::new(),
-            drawn: now,
             touched: now,
             is_waking: false,
+            is_for_whole,
+            is_whole: false,
         }
     }
 
-    /// Draws the next picture in the background. It begins when the last one goes to the screen,
-    /// so nothing is drawn while nobody sees the window.
-    fn draw(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(mut artist) = self.artist.take() else {
-            return;
-        };
-        let now = cx.background_executor().now();
-        let size = self.size.get();
-        let pixels = |length: Pixels| f32::from(length) * window.scale_factor();
-        let settings = &self.player.read(cx).settings;
-        let wish = Wish {
-            size: (pixels(size.width), pixels(size.height)),
-            step: self.step.take(),
-            stay: settings.stay.map(|stay| Duration::from_secs(stay.into())),
-            hidden: settings.hidden_presets.clone(),
-            sound: self.listen(now),
-            now,
-        };
-        let pause = PAUSE.saturating_sub(now - self.drawn);
-        let pause = cx.background_executor().timer(pause);
-        let picture = cx.background_spawn(async move {
-            pause.await;
-            let picture = artist(&wish);
-            (artist, picture)
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let (artist, picture) = picture.await;
-            this.update_in(cx, |this, window, cx| {
-                this.drawn = cx.background_executor().now();
-                match picture {
-                    Ok(picture) => {
-                        this.artist = Some(artist);
-                        this.put(picture, window);
-                    }
-                    Err(error) => this.trouble = Some(format!("{error:#}").into()),
-                }
-                cx.notify();
-            })
-        })
-        .detach();
-    }
-
-    /// The sound of this moment, or nothing while there is none.
-    fn listen(&mut self, now: Instant) -> Vec<Sound> {
-        if self.deck.status().state != State::Playing {
-            return Vec::new();
-        }
-        let sound = self.deck.heard(now);
-        // The song waits for the rest of it.
-        if sound == self.sound {
-            return Vec::new();
-        }
-        self.sound.clone_from(&sound);
-        sound
-    }
-
-    fn put(&mut self, picture: Picture, window: &mut Window) {
-        let Picture {
-            width,
-            height,
-            pixels,
-            name,
-        } = picture;
-        self.preset = name.into();
-        let buffer = ImageBuffer::from_raw(width, height, pixels).unwrap_or_default();
-        let image = Arc::new(RenderImage::new([Frame::new(buffer)]));
-        if let Some(old) = self.image.replace(image) {
-            // Only fails for images that are not there.
-            let _missing = window.drop_image(old);
-        }
-    }
-
-    fn change(&self, cx: &mut Context<Self>, change: impl FnOnce(&mut Settings)) {
+    fn change(&self, cx: &mut Context<Self>, change: impl FnOnce(&mut Settings, &mut App)) {
         self.player
-            .update(cx, |player, _| change(&mut player.settings));
-    }
-
-    /// Goes on without this preset, also the next time.
-    fn hide(&mut self, cx: &mut Context<Self>) {
-        let name = self.preset.to_string();
-        self.change(cx, |settings| {
-            settings.hidden_presets.insert(name);
-        });
-        self.step = Some(Step::Next);
+            .update(cx, |player, cx| change(&mut player.settings, cx));
     }
 
     /// A button that does something when it `is_on`.
@@ -232,6 +131,25 @@ impl Visual {
         rest >= REST && !self.bar.contains_focused(window, cx)
     }
 
+    fn step(&self, step: Step, cx: &mut Context<Self>) {
+        self.film.update(cx, |film, _| film.step = Some(step));
+    }
+
+    /// Fills the screen, or not anymore.
+    pub fn fill_screen(&self, window: &mut Window) {
+        if self.is_for_whole && window.is_fullscreen() {
+            window.remove_window();
+        } else {
+            window.toggle_fullscreen();
+        }
+    }
+
+    /// Closes the window. MilkDrop can go on in the player.
+    fn close(&self, goes_on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.change(cx, |settings, _| settings.has_milkdrop = goes_on);
+        window.remove_window();
+    }
+
     /// Returns whether the key means something here.
     fn type_key(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.focus.is_focused(window) && ["enter", "space"].contains(&name) {
@@ -239,12 +157,13 @@ impl Visual {
             return false;
         }
         match name {
-            "space" => self.step = Some(Step::Next),
-            "backspace" => self.step = Some(Step::Previous),
-            "h" => self.step = Some(Step::Cut),
-            "alt-enter" | "f11" => window.toggle_fullscreen(),
-            "escape" if window.is_fullscreen() => window.toggle_fullscreen(),
-            "escape" | "ctrl-shift-k" => window.remove_window(),
+            "space" => self.step(Step::Next, cx),
+            "backspace" => self.step(Step::Previous, cx),
+            "h" => self.step(Step::Cut, cx),
+            "alt-enter" | "f11" => self.fill_screen(window),
+            "escape" if window.is_fullscreen() => self.fill_screen(window),
+            "escape" => window.remove_window(),
+            "ctrl-shift-k" => self.close(false, window, cx),
             "tab" => window.focus_next(cx),
             "shift-tab" => window.focus_prev(cx),
             name => {
@@ -263,39 +182,54 @@ impl Visual {
     /// The name of the preset and the buttons.
     fn bar(&self, theme: Theme, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let settings = &self.player.read(cx).settings;
-        let can_hide = self.image.is_some() && show::count(&settings.hidden_presets) > 1;
+        let preset = self.film.read(cx).preset;
+        let can_hide = can_hide(preset, settings);
         let stays = STAYS.iter().find(|(stay, _)| *stay == settings.stay);
         let stays = stays.map_or("", |stay| stay.1);
         let whole = if window.is_fullscreen() {
-            "Leave full screen"
+            LEAVE_WHOLE
         } else {
-            "Full screen"
+            WHOLE
         };
         let step = |id, name, step| {
-            Self::button(id, name, true, cx, move |this, _, _| this.step = Some(step))
+            Self::button(id, name, true, cx, move |this, _, cx| this.step(step, cx))
         };
         let buttons = [
             step("previous", "Previous", Step::Previous),
             step("next", "Next", Step::Next),
             Self::button("stay", stays, true, cx, |this, _, cx| {
-                this.change(cx, |settings| {
+                this.change(cx, |settings, _| {
                     let now = STAYS.iter().position(|(stay, _)| *stay == settings.stay);
                     settings.stay = STAYS[(now.unwrap_or(0) + 1) % STAYS.len()].0;
                 });
             }),
             Self::button("hide", "Do not show again", can_hide, cx, |this, _, cx| {
-                this.hide(cx);
+                let film = this.film.clone();
+                this.change(cx, |settings, cx| {
+                    film.update(cx, |film, _| film.hide(settings));
+                });
             }),
         ];
         let all = (!settings.hidden_presets.is_empty()).then(|| {
             Self::button("all", "Show all again", true, cx, |this, _, cx| {
-                this.change(cx, |settings| settings.hidden_presets.clear());
+                this.change(cx, |settings, _| settings.hidden_presets.clear());
             })
         });
-        let whole = Self::button("whole", whole, true, cx, |_, window, _| {
-            window.toggle_fullscreen();
+        let whole = Self::button("whole", whole, true, cx, |this, window, _| {
+            this.fill_screen(window);
         });
-        let buttons = buttons.into_iter().chain(all).chain([whole]);
+        let back = (!self.is_for_whole).then(|| {
+            Self::button(
+                "back",
+                "Show in the player",
+                true,
+                cx,
+                |this, window, cx| {
+                    this.close(true, window, cx);
+                },
+            )
+        });
+        let buttons = buttons.into_iter().chain(all).chain([whole]).chain(back);
         div()
             .id("bar")
             .track_focus(&self.bar)
@@ -316,9 +250,9 @@ impl Visual {
                 div()
                     .id("preset")
                     .role(Role::Label)
-                    .aria_label(self.preset.clone())
+                    .aria_label(preset)
                     .truncate()
-                    .child(self.preset.clone()),
+                    .child(preset),
             )
             .child(row(buttons.map(IntoElement::into_any_element)))
     }
@@ -342,10 +276,16 @@ where
 
 impl Render for Visual {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.draw(window, cx);
+        let pixels = |length: Pixels| f32::from(length) * window.scale_factor();
+        let place = self.size.get().map(pixels);
+        let settings = &self.player.read(cx).settings;
+        let (stay, hidden) = (settings.stay, settings.hidden_presets.clone());
+        self.film
+            .update(cx, |film, cx| film.draw(place, stay, hidden, cx));
+        let film = self.film.read(cx);
+        let (image, trouble) = (self.seen.update(Some(film), window), film.trouble.clone());
         let theme = Theme::of(WindowAppearance::Dark);
         let is_quiet = self.is_quiet(window, cx);
-        let image = self.image.clone();
         let size = Rc::clone(&self.size);
         let picture = canvas(
             move |place, _, _| size.set(place.size),
@@ -363,12 +303,12 @@ impl Render for Visual {
             .absolute()
             .size_full()
             .child(picture.size_full())
-            .on_click(|event, window, _| {
+            .on_click(cx.listener(|this, event: &ClickEvent, window, _| {
                 if event.click_count() == 2 {
-                    window.toggle_fullscreen();
+                    this.fill_screen(window);
                 }
-            });
-        let trouble = self.trouble.clone().map(|trouble| {
+            }));
+        let trouble = trouble.map(|trouble| {
             div()
                 .id("trouble")
                 .role(Role::Alert)
@@ -390,7 +330,8 @@ impl Render for Visual {
                 self.bar(theme, window, cx)
                     .when(is_quiet, |bar| bar.opacity(0.)),
             );
-        let whole = if window.is_fullscreen() {
+        self.is_whole = window.is_fullscreen();
+        let whole = if self.is_whole {
             window.set_client_inset(px(0.));
             div().size_full().child(body)
         } else {
@@ -412,6 +353,9 @@ mod tests {
     use crate::frame::tests::focus_the_frame;
     use crate::player::controls::Act;
     use crate::player::tests::{Stage, nodes, settings};
+    use crate::sound::deck::State;
+    use crate::visual::film::PAUSE;
+    use crate::visual::show::{self, Wish};
     use gpui::{KeyUpEvent, Keystroke, Modifiers, MouseButton, TestAppContext, VisualTestContext};
     use gpui::{point, size};
     use std::collections::BTreeSet;
@@ -429,7 +373,7 @@ mod tests {
         }
 
         fn with(mut stage: Stage) -> Self {
-            stage.perform(Act::Milkdrop);
+            stage.perform(Act::OwnWindow);
             let cx = stage.other();
             cx.simulate_accessibility_activation();
             let window = stage.others()[0].downcast::<Visual>().unwrap();
@@ -437,6 +381,15 @@ mod tests {
             let mut wall = Self { stage, visual, cx };
             wall.wait(PAUSE);
             wall
+        }
+
+        /// Another window after this one was closed.
+        fn again(self) -> Self {
+            let mut stage = self.stage;
+            // Only this test still has it.
+            drop(self.visual);
+            stage.draw();
+            Self::with(stage)
         }
 
         fn wait(&mut self, time: Duration) {
@@ -504,9 +457,12 @@ mod tests {
     fn pictures_follow_each_other(cx: &TestAppContext) {
         let mut wall = Wall::new(&settings("tone"), cx);
         let picture = |wall: &mut Wall| {
-            let image = wall
-                .visual
-                .read_with(wall.cx, |visual, _| visual.image.clone());
+            let visual = wall.visual.clone();
+            let image = wall.cx.update(|window, cx| {
+                visual.update(cx, |visual, cx| {
+                    visual.seen.update(Some(visual.film.read(cx)), window)
+                })
+            });
             let image = image.unwrap();
             assert_eq!(image.size(0), size(2.into(), 1.into()));
             let bytes = image.as_bytes(0).unwrap();
@@ -673,8 +629,8 @@ mod tests {
         let mut press = press_with(
             wall.visual.clone(),
             Rc::new(
-                |visual: &mut Visual, _: &mut Window, _: &mut Context<Visual>| {
-                    visual.step = Some(Step::Cut);
+                |visual: &mut Visual, _: &mut Window, cx: &mut Context<Visual>| {
+                    visual.step(Step::Cut, cx);
                 },
             ),
         );
@@ -784,12 +740,8 @@ mod tests {
         }
         wall.keys("escape");
         assert!(!wall.is_open());
-        // It opens and closes with the same keys.
-        wall.stage.keys("ctrl-shift-k");
-        let mut wall = Wall {
-            cx: wall.stage.other(),
-            ..wall
-        };
+        // The keys that open it in the player close it.
+        let mut wall = wall.again();
         wall.keys("ctrl-shift-k");
         assert!(!wall.is_open());
     }
@@ -832,7 +784,7 @@ mod tests {
         wall.keys("escape");
 
         trouble(&wall.stage, None);
-        let mut wall = Wall::with(wall.stage);
+        let mut wall = wall.again();
         assert!(!alert(&mut wall, "It broke"));
         trouble(&wall.stage, Some("It broke"));
         wall.wait(PAUSE);

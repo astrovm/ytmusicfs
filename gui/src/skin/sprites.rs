@@ -19,10 +19,11 @@ pub enum Sheet {
     Equalizer,
     EqualizerShade,
     List,
+    Panel,
 }
 
 /// The names of the files. The first one that a skin has is used.
-pub const SHEETS: [(Sheet, &[&str]); 14] = [
+pub const SHEETS: [(Sheet, &[&str]); 15] = [
     (Sheet::Main, &["main"]),
     (Sheet::Title, &["titlebar"]),
     (Sheet::Buttons, &["cbuttons"]),
@@ -37,6 +38,7 @@ pub const SHEETS: [(Sheet, &[&str]); 14] = [
     (Sheet::Equalizer, &["eqmain"]),
     (Sheet::EqualizerShade, &["eq_ex"]),
     (Sheet::List, &["pledit"]),
+    (Sheet::Panel, &["gen"]),
 ];
 
 /// A part of a sheet.
@@ -210,6 +212,28 @@ pub const LIST_SHADE_RIGHT: Pair = pair(Sheet::List, (50, 14), (99, 57), (99, 42
 pub const LIST_CLOSE: Sprite = sprite(Sheet::List, 52, 42, 9, 9);
 pub const LIST_TO_SHADE: Sprite = sprite(Sheet::List, 62, 42, 9, 9);
 pub const LIST_FROM_SHADE: Sprite = sprite(Sheet::List, 150, 42, 9, 9);
+
+/// The parts of a panel with any size, which later versions of Winamp have. The title is between
+/// two ends, and the lines beside it can have any length.
+pub const PANEL_TOP_LEFT: Pair = pair(Sheet::Panel, (25, 20), (0, 21), (0, 0));
+pub const PANEL_LINE: Pair = pair(Sheet::Panel, (25, 20), (104, 21), (104, 0));
+pub const PANEL_LEFT_END: Pair = pair(Sheet::Panel, (25, 20), (26, 21), (26, 0));
+pub const PANEL_TITLE: Pair = pair(Sheet::Panel, (25, 20), (52, 21), (52, 0));
+pub const PANEL_RIGHT_END: Pair = pair(Sheet::Panel, (25, 20), (78, 21), (78, 0));
+pub const PANEL_TOP_RIGHT: Pair = pair(Sheet::Panel, (25, 20), (130, 21), (130, 0));
+pub const PANEL_LEFT: Sprite = sprite(Sheet::Panel, 127, 42, 11, 29);
+pub const PANEL_RIGHT: Sprite = sprite(Sheet::Panel, 139, 42, 8, 29);
+/// The last parts of the sides above the bottom.
+pub const PANEL_LAST_LEFT: Sprite = sprite(Sheet::Panel, 158, 42, 11, 24);
+pub const PANEL_LAST_RIGHT: Sprite = sprite(Sheet::Panel, 170, 42, 8, 24);
+pub const PANEL_BOTTOM_LEFT: Sprite = sprite(Sheet::Panel, 0, 42, 125, 14);
+pub const PANEL_BOTTOM: Sprite = sprite(Sheet::Panel, 127, 72, 25, 14);
+pub const PANEL_BOTTOM_RIGHT: Sprite = sprite(Sheet::Panel, 0, 57, 125, 14);
+pub const PANEL_CLOSE: Sprite = sprite(Sheet::Panel, 148, 42, 9, 9);
+/// The letters of the title without and with the keyboard, from A to Z. They have any width, and
+/// one pixel between them.
+pub const PANEL_LETTERS: [i32; 2] = [96, 88];
+pub const PANEL_LETTER_HEIGHT: i32 = 7;
 
 /// The buttons that open from the bottom of the playlist, from top to bottom, and the bar on
 /// their left.

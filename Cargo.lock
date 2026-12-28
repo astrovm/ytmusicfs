@@ -7336,7 +7336,7 @@ dependencies = [
 
 [[package]]
 name = "ytmusicfs"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -7364,7 +7364,7 @@ dependencies = [
 
 [[package]]
 name = "ytmusicfs-gui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -7378,12 +7378,14 @@ dependencies = [
  "milkdrop",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "pulseaudio",
  "rustfft",
  "serde",
  "serde_json",
  "symphonia",
  "tempfile",
+ "uuid",
  "ytmusicfs",
  "zip",
 ]

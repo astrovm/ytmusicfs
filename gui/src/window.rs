@@ -2,14 +2,15 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext as _, AsyncApp, Bounds, Entity, GraphicalEnvironment, Pixels, QuitMode, Size,
-    Task, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
-    WindowHandle, WindowOptions, WindowingRequest, px,
+    App, AppContext as _, AsyncApp, Bounds, Entity, GraphicalEnvironment, Pixels, PlatformDisplay,
+    QuitMode, Size, Task, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
+    WindowDecorations, WindowHandle, WindowOptions, WindowingRequest, px,
 };
 
 use crate::backend::Backend;
@@ -22,6 +23,7 @@ use crate::player::{Places, Player, Services};
 use crate::sound::deck::Deck;
 use crate::sound::music::Music;
 use crate::sound::output;
+use crate::visual::film::Film;
 use crate::visual::show;
 use crate::visual::view::{self, Visual};
 
@@ -57,7 +59,11 @@ fn options(title: &str, usual: Size<Pixels>, screen: Bounds<Pixels>) -> WindowOp
 
 /// The player draws everything itself, up to its edges.
 fn player_options(settings: &Settings, screen: Bounds<Pixels>) -> WindowOptions {
+    let whole = controls::whole(settings);
+    let bounds = Bounds::centered_at(screen.center(), whole);
     WindowOptions {
+        // Its size already depends on the screen.
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: None,
         window_decorations: Some(WindowDecorations::Client),
         window_background: WindowBackgroundAppearance::Transparent,
@@ -66,20 +72,21 @@ fn player_options(settings: &Settings, screen: Bounds<Pixels>) -> WindowOptions 
             appears_transparent: true,
             ..TitlebarOptions::default()
         }),
-        ..options("YTMusicFS", controls::whole(settings), screen)
+        ..options("YTMusicFS", whole, screen)
     }
 }
 
-/// Opens the window with the mount, the cache and the browser.
+/// Opens the settings.
 pub fn open_panel(
     backend: Backend,
     music: Music,
+    player: Entity<Player>,
     cx: &mut App,
 ) -> Task<anyhow::Result<WindowHandle<Panel>>> {
     let options = options(panel::NAME, panel::USUAL, Bounds::maximized(None, cx));
     cx.open_window(options, |window, cx| {
         desktop::show(window);
-        let panel = cx.new(|cx| Panel::new(backend, window, cx));
+        let panel = cx.new(|cx| Panel::new(backend, player, window, cx));
         let mut known = None;
         let watch = cx.observe(&panel, move |panel, cx| {
             let new = panel.read(cx).sources();
@@ -95,17 +102,33 @@ pub fn open_panel(
     })
 }
 
-/// The size of the window that finds music.
-const FINDER: Size<Pixels> = Size {
-    width: px(640.),
-    height: px(640.),
-};
+/// The size of the window that finds music. It is small when it only asks for something.
+#[must_use]
+pub const fn finder_size(page: Page) -> Size<Pixels> {
+    let (width, height) = if page.is_question() {
+        (480., 160.)
+    } else {
+        (640., 640.)
+    };
+    Size {
+        width: px(width),
+        height: px(height),
+    }
+}
 
 /// The size of the window with MilkDrop.
 const VISUAL: Size<Pixels> = Size {
     width: px(800.),
     height: px(600.),
 };
+
+fn finder_options(page: Page, screen: Bounds<Pixels>) -> WindowOptions {
+    let size = finder_size(page);
+    WindowOptions {
+        window_min_size: Some(size.min(&panel::SMALLEST)),
+        ..options(crate::finder::NAME, size, screen)
+    }
+}
 
 /// Opens the window that finds music.
 pub fn open_finder(
@@ -114,7 +137,7 @@ pub fn open_finder(
     player: &Entity<Player>,
     cx: &mut App,
 ) -> Task<anyhow::Result<WindowHandle<Finder>>> {
-    let options = options(crate::finder::NAME, FINDER, Bounds::maximized(None, cx));
+    let options = finder_options(page, Bounds::maximized(None, cx));
     let player = player.clone();
     cx.open_window(options, move |window, cx| {
         desktop::show(window);
@@ -122,17 +145,18 @@ pub fn open_finder(
     })
 }
 
-/// Opens the window with MilkDrop.
+/// Opens the window with MilkDrop, maybe only to fill the screen.
 pub fn open_visual(
     player: Entity<Player>,
     main: WindowHandle<Player>,
-    services: Services,
+    film: Entity<Film>,
+    is_for_whole: bool,
     cx: &mut App,
 ) -> Task<anyhow::Result<WindowHandle<Visual>>> {
     let options = options(view::NAME, VISUAL, Bounds::maximized(None, cx));
     cx.open_window(options, move |window, cx| {
         desktop::show(window);
-        cx.new(|cx| Visual::new(player, main, &services, window, cx))
+        cx.new(|cx| Visual::new(player, main, film, is_for_whole, window, cx))
     })
 }
 
@@ -145,12 +169,25 @@ async fn open(cx: &mut AsyncApp, services: Services) -> anyhow::Result<WindowHan
     Ok(window)
 }
 
+/// The size of the first screen. Wayland does not say which one that is, so it can also be the
+/// last one with the player, or the largest one.
+fn known(
+    first: Option<Size<Pixels>>,
+    last: Option<Size<Pixels>>,
+    others: impl Iterator<Item = Size<Pixels>>,
+) -> Option<Size<Pixels>> {
+    let largest = || others.reduce(|one, other| one.max(&other));
+    first.or(last).or_else(largest)
+}
+
 /// Opens the player as it was left.
 pub fn open_player(services: Services, cx: &mut App) -> Task<anyhow::Result<WindowHandle<Player>>> {
     panel::setup(cx);
     let screen = Bounds::maximized(None, cx);
     let mut settings = Settings::load(&services.places.settings);
-    settings.fit(f32::from(screen.size.height));
+    let size = |display: Rc<dyn PlatformDisplay>| display.visible_bounds().size;
+    let others = cx.displays().into_iter().map(size);
+    settings.screen = known(cx.primary_display().map(size), settings.screen, others);
     let options = player_options(&settings, screen);
     cx.open_window(options, move |window, cx| {
         desktop::show(window);
@@ -257,8 +294,50 @@ mod tests {
     }
 
     #[test]
-    fn the_player_has_no_frame() {
+    fn a_window_with_one_question_is_small() {
         let screen = Bounds::new(Point::default(), size(px(1920.), px(1080.)));
+        for (page, usual, smallest) in [
+            (Page::Search, (640., 640.), (360., 400.)),
+            (Page::Time, (480., 160.), (360., 160.)),
+            (Page::Preset, (480., 160.), (360., 160.)),
+        ] {
+            let options = finder_options(page, screen);
+            let size_of = |(width, height)| size(px(width), px(height));
+            let bounds = options.window_bounds.unwrap().get_bounds();
+            assert_eq!(bounds.size, size_of(usual));
+            assert_eq!(options.window_min_size, Some(size_of(smallest)));
+        }
+    }
+
+    #[test]
+    fn the_largest_screen_counts_when_none_is_the_first() {
+        let one = |width: f32, height: f32| size(px(width), px(height));
+        let others = || [one(1., 4.), one(3., 2.)].into_iter();
+        let (first, last) = (Some(one(1., 1.)), Some(one(2., 2.)));
+        assert_eq!(known(first, last, others()), first);
+        assert_eq!(known(None, last, others()), last);
+        assert_eq!(known(None, None, others()), Some(one(3., 4.)));
+        assert_eq!(known(None, None, std::iter::empty()), None);
+    }
+
+    #[gpui::test]
+    fn the_player_is_never_larger_than_the_screen(cx: &TestAppContext) {
+        for (chosen, fitting) in [(None, 200), (Some(400), 250), (Some(100), 100)] {
+            let before = Settings {
+                size: chosen,
+                ..Settings::default()
+            };
+            let stage = Stage::new(&before, cx);
+            let now = stage.read(|player| (player.settings.size, player.settings.size()));
+            // A larger screen can come later.
+            assert_eq!(now, (chosen, fitting));
+        }
+    }
+
+    #[test]
+    fn the_player_has_no_frame() {
+        // Wayland does not always say how large the screen is.
+        let screen = Bounds::new(Point::default(), size(px(1024.), px(400.)));
         let options = player_options(&settings(""), screen);
         assert_eq!(options.window_decorations, Some(WindowDecorations::Client));
         assert_eq!(

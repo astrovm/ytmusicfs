@@ -36,8 +36,16 @@ fn main() -> ExitCode {
             ("a_person_plays_music", a_person_plays_music),
         ]);
     } else {
-        let stay_above = the_windows_stay_above_others;
-        tests.push(("the_windows_stay_above_others", stay_above));
+        tests.extend([
+            (
+                "the_windows_stay_above_others",
+                the_windows_stay_above_others as fn(),
+            ),
+            (
+                "a_player_that_grows_stays_on_the_screen",
+                a_player_that_grows_stays_on_the_screen,
+            ),
+        ]);
     }
     let filters: Vec<_> = std::env::args()
         .skip(1)
@@ -111,7 +119,7 @@ impl Screen {
         settle();
     }
 
-    /// Uses the pointer at a place in the player.
+    /// Uses the pointer at a place in the player, which has 175% of its original size here.
     fn point(&self, x: u32, y: u32, words: &str) {
         let find = "search --name ^YTMusicFS$ mousemove --window %1";
         self.act(&format!("{find} {x} {y} {words}"));
@@ -289,34 +297,113 @@ impl Drop for Closed {
     }
 }
 
-/// Only the desktop knows this, and only on a Mac anyone can ask it. The settings must not open
-/// behind the player, and it must not cover them when they fill the screen, or move.
-fn the_windows_stay_above_others() {
-    // The level, the width and the top of each window that can be seen.
-    const LOOK: &str = "
-        ObjC.import('CoreGraphics');
-        function run([program]) {
-            const all = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0);
-            return ObjC.deepUnwrap(ObjC.castRefToObject(all))
-                .filter(window => window.kCGWindowOwnerPID == program)
-                .map(({kCGWindowLayer, kCGWindowBounds: {Width, Y}}) => [kCGWindowLayer, Width, Y])
-                .map(numbers => numbers.map(Math.round).join(' '))
-                .join('\\n');
-        }";
-    // Holds Command, and presses the key with this number.
-    const PRESS: &str = "
-        ObjC.import('CoreGraphics');
-        function run([program, key]) {
-            const programs = Application('System Events').processes;
-            programs.whose({unixId: Number(program)})[0].frontmost = true;
-            for (const isDown of [true, false]) {
-                const event = $.CGEventCreateKeyboardEvent(null, Number(key), isDown);
-                $.CGEventSetFlags(event, $.kCGEventFlagMaskCommand);
-                $.CGEventPostToPid(program, event);
-            }
-        }";
+/// A window that can be seen on a Mac. Only the desktop knows these, and only there anyone can ask it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Seen {
+    level: i32,
+    width: i32,
+    height: i32,
+    top: i32,
+}
+
+impl Seen {
+    /// Whether it fills the screen.
+    const fn is_full(&self) -> bool {
+        self.width > 1000
+    }
+
+    /// Whether it is the player in its smallest size.
+    fn is_player(&self) -> bool {
+        (270..280).contains(&self.width)
+    }
+}
+
+/// The player on the real screen of a Mac.
+struct MacPlayer {
+    window: Closed,
+    /// It writes there until its end.
+    _output: BufReader<PipeReader>,
+}
+
+impl MacPlayer {
     const COMMA: &str = "43";
     const Q: &str = "12";
+    const EQUALS: &str = "24";
+
+    fn open(user: &User, settings: &str) -> Self {
+        fs::create_dir_all(user.path(".config/ytmusicfs")).unwrap();
+        fs::write(user.path(".config/ytmusicfs/player.json"), settings).unwrap();
+        let (window, output) = user.open("", &[]);
+        let player = Self {
+            window: Closed(window),
+            _output: output,
+        };
+        eventually("the player", || !player.look().is_empty());
+        settle();
+        player
+    }
+
+    fn ask(&self, script: &str, word: &str) -> String {
+        let mut ask = Command::new("osascript");
+        let program = self.window.0.id().to_string();
+        ask.args(["-l", "JavaScript", "-e", script, &program, word]);
+        let output = ask.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn look(&self) -> Vec<Seen> {
+        const LOOK: &str = "
+            ObjC.import('CoreGraphics');
+            function run([program]) {
+                const all = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0);
+                return ObjC.deepUnwrap(ObjC.castRefToObject(all))
+                    .filter(window => window.kCGWindowOwnerPID == program)
+                    .map(({kCGWindowLayer, kCGWindowBounds: {Width, Height, Y}}) =>
+                        [kCGWindowLayer, Width, Height, Y])
+                    .map(numbers => numbers.map(Math.round).join(' '))
+                    .join('\\n');
+            }";
+        let seen = self.ask(LOOK, "");
+        let numbers = seen
+            .split_whitespace()
+            .map(|number| number.parse().unwrap());
+        let numbers: Vec<i32> = numbers.collect();
+        let windows = numbers.as_chunks().0.iter();
+        let windows = windows.map(|&[level, width, height, top]| Seen {
+            level,
+            width,
+            height,
+            top,
+        });
+        windows.collect()
+    }
+
+    /// Holds Command, and presses the key with this number.
+    fn press(&self, key: &str) {
+        const PRESS: &str = "
+            ObjC.import('CoreGraphics');
+            function run([program, key]) {
+                const programs = Application('System Events').processes;
+                programs.whose({unixId: Number(program)})[0].frontmost = true;
+                for (const isDown of [true, false]) {
+                    const event = $.CGEventCreateKeyboardEvent(null, Number(key), isDown);
+                    $.CGEventSetFlags(event, $.kCGEventFlagMaskCommand);
+                    $.CGEventPostToPid(program, event);
+                }
+            }";
+        self.ask(PRESS, key);
+    }
+
+    fn quit(mut self) {
+        self.press(Self::Q);
+        assert_eq!(self.window.0.wait().unwrap().code(), Some(0));
+    }
+}
+
+/// The settings must not open behind the player, and it must not cover them when they fill the
+/// screen, or move.
+fn the_windows_stay_above_others() {
     const FILL_SCREEN: &str = "
         function run([program, isFull]) {
             const programs = Application('System Events').processes;
@@ -325,75 +412,75 @@ fn the_windows_stay_above_others() {
             settings.attributes.byName('AXFullScreen').value = isFull == 'yes';
         }";
     let user = User::new();
-    fs::create_dir_all(user.path(".config/ytmusicfs")).unwrap();
     for (is_above, level) in [(false, 0), (true, 3)] {
-        let saved = format!(r#"{{"is_double": false, "is_above": {is_above}}}"#);
-        fs::write(user.path(".config/ytmusicfs/player.json"), saved).unwrap();
-        let (window, _output) = user.open("", &[]);
-        let mut window = Closed(window);
-        let program = window.0.id().to_string();
-        let ask = |script: &str, key: &str| {
-            let mut ask = Command::new("osascript");
-            ask.args(["-l", "JavaScript", "-e", script, &program, key]);
-            let output = ask.output().unwrap();
-            assert!(output.status.success(), "{output:?}");
-            String::from_utf8(output.stdout).unwrap()
-        };
-        let look = || -> Vec<[i32; 3]> {
-            let seen = ask(LOOK, "");
-            let numbers = seen
-                .split_whitespace()
-                .map(|number| number.parse().unwrap());
-            let numbers: Vec<_> = numbers.collect();
-            numbers.as_chunks().0.to_vec()
-        };
-        let is_full = |window: &[i32; 3]| window[1] > 1000;
-        eventually("the player", || !look().is_empty());
-        settle();
-        let alone = look();
-        ask(PRESS, COMMA);
+        let saved = format!(r#"{{"size": 100, "is_above": {is_above}}}"#);
+        let player = MacPlayer::open(&user, &saved);
+        let alone = player.look();
+        player.press(MacPlayer::COMMA);
         eventually("the settings, if this test may press keys", || {
-            look().len() == 2
+            player.look().len() == 2
         });
         settle();
-        let both = look();
-        ask(FILL_SCREEN, "yes");
-        eventually("the large settings", || look().iter().any(is_full));
+        let both = player.look();
+        player.ask(FILL_SCREEN, "yes");
+        eventually("the large settings", || {
+            player.look().iter().any(Seen::is_full)
+        });
         settle();
-        let full = look();
-        ask(FILL_SCREEN, "no");
+        let full = player.look();
+        player.ask(FILL_SCREEN, "no");
         eventually("the usual windows", || {
-            let windows = look();
-            windows.len() == 2 && !windows.iter().any(is_full)
+            let windows = player.look();
+            windows.len() == 2 && !windows.iter().any(Seen::is_full)
         });
         settle();
-        let after = look();
-        ask(PRESS, Q);
-        assert_eq!(window.0.wait().unwrap().code(), Some(0));
-        let levels = |windows: &[[i32; 3]]| -> Vec<i32> {
-            windows.iter().map(|[level, ..]| *level).collect()
-        };
+        let after = player.look();
+        player.quit();
+        let levels =
+            |windows: &[Seen]| -> Vec<i32> { windows.iter().map(|window| window.level).collect() };
         assert_eq!(
             (levels(&alone), levels(&both)),
             (vec![level], vec![level; 2])
         );
-        let is_player = |[_, width, _]: &[i32; 3]| (270..280).contains(width);
-        assert!(alone.iter().all(is_player), "{alone:?}");
-        assert!(!full.iter().any(is_player), "{full:?}");
-        let top = |windows: &[[i32; 3]]| {
-            let player = windows.iter().find(|window| is_player(window));
-            player.map(|[_, _, top]| *top)
+        assert!(alone.iter().all(Seen::is_player), "{alone:?}");
+        assert!(!full.iter().any(Seen::is_player), "{full:?}");
+        let top = |windows: &[Seen]| {
+            let player = windows.iter().find(|window| window.is_player());
+            player.map(|player| player.top)
         };
         assert_eq!(top(&after), top(&both));
     }
+}
+
+/// A window grows to the right and down, so the desktop alone would let it go over the edge.
+fn a_player_that_grows_stays_on_the_screen() {
+    const HEIGHT: &str = "
+        ObjC.import('CoreGraphics');
+        function run() {
+            return $.CGDisplayBounds($.CGMainDisplayID()).size.height;
+        }";
+    let user = User::new();
+    let player = MacPlayer::open(&user, r#"{"size": 100}"#);
+    let screen: i32 = player.ask(HEIGHT, "").trim().parse().unwrap();
+    let small = player.look()[0];
+    // The largest one that this screen has place for.
+    for _ in 0..7 {
+        player.press(MacPlayer::EQUALS);
+        settle();
+    }
+    let large = player.look()[0];
+    player.quit();
+    assert!(small.top + large.height > screen, "{small:?} {large:?}");
+    assert!(large.top >= 0, "{large:?}");
+    assert!(large.top + large.height <= screen, "{large:?} {screen}");
 }
 
 fn a_person_mounts_and_unmounts() {
     let (user, screen) = (User::new(), Screen::new());
     let mut window = user.open_and_wait(&screen);
     user.open_settings(&screen, "ctrl+p");
-    // Home, Cache, Logs, Mount.
-    screen.press("Tab Tab Tab Tab Return");
+    // Player, Folder. Then Cache, Logs, Mount.
+    screen.press("Tab Tab Return Tab Tab Tab Return");
     let song = user.path("Music/ytmusic/playlists/Mix/Artist - One.m4a");
     eventually("the mount", || song.exists());
     assert!(fs::read(&song).unwrap() == audio(700_000, 1));
@@ -404,8 +491,8 @@ fn a_person_mounts_and_unmounts() {
     assert!(user.is_mounted());
     let mut window = user.open_and_wait(&screen);
     user.open_settings(&screen, "ctrl+p");
-    // Home, Cache, Logs, Open folder, Unmount.
-    screen.press("Tab Tab Tab Tab Tab Return");
+    // Player, Folder. Then Cache, Logs, Open folder, Unmount.
+    screen.press("Tab Tab Return Tab Tab Tab Tab Return");
     eventually("the end of the mount", || !user.is_mounted());
     // Only this window closes.
     screen.press("ctrl+w");
@@ -442,14 +529,14 @@ fn a_person_plays_music() {
     // The button that plays it again. The other window was in front of it.
     screen.press("Escape");
     screen.focus("YTMusicFS");
-    screen.point(50, 97, "click 1");
+    screen.point(88, 170, "click 1");
     eventually("the song again", || length() > 4.);
     // These ask the desktop for something, and here is none.
-    screen.point(150, 7, "mousedown 1 mousemove_relative 5 5 mouseup 1");
-    screen.point(14, 36, "click 1");
+    screen.point(262, 12, "mousedown 1 mousemove_relative 5 5 mouseup 1");
+    screen.point(24, 63, "click 1");
     screen.press("alt+m");
     // A menu leads to the settings.
-    let to_settings = "alt+f Down Down Down Down Down Down Down Down Down Down Return";
+    let to_settings = "alt+f Up Up Up Return";
     user.open_settings(&screen, to_settings);
     screen.press("ctrl+w");
     screen.focus("YTMusicFS");
@@ -461,15 +548,17 @@ fn a_person_plays_music() {
     let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
     assert_eq!(saved["shades"], serde_json::json!([false, false, false]));
 
-    // MilkDrop opens and closes with the same keys, and it has the keys of the player.
+    // MilkDrop opens in the player, and two clicks let it fill the screen. It has the keys of the
+    // player there.
     let mut window = user.open_and_wait(&screen);
     screen.press("ctrl+shift+k");
+    settle();
+    screen.point(600, 200, "click --repeat 2 1");
     screen.focus("MilkDrop");
     screen.press("space F11");
-    settle();
-    screen.press("ctrl+shift+k");
     screen.focus("YTMusicFS");
-    screen.press("ctrl+shift+k");
+    settle();
+    screen.press("ctrl+Tab ctrl+Tab ctrl+Tab space F11");
     screen.focus("MilkDrop");
     // A preset that loads keeps the graphics busy.
     screen.press("h");

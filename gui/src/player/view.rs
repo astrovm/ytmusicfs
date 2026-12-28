@@ -6,8 +6,8 @@ use gpui::accesskit::{ActionData, Live};
 use gpui::{
     AccessibleAction, App, Bounds, Context, Corners, CursorStyle, Entity, ExternalPaths,
     FocusHandle, Hsla, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, RenderImage, Rgba, Role, ScrollEvent, SharedString, Stateful,
-    Toggled, Window, canvas, div, point, prelude::*, px, size,
+    MouseUpEvent, Pixels, Point, RenderImage, Rgba, Role, ScrollEvent, SharedString, Size,
+    Stateful, Toggled, Window, canvas, div, point, prelude::*, px, size,
 };
 
 use super::controls::{
@@ -15,18 +15,27 @@ use super::controls::{
 };
 use super::draw::{self, Scene, WORDS};
 use super::list::{Choice, Order};
-use super::settings::{MOST_COLUMNS, MOST_ROWS};
+use super::settings::{ORIGINAL, Wish};
 use super::{BLINK, Player};
 use crate::desktop;
 use crate::skin::can_write;
 use crate::skin::canvas::{Canvas, Color, Rect};
+use crate::skin::sprites::LETTER_WIDTH;
 use crate::sound::deck::State;
 use crate::sound::equalizer::{BANDS, LIMIT};
+use crate::theme::Theme;
+use crate::visual::show::Step;
 use crate::widgets::announced;
 
 /// How many pixels GPUI makes of one step of a wheel, and how many can be lost on the way.
 const NOTCH: f32 = 60.;
 const LOST: f32 = 0.5;
+
+/// A lower window has no space for a tip.
+const TIP: f32 = 60.;
+
+/// How wide and high the picture of a window can be. Every graphics card can show this.
+const LARGEST: f32 = 4096.;
 
 /// What the pointer holds while its button is down.
 #[derive(Clone, Debug)]
@@ -40,8 +49,45 @@ pub struct Held {
     /// Where the pointer was at the start, and the size of the playlist or the row.
     start: (i32, i32),
     before: (i32, i32),
+    /// How large everything should be at the start.
+    wish: Wish,
     has_moved: bool,
 }
+
+impl Held {
+    /// What the title says meanwhile. The buttons with one letter need some explanation.
+    pub fn words(&self) -> Option<String> {
+        let Control::Button(act @ (Act::KeepAbove | Act::Information | Act::Large)) = &self.what.1
+        else {
+            return None;
+        };
+        Some(act.name(self.what.0).to_owned())
+    }
+}
+
+/// Tells what is below the pointer.
+struct Tip(SharedString);
+
+impl Render for Tip {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(window.appearance());
+        let card = div()
+            .debug_selector(|| format!("Tip: {}", self.0))
+            .max_w(px(240.))
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.card)
+            .text_color(theme.text);
+        // Next to the pointer, and not below it.
+        div().p_2().text_sm().child(card.child(self.0.clone()))
+    }
+}
+
+/// A picture and where it is.
+type Placed = (Arc<RenderImage>, Bounds<Pixels>);
 
 /// A window as it was drawn last, for the graphics card.
 #[derive(Default)]
@@ -55,10 +101,18 @@ impl Shown {
         self.image.is_some()
     }
 
-    /// Returns the picture for this. It is made again only when something changed.
-    fn update(&mut self, canvas: Canvas, scale: f32, window: &mut Window) -> Arc<RenderImage> {
-        let width = (canvas.width() as f32 * scale).round() as u32;
-        let height = (canvas.height() as f32 * scale).round() as u32;
+    /// Returns the picture for this, for so much space. It is made again only when something
+    /// changed.
+    fn update(
+        &mut self,
+        canvas: Canvas,
+        space: Size<Pixels>,
+        window: &mut Window,
+    ) -> Arc<RenderImage> {
+        let wanted = space.map(|length| f32::from(length) * window.scale_factor());
+        // The graphics card makes the rest of the way.
+        let less = (LARGEST / wanted.width.max(wanted.height)).min(1.);
+        let Size { width, height } = wanted.map(|length| (length * less).round() as u32);
         let is_same = |image: &RenderImage| {
             let old = image.size(0);
             (old.width.0 as u32, old.height.0 as u32) == (width, height)
@@ -107,11 +161,10 @@ impl Player {
     fn area(&self, pane: Pane, place: Rect) -> Bounds<Pixels> {
         let zoom = controls::zoom(&self.settings);
         let mut places = controls::places(&self.settings);
-        let top = places
-            .find(|shown| shown.0 == pane)
-            .map_or(px(0.), |shown| shown.1.top());
+        let shown = places.find(|shown| shown.0 == pane);
+        let first = shown.map(|shown| shown.1.origin).unwrap_or_default();
         Bounds::new(
-            point(px(place.x as f32 * zoom), top + px(place.y as f32 * zoom)),
+            first + point(px(place.x as f32 * zoom), px(place.y as f32 * zoom)),
             size(
                 px(place.width as f32 * zoom),
                 px(place.height as f32 * zoom),
@@ -121,15 +174,20 @@ impl Player {
 
     /// The pixel of a window at this position, which can be outside of it.
     fn pixel(&self, pane: Pane, position: Point<Pixels>) -> (i32, i32) {
-        // All of them are on the left side.
-        let top = self.area(pane, Rect::default()).top();
         let pixel =
             |length: Pixels| (f32::from(length) / controls::zoom(&self.settings)).floor() as i32;
-        (pixel(position.x), pixel(position.y - top))
+        let spot = position - self.area(pane, Rect::default()).origin;
+        (pixel(spot.x), pixel(spot.y))
     }
 
     /// The button of the pointer goes down.
-    fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn press(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.wake(window, cx);
         let old_menu = self.menu.as_ref().map(|menu| menu.kind);
         self.close_menu(cx);
         let drawer = self.open.take();
@@ -144,6 +202,7 @@ impl Player {
         let mut keys = controls::keys(pane, &self.settings, drawer);
         let found = keys.find(|(_, place)| place.contains(spot));
         let is_in_drawer = found.as_ref().is_some_and(|(key, _)| key.is_in_drawer);
+        self.pressed = found.as_ref().map(|(key, _)| key.clone());
         let (control, place) = found.map_or((Control::Title, Rect::default()), |(key, place)| {
             (key.control, place)
         });
@@ -152,14 +211,14 @@ impl Player {
             .then(|| self.row_at(spot))
             .flatten();
         if event.button == MouseButton::Right {
+            let mut menu = controls::menu_of(&control, pane);
             if let Some(row) = row {
                 if !self.list.entries()[row].is_selected {
                     self.list.choose(row, Choice::Only);
                 }
-                self.show_menu(Menu::Song, pointer, window, cx);
-            } else {
-                self.show_menu(Menu::Main, pointer, window, cx);
+                menu = Menu::Song;
             }
+            self.show_menu(menu, pointer, window, cx);
             return;
         }
         if event.button != MouseButton::Left {
@@ -171,16 +230,21 @@ impl Player {
             is_inside: true,
             value: 0.,
             start: spot,
-            before: (self.settings.columns, self.settings.rows),
+            before: controls::steps(pane, &self.settings),
+            wish: self.settings.wish(),
             has_moved: false,
         };
         match control {
-            Control::Title if event.click_count == 2 => self.perform(Act::Shade(pane), window, cx),
-            Control::Title => window.start_window_move(),
+            Control::Title if event.click_count == 2 => self.click(Act::Shade(pane), window, cx),
+            Control::Title => {
+                self.is_dragged = true;
+                window.start_window_move();
+            }
             Control::Button(Act::Menu(menu)) if old_menu != Some(menu) => {
                 self.show_menu(menu, self.area(pane, place), window, cx);
             }
-            Control::Button(Act::Menu(_)) => {}
+            Control::Picture if event.click_count == 2 => self.perform(Act::FillScreen, window, cx),
+            Control::Button(Act::Menu(_)) | Control::Picture => {}
             Control::Drawer(pressed) => self.open = (drawer != Some(pressed)).then_some(pressed),
             Control::Rows => {
                 if let Some(row) = row {
@@ -188,7 +252,7 @@ impl Player {
                     // Songs that are already selected can be moved together.
                     held.has_moved = !self.press_row(row, event);
                     if event.click_count == 2 {
-                        self.perform(Act::PlaySelected, window, cx);
+                        self.click(Act::PlaySelected, window, cx);
                     } else {
                         self.held = Some(held);
                     }
@@ -202,12 +266,32 @@ impl Player {
                 self.held = Some(held);
                 self.slide(slider, value);
             }
-            Control::Button(_) | Control::Resize => {
+            Control::Words => {
+                held.before.0 = self.letter;
+                self.held = Some(held);
+            }
+            Control::Resize => {
+                self.settle(window, cx);
+                held.start = self.pixel(Pane::Main, event.position);
+                held.before = controls::steps(pane, &self.settings);
+                held.wish = self.settings.wish();
+                self.held = Some(held);
+            }
+            Control::Button(_) => {
                 // The buttons that opened from another one stay until the end.
                 self.open = drawer.filter(|_| is_in_drawer);
                 self.held = Some(held);
             }
         }
+    }
+
+    /// The control at this position.
+    fn key_at(&self, position: Point<Pixels>) -> Option<Key> {
+        let pane = self.pane_at(position)?;
+        let spot = self.pixel(pane, position);
+        let mut keys = controls::keys(pane, &self.settings, self.open);
+        let (key, _) = keys.find(|(_, place)| place.contains(spot))?;
+        Some(key)
     }
 
     /// The row in the list at this pixel.
@@ -236,6 +320,10 @@ impl Player {
 
     /// The pointer moves while its button is down.
     fn drag(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pressed.is_some() && self.pressed != self.key_at(position) {
+            self.pressed = None;
+            cx.notify();
+        }
         let Some(mut held) = self.held.take() else {
             return;
         };
@@ -253,17 +341,20 @@ impl Player {
                 return;
             }
             Control::Resize => {
+                // MilkDrop can go to another place while its size changes.
+                let spot = self.pixel(Pane::Main, position);
                 let steps =
                     |distance: i32, step| (f64::from(distance) / f64::from(step)).round() as i32;
                 let (right, down) = (
                     steps(spot.0 - start.0, controls::STEP.0),
                     steps(spot.1 - start.1, controls::STEP.1),
                 );
-                self.settings.columns = (before.0 + right).clamp(0, MOST_COLUMNS);
-                self.settings.rows = (before.1 + down).clamp(0, MOST_ROWS);
-                self.scroll_to(self.first_row as i64);
-                self.fit(window);
+                // All on the way does not count, and neither does the wheel.
+                self.settings.set_wish(held.wish);
+                self.settings.clicked = None;
+                self.stretch(held.what.0, (before.0 + right, before.1 + down), window);
             }
+            Control::Words => self.letter = before.0 - (spot.0 - start.0) / LETTER_WIDTH,
             Control::Rows => {
                 let height = controls::row(&self.settings, 0).height;
                 let row = self.first_row as i32 + (spot.1 - place.y).div_euclid(height);
@@ -282,12 +373,15 @@ impl Player {
 
     /// The button of the pointer goes up.
     fn release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.wake(window, cx);
+        self.is_dragged = false;
         let Some(held) = self.held.take() else {
             return;
         };
         self.open = None;
+        self.stay_on_screen();
         match held.what.1 {
-            Control::Button(act) if held.is_inside => self.perform(act, window, cx),
+            Control::Button(act) if held.is_inside => self.click(act, window, cx),
             Control::Slider(slider) => {
                 self.message = None;
                 if slider == Slider::Position {
@@ -302,6 +396,7 @@ impl Player {
     }
 
     fn wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.wake(window, cx);
         let Some(pane) = self.pane_at(event.position) else {
             return;
         };
@@ -318,7 +413,7 @@ impl Player {
         match (pane, band) {
             (Pane::Equalizer, Some(band)) => self.adjust(Slider::Band(band), step),
             (Pane::List, _) => self.scroll_to(self.first_row as i64 - 3 * i64::from(step)),
-            _ => self.perform(Act::Louder(4 * step), window, cx),
+            _ => self.click(Act::Louder(4 * step), window, cx),
         }
         cx.notify();
     }
@@ -465,11 +560,24 @@ impl Player {
         }
     }
 
+    /// Gives the playlist or MilkDrop this many steps more than the smallest size.
+    fn stretch(&mut self, pane: Pane, steps: (i32, i32), window: &mut Window) {
+        self.settings.stretch(pane, steps);
+        self.scroll_to(self.first_row as i64);
+        self.fit(window);
+    }
+
     /// Finds what a key means and does it. Returns whether it means something.
     fn type_key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let name = key_name(key);
-        let is_button = |key: &Key| matches!(key.control, Control::Button(_) | Control::Drawer(_));
-        if name == "enter" && self.focused(window).is_some_and(is_button) {
+        let is_button = |key: &Key| {
+            matches!(
+                key.control,
+                Control::Button(_) | Control::Drawer(_) | Control::Picture
+            )
+        };
+        let presses = ["enter", "space"].contains(&name.as_str());
+        if presses && self.focused(window).is_some_and(is_button) {
             // It presses that one.
             return false;
         }
@@ -510,14 +618,30 @@ impl Player {
                 cx.notify();
                 return true;
             }
-            "alt-f" | "menu" | "shift-f10" => Some(Menu::Main),
-            "alt-s" => Some(Menu::Skins),
-            "s" if self.active == Pane::Equalizer => Some(Menu::Presets),
+            "alt-f" => Some((Menu::Main, Pane::Main)),
+            "menu" | "shift-f10" => Some(match self.active {
+                Pane::Milkdrop => (Menu::Milkdrop, Pane::Milkdrop),
+                Pane::List => (Menu::Song, Pane::List),
+                Pane::Equalizer => (Menu::Presets, Pane::Equalizer),
+                Pane::Main => (Menu::Main, Pane::Main),
+            }),
+            "alt-s" => Some((Menu::Skins, Pane::Main)),
+            "s" if self.active == Pane::Equalizer => Some((Menu::Presets, Pane::Equalizer)),
             _ => None,
         };
-        if let Some(menu) = menu {
-            let place = self.area(Pane::Main, Rect::new(6, 3, 9, 9));
+        if let Some((menu, pane)) = menu {
+            let place = self.area(pane, Rect::new(6, 3, 9, 9));
             self.show_menu(menu, place, window, cx);
+            return true;
+        }
+        let more = more_steps(self.active, &name);
+        // Nobody would see it on a title.
+        let more = more.filter(|_| !is_shaded(self.active, &self.settings));
+        if let Some((right, down)) = more {
+            self.settle(window, cx);
+            let (columns, rows) = controls::steps(self.active, &self.settings);
+            self.stretch(self.active, (columns + right, rows + down), window);
+            cx.notify();
             return true;
         }
         let act = act_in(self.active, &name).or_else(|| act(&name, self.active));
@@ -573,11 +697,19 @@ impl Player {
         };
         match name {
             "up" | "down" => menu.step(name == "down", cx),
-            "escape" | "left" => self.close_menu(cx),
+            "escape" | "left" if !menu.trail.is_empty() => self.pick(Act::Back, window, cx),
+            "escape" => self.close_menu(cx),
+            "left" => {}
             "enter" | "space" | "right" => {
                 let item = menu.row.and_then(|row| menu.items.get(row));
-                if let Some(act) = item.map(|item| item.act.clone()) {
+                let act = item.map(|item| item.act.clone());
+                let opens = matches!(act, Some(Act::Menu(_)));
+                if let Some(act) = act.filter(|_| opens || name != "right") {
                     self.pick(act, window, cx);
+                }
+                // The first one is the way back.
+                if let Some(menu) = self.menu.as_mut().filter(|_| opens) {
+                    menu.row = Some(1);
                 }
             }
             _ => return false,
@@ -586,25 +718,51 @@ impl Player {
         true
     }
 
-    /// The pointer is over an item of the menu, or left it.
-    pub(crate) fn point_at_item(&mut self, row: Option<usize>, cx: &mut Context<Self>) {
+    /// An item of the menu is below the pointer, which is at this place or did not say.
+    pub(crate) fn point_at_item(
+        &mut self,
+        row: usize,
+        place: Option<Point<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        let menu = self.menu.as_mut();
+        if menu.is_some_and(|menu| menu.point_at(row, place)) {
+            cx.notify();
+        }
+    }
+
+    /// The pointer has left the menu.
+    pub(crate) fn point_at_nothing(&mut self, cx: &mut Context<Self>) {
         if let Some(menu) = &mut self.menu {
-            menu.row = row;
+            // GPUI still has the last place of the pointer in the menu.
+            (menu.row, menu.is_pointing) = (None, false);
         }
         cx.notify();
     }
 
     /// Does what an item of the menu means. Some open another menu.
     pub(crate) fn pick(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
-        let place = self
-            .menu
-            .as_ref()
-            .map(|menu| menu.place)
-            .unwrap_or_default();
+        let Some(open) = &self.menu else {
+            // The desktop closed it.
+            return;
+        };
+        let (old, place, mut trail) = (open.kind, open.place, open.trail.clone());
         self.close_menu(cx);
-        match act {
-            Act::Menu(menu) => self.show_menu(menu, place, window, cx),
-            act => self.perform(act, window, cx),
+        let next = match act {
+            Act::Menu(menu) => {
+                trail.push(old);
+                Some(menu)
+            }
+            Act::Back => trail.pop(),
+            act => return self.perform(act, window, cx),
+        };
+        if let Some(next) = next {
+            self.open_menu(next, trail, place, window, cx);
+        }
+        // Someone who comes back is where they were.
+        if let Some(menu) = &mut self.menu {
+            let act = Act::Menu(old);
+            menu.row = menu.items.iter().position(|item| item.act == act);
         }
     }
 
@@ -663,7 +821,7 @@ impl Player {
     }
 
     /// Draws a window, unless it still looks the same.
-    fn draw(&mut self, pane: Pane, window: &mut Window) -> Arc<RenderImage> {
+    fn draw(&mut self, pane: Pane, space: Size<Pixels>, window: &mut Window) -> Arc<RenderImage> {
         let words = self.words();
         let is_blinking = self.status.state == State::Paused && self.ticks / BLINK % 2 == 1;
         let held = self.held.as_ref().filter(|held| {
@@ -688,8 +846,49 @@ impl Player {
             first_row: self.first_row,
         };
         let canvas = draw::draw(pane, &scene);
-        let scale = controls::zoom(&self.settings) * window.scale_factor();
-        self.shown[pane as usize].update(canvas, scale, window)
+        self.shown[pane as usize].update(canvas, space, window)
+    }
+
+    /// The newest picture of MilkDrop and its place, or why there is none. It asks for the next one.
+    fn picture(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Option<Placed>, Option<Stateful<gpui::Div>>) {
+        if !is_shown(Pane::Milkdrop, &self.settings) {
+            self.seen.update(None, window);
+            return (None, None);
+        }
+        let place = self.area(Pane::Milkdrop, controls::picture(&self.settings));
+        // It would look soft between the pixels of the screen.
+        let scale = window.scale_factor();
+        let edge = |length: Pixels| px((f32::from(length) * scale).round() / scale);
+        let place = Bounds::from_corners(place.origin.map(edge), place.bottom_right().map(edge));
+        let space = place.size.map(|length| f32::from(length) * scale);
+        let stay = self.settings.stay;
+        let hidden = self.settings.hidden_presets.clone();
+        let film = self.film(cx);
+        film.update(cx, |film, cx| film.draw(space, stay, hidden, cx));
+        let film = film.read(cx);
+        let trouble = film.trouble.clone().map(|trouble| {
+            div()
+                .id("trouble")
+                .debug_selector(|| "Trouble".into())
+                .role(Role::Alert)
+                .aria_label(trouble.clone())
+                .absolute()
+                .left(place.left())
+                .top(place.top())
+                .w(place.size.width)
+                .h(place.size.height)
+                .overflow_hidden()
+                .p_2()
+                .text_sm()
+                .text_color(hsla(self.skin.list.usual))
+                .child(trouble)
+        });
+        let image = self.seen.update(Some(film), window);
+        (image.map(|image| (image, place)), trouble)
     }
 
     /// The songs in the playlist, and the title when the skin has no letters for it.
@@ -768,6 +967,19 @@ impl Player {
             .child(text.words)
     }
 
+    /// The part of the playlist with its open buttons, which are over the text.
+    pub(super) fn above(
+        &self,
+        places: &[(Pane, Bounds<Pixels>)],
+        images: &[Placed],
+    ) -> Option<(Placed, Bounds<Pixels>)> {
+        let open = self.open?;
+        let list = places.iter().position(|(pane, _)| *pane == Pane::List)?;
+        let size = controls::size(Pane::List, &self.settings);
+        let part = self.area(Pane::List, open.whole(size));
+        Some((images[list].clone(), part))
+    }
+
     /// What screen readers and the Tab key find at the place of a control.
     fn accessible(
         &mut self,
@@ -778,6 +990,11 @@ impl Player {
         let (pane, control) = (key.pane, key.control.clone());
         let about = describe(&control, pane, &self.settings)?;
         let area = self.area(pane, place);
+        // The open buttons of the playlist are over others. In a title there is no space.
+        let is_covered = pane == Pane::List && self.open.is_some() && !key.is_in_drawer;
+        let is_tiny = controls::whole(&self.settings).height < px(TIP);
+        let is_quiet = is_covered || is_tiny || self.pressed.as_ref() == Some(&key);
+        let tip = controls::tip(&control, pane, &self.settings).filter(|_| !is_quiet);
         let element = div()
             .id(format!("{key:?}"))
             .track_focus(&self.focus_of(key, cx))
@@ -794,11 +1011,15 @@ impl Player {
             .h(area.size.height)
             .border_1()
             .border_color(gpui::transparent_black())
-            .focus_visible(|style| style.border_color(gpui::white()));
+            .focus_visible(|style| style.border_color(gpui::white()))
+            .when_some(tip, |element, tip| {
+                let tip = SharedString::from(tip);
+                element.tooltip(move |_, cx| cx.new(|_| Tip(tip.clone())).into())
+            });
         Some(match control {
             Control::Slider(slider) => self.accessible_slider(element, slider, cx),
             // The others have no name, and are not here.
-            Control::Rows | Control::Title | Control::Resize => element
+            Control::Rows | Control::Title | Control::Words | Control::Resize => element
                 .aria_description(
                     self.list
                         .playing()
@@ -806,6 +1027,14 @@ impl Player {
                         .unwrap_or_default(),
                 )
                 .children(self.accessible_rows(cx)),
+            Control::Picture => {
+                let film = self.film.as_ref();
+                element
+                    .aria_description(film.map_or("", |film| film.read(cx).preset))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.perform(Act::FillScreen, window, cx);
+                    }))
+            }
             // The pointer never gets here, not even the one that a screen reader moves. This is for
             // the keyboard.
             Control::Button(act) => element.on_click(cx.listener(move |this, _, window, cx| {
@@ -931,6 +1160,19 @@ pub fn key_name(key: &Keystroke) -> String {
     held.chain([key.key.as_str()]).collect()
 }
 
+/// The keys that do the same as pulling a corner: how many steps they add to the right and down.
+fn more_steps(pane: Pane, name: &str) -> Option<(i32, i32)> {
+    let has_corner = matches!(pane, Pane::List | Pane::Milkdrop);
+    let arrow = name.strip_prefix("ctrl-shift-").filter(|_| has_corner)?;
+    Some(match arrow {
+        "left" => (-1, 0),
+        "right" => (1, 0),
+        "up" => (0, -1),
+        "down" => (0, 1),
+        _ => return None,
+    })
+}
+
 /// The keys that mean something only in one window.
 pub(super) fn act_in(pane: Pane, name: &str) -> Option<Act> {
     Some(match (pane, name) {
@@ -940,6 +1182,10 @@ pub(super) fn act_in(pane: Pane, name: &str) -> Option<Act> {
         (Pane::Equalizer, "n") => Act::EqualizerOn,
         (Pane::Equalizer, "a") => Act::Automatic,
         (Pane::Equalizer, "ctrl-s") => Act::Find(Page::Preset),
+        (Pane::Milkdrop, "space") => Act::Step(Step::Next),
+        (Pane::Milkdrop, "backspace") => Act::Step(Step::Previous),
+        (Pane::Milkdrop, "h") => Act::Step(Step::Cut),
+        (Pane::Milkdrop, "f11" | "alt-enter") => Act::FillScreen,
         _ => return None,
     })
 }
@@ -950,25 +1196,36 @@ pub fn act(name: &str, active: Pane) -> Option<Act> {
         "z" | "4" => Act::Previous,
         "x" | "5" => Act::Play,
         "c" => Act::Pause,
-        "v" | "shift-v" => Act::Stop,
+        "v" => Act::Stop,
+        "shift-v" => Act::FadeOut,
+        // Winamp has Ctrl+V for this, which pastes everywhere else.
+        "ctrl-shift-v" => Act::StopAfter,
         "b" | "6" => Act::Next,
         "left" | "7" => Act::Skip(-5),
         "right" | "9" => Act::Skip(5),
+        "ctrl-z" => Act::First,
+        "1" => Act::Songs(-10),
+        "3" => Act::Songs(10),
         "up" | "8" => Act::Louder(2),
         "down" | "2" => Act::Louder(-2),
         "s" => Act::Shuffle,
         "r" => Act::Repeat,
         "l" | "0" | "ctrl-l" => Act::Find(Page::Search),
         "shift-l" => Act::Find(Page::Library),
-        "j" | "ctrl-j" => Act::Find(Page::Jump),
+        "j" => Act::Find(Page::Jump),
+        "ctrl-j" => Act::Find(Page::Time),
         "alt-e" => Act::Show(Pane::List),
         "alt-g" => Act::Show(Pane::Equalizer),
         "alt-m" => Act::Minimize,
         "alt-3" => Act::Information,
-        "ctrl-d" => Act::DoubleSize,
+        "ctrl-d" => Act::Large,
+        // The key with + can need Shift, and still be called =.
+        "ctrl-+" | "ctrl-=" | "ctrl-shift-+" | "ctrl-shift-=" => Act::Grow(true),
+        "ctrl--" => Act::Grow(false),
+        "ctrl-0" => Act::Size(ORIGINAL),
         "ctrl-w" => Act::Shade(active),
         "ctrl-t" => Act::CountDown,
-        "ctrl-shift-k" => Act::Milkdrop,
+        "ctrl-shift-k" => Act::Show(Pane::Milkdrop),
         "ctrl-p" => Act::Preferences,
         "ctrl-f1" => Act::About,
         "ctrl-v" => Act::Paste,
@@ -1002,20 +1259,20 @@ impl Render for Player {
         self.follow_focus(&controls, window, cx);
         let images: Vec<_> = places
             .iter()
-            .map(|(pane, place)| (self.draw(*pane, window), *place))
+            .map(|(pane, place)| (self.draw(*pane, place.size, window), *place))
             .collect();
-        // The open buttons of the playlist are over the text.
-        let drawer = self.open.map(|open| {
-            let size = controls::size(Pane::List, &self.settings);
-            self.area(Pane::List, open.whole(size))
-        });
-        let above = images.last().cloned().zip(drawer);
+        let above = self.above(&places, &images);
+        let (picture, trouble) = self.picture(window, cx);
         let entity = cx.entity();
         let pictures = canvas(
             |_, _, _| (),
             move |_, (), window, _| {
                 for (image, place) in images {
                     // Only fails when the picture is larger than the graphics card allows.
+                    let _too_large =
+                        window.paint_image(place, place, Corners::default(), image, 0, false);
+                }
+                if let Some((image, place)) = picture {
                     let _too_large =
                         window.paint_image(place, place, Corners::default(), image, 0, false);
                 }
@@ -1070,6 +1327,7 @@ impl Render for Player {
             }))
             .child(pictures.absolute().size_full())
             .children(self.texts().into_iter().map(|text| self.write(text)))
+            .children(trouble)
             .child(over.absolute().size_full())
             .children(accessible)
             .children(message)
@@ -1087,7 +1345,16 @@ fn listen(entity: &Entity<Player>, window: &mut Window) {
     let player = entity.clone();
     window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
         if phase.capture() {
-            player.update(cx, |player, cx| player.drag(event.position, window, cx));
+            player.update(cx, |player, cx| {
+                if player.is_dragged && event.pressed_button.is_none() {
+                    player.is_dragged = false;
+                    // The pointer can also pass by while someone uses another program.
+                    if window.is_window_active() {
+                        player.wake(window, cx);
+                    }
+                }
+                player.drag(event.position, window, cx);
+            });
         }
     });
     let player = entity.clone();

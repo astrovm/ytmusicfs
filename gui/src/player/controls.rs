@@ -4,18 +4,21 @@ use std::path::PathBuf;
 
 use gpui::{Bounds, Pixels, Role, point, px};
 
+use super::layout::{Layout, Steps};
 use super::list::Order;
-use super::settings::{BarStyle, Picture, Settings, WaveStyle};
+use super::settings::{BarStyle, ORIGINAL, Picture, Settings, WaveStyle};
 use crate::desktop;
 use crate::skin::Original;
 use crate::skin::canvas::Rect;
 use crate::sound::equalizer::{BANDS, LIMIT};
+use crate::visual::show::Step;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pane {
     Main,
     Equalizer,
     List,
+    Milkdrop,
 }
 
 impl Pane {
@@ -24,11 +27,14 @@ impl Pane {
             Self::Main => "main",
             Self::Equalizer => "equalizer",
             Self::List => "playlist",
+            Self::Milkdrop => "MilkDrop",
         }
     }
 }
 
-pub const PANES: [Pane; 3] = [Pane::Main, Pane::Equalizer, Pane::List];
+/// Those that are below each other.
+pub const COLUMN: [Pane; 3] = [Pane::Main, Pane::Equalizer, Pane::List];
+pub const PANES: [Pane; 4] = [Pane::Main, Pane::Equalizer, Pane::List, Pane::Milkdrop];
 
 /// Pages of the window that finds music.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,8 +44,18 @@ pub enum Page {
     Library,
     /// Songs in the playlist.
     Jump,
+    /// A time in the song.
+    Time,
     /// The name of a new equalizer preset.
     Preset,
+}
+
+impl Page {
+    /// Whether it asks for one thing, and has no list.
+    #[must_use]
+    pub const fn is_question(self) -> bool {
+        matches!(self, Self::Time | Self::Preset)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +63,7 @@ pub enum Menu {
     Main,
     Playback,
     Options,
+    Size,
     Skins,
     Pictures,
     Presets,
@@ -55,6 +72,26 @@ pub enum Menu {
     Misc,
     /// For the selected songs.
     Song,
+    Milkdrop,
+}
+
+impl Menu {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Main => "Menu",
+            Self::Playback => "Playback",
+            Self::Options => "Options",
+            Self::Size => "Size",
+            Self::Skins => "Skins",
+            Self::Pictures => "Visualization",
+            Self::Presets => "Presets",
+            Self::Remove => "More ways to remove",
+            Self::Sort => "Sort",
+            Self::Misc => "More options",
+            Self::Song => "Song",
+            Self::Milkdrop => "MilkDrop",
+        }
+    }
 }
 
 /// Everything that a button, a menu or a key does.
@@ -66,9 +103,17 @@ pub enum Act {
     PlaySelected,
     Pause,
     Stop,
+    /// Gets quieter, and stops then.
+    FadeOut,
+    /// Stops when the current song is over.
+    StopAfter,
     Next,
     /// Goes this many seconds forward or back.
     Skip(i32),
+    /// Goes to the first song of the playlist.
+    First,
+    /// Goes this many songs down or up in the playlist.
+    Songs(i32),
     /// Makes it this much louder.
     Louder(i32),
     /// Moves the visible part of the playlist by this many rows.
@@ -78,7 +123,12 @@ pub enum Act {
     CountDown,
     Show(Pane),
     Shade(Pane),
-    DoubleSize,
+    /// Goes from the original size to a larger one, or back.
+    Large,
+    /// One of the sizes, in percent.
+    Size(u16),
+    /// Goes to the next larger size, or to the next smaller one.
+    Grow(bool),
     Minimize,
     Quit,
     /// Keeps the window above the others, or opens the menu of the desktop, which can.
@@ -92,6 +142,8 @@ pub enum Act {
     Find(Page),
     Preferences,
     Menu(Menu),
+    /// Goes from a menu to the one that opened it.
+    Back,
     EqualizerOn,
     Automatic,
     /// Moves all bands to this level in decibels.
@@ -105,8 +157,19 @@ pub enum Act {
     GetSkin(&'static Original),
     OpenSkin,
     MoreSkins,
-    /// Opens or closes its window.
-    Milkdrop,
+    /// Lets MilkDrop fill the screen.
+    FillScreen,
+    /// Gives MilkDrop a window of its own.
+    OwnWindow,
+    CloseMilkdrop,
+    /// Goes to another preset of MilkDrop.
+    Step(Step),
+    /// Goes on without this preset, also the next time.
+    HidePreset,
+    /// Shows all presets again.
+    ShowPresets,
+    /// How many seconds each preset stays, or forever.
+    Stay(Option<u16>),
     NextPicture,
     Picture(Picture),
     Bars(BarStyle),
@@ -162,8 +225,12 @@ pub enum Control {
     Slider(Slider),
     /// Moves the window. Twice shows only the title, or everything again.
     Title,
+    /// The name of the song, which can be pulled when it is long.
+    Words,
     Drawer(Drawer),
     Rows,
+    /// The pictures of MilkDrop.
+    Picture,
     Resize,
 }
 
@@ -245,6 +312,11 @@ pub const STEP: (i32, i32) = (25, 29);
 const ROW: i32 = 13;
 /// The rows begin and end this far from the edges of the playlist.
 const ROWS: Rect = Rect::new(12, 23, 32, 64);
+/// And the pictures of MilkDrop from the edges of its window.
+const PICTURE: Rect = Rect::new(11, 20, 19, 34);
+/// How many steps the window of MilkDrop has more than the smallest one, and at least to the
+/// bottom, until someone changes it.
+const PANEL: (i32, i32) = (5, 4);
 
 #[must_use]
 pub const fn is_shown(pane: Pane, settings: &Settings) -> bool {
@@ -252,49 +324,103 @@ pub const fn is_shown(pane: Pane, settings: &Settings) -> bool {
         Pane::Main => true,
         Pane::Equalizer => settings.has_equalizer,
         Pane::List => settings.has_list,
+        Pane::Milkdrop => settings.has_milkdrop && !settings.is_out,
     }
 }
 
 #[must_use]
-pub const fn is_shaded(pane: Pane, settings: &Settings) -> bool {
-    settings.shades[pane as usize]
+pub fn is_shaded(pane: Pane, settings: &Settings) -> bool {
+    // MilkDrop would be nothing without its pictures.
+    settings.shades.get(pane as usize) == Some(&true)
+}
+
+/// How many steps a window has more than the smallest one, to the right and down.
+#[must_use]
+pub fn steps(pane: Pane, settings: &Settings) -> Steps {
+    settings.layout().steps(pane)
+}
+
+/// How many steps MilkDrop has beside a playlist with these, if there is place for them.
+#[must_use]
+pub fn panel(settings: &Settings, list: Steps) -> Steps {
+    settings.panel.unwrap_or_else(|| {
+        // A wider playlist is below it.
+        let sizes = COLUMN.into_iter().filter(|pane| is_shown(*pane, settings));
+        let sizes = sizes.map(|pane| {
+            let steps = if pane == Pane::List { list } else { (0, 0) };
+            size_of(pane, settings, steps)
+        });
+        let beside = sizes.take_while(|size| size.0 == SIZE.0);
+        let height: i32 = beside.map(|size| size.1).sum();
+        (PANEL.0, ((height - SIZE.1) / STEP.1).max(PANEL.1))
+    })
 }
 
 /// How many pixels of a skin a window has.
 #[must_use]
 pub fn size(pane: Pane, settings: &Settings) -> (i32, i32) {
-    let (width, height) = if pane == Pane::List {
-        let (right, down) = (settings.columns * STEP.0, settings.rows * STEP.1);
-        (SIZE.0 + right, SIZE.1 + down)
-    } else {
-        SIZE
-    };
+    size_of(pane, settings, steps(pane, settings))
+}
+
+fn size_of(pane: Pane, settings: &Settings, (right, down): Steps) -> (i32, i32) {
+    let (width, height) = (SIZE.0 + right * STEP.0, SIZE.1 + down * STEP.1);
     let is_shaded = is_shaded(pane, settings);
     (width, if is_shaded { TITLE } else { height })
+}
+
+/// Where the visible windows are, in pixels of a skin. MilkDrop is on the right of the others.
+fn frames(settings: &Settings, layout: &Layout) -> Vec<(Pane, Rect)> {
+    let mut frames = Vec::with_capacity(PANES.len());
+    let mut top = 0;
+    for pane in COLUMN.into_iter().filter(|pane| is_shown(*pane, settings)) {
+        let (width, height) = size_of(pane, settings, layout.steps(pane));
+        frames.push((pane, Rect::new(0, top, width, height)));
+        top += height;
+    }
+    let pane = Pane::Milkdrop;
+    if is_shown(pane, settings) {
+        let (width, height) = size_of(pane, settings, layout.steps(pane));
+        let beside = frames.iter().filter(|(_, frame)| frame.y < height);
+        let left = beside.map(|(_, frame)| frame.width).max().unwrap_or(0);
+        frames.push((pane, Rect::new(left, 0, width, height)));
+    }
+    frames
+}
+
+/// How many pixels of a skin all visible windows need together.
+#[must_use]
+pub fn whole_of(settings: &Settings, layout: &Layout) -> (i32, i32) {
+    let frames = frames(settings, layout).into_iter();
+    frames.fold((0, 0), |(width, height), (_, frame)| {
+        (width.max(frame.right()), height.max(frame.bottom()))
+    })
+}
+
+/// Where a visible window ends.
+#[must_use]
+pub fn right_of(pane: Pane, settings: &Settings, layout: &Layout) -> Option<i32> {
+    let frames = frames(settings, layout);
+    let frame = frames.iter().find(|frame| frame.0 == pane)?;
+    Some(frame.1.right())
 }
 
 /// How large a pixel of the skin is.
 #[must_use]
 pub fn zoom(settings: &Settings) -> f32 {
-    if settings.is_double == Some(false) {
-        1.
-    } else {
-        2.
-    }
+    f32::from(settings.size()) / 100.
 }
 
 /// Where the visible windows are in the real one.
 pub fn places(settings: &Settings) -> impl Iterator<Item = (Pane, Bounds<Pixels>)> {
-    let zoom = zoom(settings);
-    let shown = PANES.into_iter().filter(|pane| is_shown(*pane, settings));
-    shown.scan(0., move |top, pane| {
-        let (width, height) = size(pane, settings);
-        let place = Bounds::new(
-            point(px(0.), px(*top)),
-            gpui::size(px(width as f32 * zoom), px(height as f32 * zoom)),
-        );
-        *top += height as f32 * zoom;
-        Some((pane, place))
+    let layout = settings.layout();
+    let zoom = f32::from(layout.size) / 100.;
+    // Without whole numbers, there would be gaps between them.
+    let edge = move |pixels: i32| px((pixels as f32 * zoom).round());
+    let frames = frames(settings, &layout).into_iter();
+    frames.map(move |(pane, frame)| {
+        let first = point(edge(frame.x), edge(frame.y));
+        let last = point(edge(frame.right()), edge(frame.bottom()));
+        (pane, Bounds::from_corners(first, last))
     })
 }
 
@@ -302,7 +428,10 @@ pub fn places(settings: &Settings) -> impl Iterator<Item = (Pane, Bounds<Pixels>
 #[must_use]
 pub fn whole(settings: &Settings) -> gpui::Size<Pixels> {
     places(settings).fold(gpui::Size::default(), |whole, (_, place)| {
-        gpui::size(whole.width.max(place.size.width), place.bottom())
+        gpui::size(
+            whole.width.max(place.right()),
+            whole.height.max(place.bottom()),
+        )
     })
 }
 
@@ -311,6 +440,18 @@ pub fn whole(settings: &Settings) -> gpui::Size<Pixels> {
 pub fn rows(settings: &Settings) -> Rect {
     let (width, height) = size(Pane::List, settings);
     Rect::new(ROWS.x, ROWS.y, width - ROWS.width, height - ROWS.height)
+}
+
+/// Where the pictures of MilkDrop are in its window.
+#[must_use]
+pub fn picture(settings: &Settings) -> Rect {
+    let (width, height) = size(Pane::Milkdrop, settings);
+    Rect::new(
+        PICTURE.x,
+        PICTURE.y,
+        width - PICTURE.width,
+        height - PICTURE.height,
+    )
 }
 
 #[must_use]
@@ -339,6 +480,7 @@ pub fn controls(pane: Pane, settings: &Settings, open: Option<Drawer>) -> Vec<Pl
         (Pane::Equalizer, true) => equalizer_shade(),
         (Pane::List, false) => list(size, settings, open),
         (Pane::List, true) => Vec::new(),
+        (Pane::Milkdrop, _) => vec![(Control::Picture, picture(settings))],
     };
     controls.extend(match pane {
         Pane::Main => vec![
@@ -354,6 +496,10 @@ pub fn controls(pane: Pane, settings: &Settings, open: Option<Drawer>) -> Vec<Pl
         Pane::List => vec![
             button(Act::Shade(pane), size.0 - 21, 3, 9, 9),
             button(Act::Show(pane), size.0 - 11, 3, 9, 9),
+        ],
+        Pane::Milkdrop => vec![
+            button(Act::Show(pane), size.0 - 11, 3, 9, 9),
+            (Control::Resize, corner(size)),
         ],
     });
     // Winamp moves with every part that does nothing else.
@@ -402,10 +548,11 @@ fn main() -> Vec<Placed> {
         button(Act::Menu(Menu::Options), 10, 24, 8, 9),
         button(Act::KeepAbove, 10, 33, 8, 7),
         button(Act::Information, 10, 40, 8, 7),
-        button(Act::DoubleSize, 10, 47, 8, 8),
+        button(Act::Large, 10, 47, 8, 8),
         button(Act::Menu(Menu::Pictures), 10, 55, 8, 8),
         button(Act::CountDown, 36, 26, 63, 13),
         button(Act::NextPicture, 24, 43, 76, 16),
+        (Control::Words, Rect::new(109, 24, 158, 12)),
         slider(Slider::Volume, 107, 57, 68, 13),
         slider(Slider::Balance, 177, 57, 38, 13),
         button(Act::Show(Pane::Equalizer), 219, 58, 23, 12),
@@ -468,6 +615,11 @@ fn equalizer_shade() -> Vec<Placed> {
     ]
 }
 
+/// Where a window can be pulled to another size.
+const fn corner((width, height): (i32, i32)) -> Rect {
+    Rect::new(width - 20, height - 20, 20, 20)
+}
+
 fn list(size: (i32, i32), settings: &Settings, open: Option<Drawer>) -> Vec<Placed> {
     let (width, height) = size;
     let mut controls = Vec::new();
@@ -490,7 +642,7 @@ fn list(size: (i32, i32), settings: &Settings, open: Option<Drawer>) -> Vec<Plac
         button(Act::CountDown, left + 64, top + 21, 33, 10),
         button(Act::Scroll(-page), width - 16, top + 1, 10, 6),
         button(Act::Scroll(page), width - 16, top + 7, 10, 7),
-        (Control::Resize, Rect::new(width - 20, height - 20, 20, 20)),
+        (Control::Resize, corner(size)),
     ]);
     controls
 }
@@ -560,6 +712,19 @@ pub fn band_name(index: usize) -> String {
     }
 }
 
+/// What a control says when the pointer stays there: its name, and the keys that do the same.
+#[must_use]
+pub fn tip(control: &Control, pane: Pane, settings: &Settings) -> Option<String> {
+    let name = describe(control, pane, settings)?.name;
+    match control {
+        Control::Button(act) if !act.keys().is_empty() => {
+            Some(format!("{name} ({})", desktop::keys(act.keys())))
+        }
+        Control::Rows | Control::Picture => None,
+        _ => Some(name),
+    }
+}
+
 /// What a screen reader says about a control.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Description {
@@ -584,22 +749,132 @@ pub fn describe(control: &Control, pane: Pane, settings: &Settings) -> Option<De
         Control::Slider(slider) => (slider.name(), Role::Slider, None),
         Control::Drawer(drawer) => (drawer.name().to_owned(), Role::Button, None),
         Control::Rows => ("Playlist".to_owned(), Role::ListBox, None),
-        Control::Title | Control::Resize => return None,
+        Control::Picture => (Pane::Milkdrop.name().to_owned(), Role::Image, None),
+        Control::Title | Control::Words | Control::Resize => return None,
     };
     Some(Description { name, role, is_on })
 }
 
+/// The menu for what is below the pointer when its right button is pressed.
+#[must_use]
+pub const fn menu_of(control: &Control, pane: Pane) -> Menu {
+    match (pane, control) {
+        (Pane::Milkdrop, _) => Menu::Milkdrop,
+        (_, Control::Button(Act::Menu(menu))) => *menu,
+        (_, Control::Button(Act::NextPicture)) => Menu::Pictures,
+        (_, Control::Button(Act::Large)) => Menu::Size,
+        (Pane::Equalizer, Control::Slider(_) | Control::Button(_)) => Menu::Presets,
+        (
+            _,
+            Control::Words
+            | Control::Slider(Slider::Position)
+            | Control::Button(
+                Act::Previous
+                | Act::Play
+                | Act::Pause
+                | Act::Stop
+                | Act::Next
+                | Act::Shuffle
+                | Act::Repeat,
+            ),
+        ) => Menu::Playback,
+        _ => Menu::Main,
+    }
+}
+
 impl Act {
+    /// The keys that do this, for menus and tips.
+    #[must_use]
+    pub const fn keys(&self) -> &'static str {
+        match self {
+            Self::Previous => "Z",
+            Self::Play => "X",
+            Self::Pause => "C",
+            Self::Stop => "V",
+            Self::FadeOut => "Shift+V",
+            Self::StopAfter => "Ctrl+Shift+V",
+            Self::Next => "B",
+            Self::Skip(..0) => "Left",
+            Self::Skip(_) => "Right",
+            Self::First => "Ctrl+Z",
+            Self::Songs(..0) => "1",
+            Self::Songs(_) => "3",
+            Self::Shuffle => "S",
+            Self::Repeat => "R",
+            Self::CountDown => "Ctrl+T",
+            Self::Find(Page::Search) => "L",
+            Self::Find(Page::Library) => "Shift+L",
+            Self::Find(Page::Jump) => "J",
+            Self::Find(Page::Time) => "Ctrl+J",
+            Self::Find(Page::Preset) | Self::SaveList => "Ctrl+S",
+            Self::Paste => "Ctrl+V",
+            Self::Show(Pane::Equalizer) => "Alt+G",
+            Self::Show(Pane::List) => "Alt+E",
+            Self::Show(Pane::Milkdrop) | Self::CloseMilkdrop => "Ctrl+Shift+K",
+            Self::FillScreen => "F11",
+            Self::Step(Step::Next) => "Space",
+            Self::Step(Step::Previous) => "Backspace",
+            Self::Step(Step::Cut) => "H",
+            Self::Shade(_) => "Ctrl+W",
+            Self::Large => "Ctrl+D",
+            Self::Size(ORIGINAL) => "Ctrl+0",
+            Self::Grow(true) => "Ctrl++",
+            Self::Grow(false) => "Ctrl+-",
+            Self::Menu(Menu::Main) => "Alt+F",
+            Self::Menu(Menu::Skins) => "Alt+S",
+            Self::Preferences => "Ctrl+P",
+            Self::About => "Ctrl+F1",
+            Self::Quit => "Alt+F4",
+            Self::Minimize => "Alt+M",
+            Self::Information => "Alt+3",
+            Self::CopyLinks => "Ctrl+C",
+            Self::PlaySelected => "Enter",
+            Self::RemoveSelected => "Delete",
+            Self::Crop => "Ctrl+Delete",
+            Self::Clear => "Ctrl+N",
+            Self::SelectAll => "Ctrl+A",
+            Self::SelectOthers => "Ctrl+I",
+            Self::OpenList => "Ctrl+O",
+            Self::Shift(false) => "Alt+Up",
+            Self::Shift(true) => "Alt+Down",
+            Self::Sort(Order::Title) => "Ctrl+Shift+1",
+            Self::Sort(Order::Artist) => "Ctrl+Shift+2",
+            Self::Sort(Order::Length) => "Ctrl+Shift+3",
+            Self::Sort(Order::Reverse) => "Ctrl+R",
+            Self::Sort(Order::Random) => "Ctrl+Shift+R",
+            _ => "",
+        }
+    }
+
+    /// Whether this is one of several choices, and the others are off when it is on.
+    #[must_use]
+    pub const fn is_choice(&self) -> bool {
+        matches!(
+            self,
+            Self::Size(_)
+                | Self::Skin(_)
+                | Self::GetSkin(_)
+                | Self::Picture(_)
+                | Self::Bars(_)
+                | Self::Wave(_)
+                | Self::Stay(_)
+        )
+    }
+
     /// Whether this is on, if it can be on or off.
     #[must_use]
     pub fn is_on(&self, settings: &Settings) -> Option<bool> {
         Some(match self {
             Self::Shuffle => settings.shuffles,
             Self::Repeat => settings.repeats,
+            Self::StopAfter => settings.stops_after,
             Self::CountDown => settings.counts_down,
+            Self::Show(Pane::Milkdrop) => settings.has_milkdrop || settings.is_out,
             Self::Show(pane) => is_shown(*pane, settings),
+            Self::Stay(stay) => settings.stay == *stay,
             Self::Shade(pane) => is_shaded(*pane, settings),
-            Self::DoubleSize => settings.is_double.unwrap_or(true),
+            Self::Large => settings.size() > ORIGINAL,
+            Self::Size(size) => settings.size() == *size,
             Self::EqualizerOn => settings.is_equalizer_on,
             Self::Automatic => settings.is_automatic,
             Self::Skin(skin) => settings.skin == *skin,
@@ -614,7 +889,7 @@ impl Act {
     }
 
     /// What a button in this window is called.
-    const fn name(&self, pane: Pane) -> &'static str {
+    pub(super) const fn name(&self, pane: Pane) -> &'static str {
         match self {
             Self::Previous => "Previous song",
             Self::Play => "Play",
@@ -630,6 +905,7 @@ impl Act {
                 Pane::Equalizer => "Close the equalizer",
                 _ => "Equalizer",
             },
+            Self::Show(Pane::Milkdrop) => "Close MilkDrop",
             Self::Show(_) => match pane {
                 Pane::List => "Close the playlist",
                 _ => "Playlist",
@@ -637,9 +913,9 @@ impl Act {
             Self::Shade(_) => match pane {
                 Pane::Main => "Show only the title of the player",
                 Pane::Equalizer => "Show only the title of the equalizer",
-                Pane::List => "Show only the title of the playlist",
+                _ => "Show only the title of the playlist",
             },
-            Self::DoubleSize => "Double size",
+            Self::Large => "Large player",
             Self::Minimize => "Minimize",
             Self::Quit => "Close",
             Self::KeepAbove => desktop::ABOVE[1],
@@ -651,18 +927,7 @@ impl Act {
                 Pane::List => "Add songs",
                 _ => "Open music",
             },
-            Self::Menu(menu) => match menu {
-                Menu::Main => "Menu",
-                Menu::Options => "Options",
-                Menu::Pictures => "Visualization options",
-                Menu::Presets => "Presets",
-                Menu::Remove => "More ways to remove",
-                Menu::Sort => "Sort",
-                Menu::Misc => "More options",
-                Menu::Playback => "Playback",
-                Menu::Skins => "Skins",
-                Menu::Song => "Song",
-            },
+            Self::Menu(menu) => menu.name(),
             Self::EqualizerOn => "Use the equalizer",
             Self::Automatic => "Load the preset of each song",
             Self::Level(0) => "Move all bands to the middle",
@@ -689,13 +954,47 @@ mod tests {
 
     fn single() -> Settings {
         Settings {
-            is_double: Some(false),
+            size: Some(100),
             ..Settings::default()
         }
     }
 
     fn bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(x), px(y)), gpui::size(px(width), px(height)))
+    }
+
+    #[test]
+    fn every_button_says_its_name_and_its_keys() {
+        let settings = single();
+        let says = |act: Act, pane, name: &str, keys| {
+            let tip = tip(&Control::Button(act.clone()), pane, &settings);
+            let expected = format!("{name} ({})", desktop::keys(keys));
+            assert_eq!(tip, Some(expected), "{act:?}");
+        };
+        says(Act::Large, Pane::Main, "Large player", "Ctrl+D");
+        says(Act::Quit, Pane::Main, "Close", "Alt+F4");
+        let equalizer = Act::Show(Pane::Equalizer);
+        says(equalizer.clone(), Pane::Main, "Equalizer", "Alt+G");
+        says(equalizer, Pane::Equalizer, "Close the equalizer", "Alt+G");
+        assert_eq!(Act::Menu(Menu::Main).keys(), "Alt+F");
+        assert_eq!(Act::Menu(Menu::Skins).keys(), "Alt+S");
+        for (pane, _) in places(&settings) {
+            for (control, _) in controls(pane, &settings, None) {
+                let tip = tip(&control, pane, &settings).unwrap_or_default();
+                assert!(!tip.contains("()"), "{tip}");
+            }
+        }
+        // They would be there all the time.
+        for control in [Control::Rows, Control::Picture] {
+            assert_eq!(super::tip(&control, Pane::List, &settings), None);
+        }
+        let stops = |stops_after| Settings {
+            stops_after,
+            ..single()
+        };
+        for is_on in [true, false] {
+            assert_eq!(Act::StopAfter.is_on(&stops(is_on)), Some(is_on));
+        }
     }
 
     #[test]
@@ -714,8 +1013,8 @@ mod tests {
         settings.has_equalizer = false;
         settings.shades[Pane::Main as usize] = true;
         (settings.columns, settings.rows) = (2, 0);
-        // Until someone chooses, everything is double.
-        settings.is_double = None;
+        // Until someone chooses, everything is twice as large.
+        settings.size = None;
         assert_eq!(
             shown(&settings),
             [
@@ -725,8 +1024,51 @@ mod tests {
         );
         assert_eq!(whole(&settings), gpui::size(px(650.), px(260.)));
         settings.has_list = false;
-        settings.is_double = Some(true);
+        settings.size = Some(200);
         assert_eq!(whole(&settings), gpui::size(px(550.), px(28.)));
+    }
+
+    #[test]
+    fn milkdrop_is_beside_the_others() {
+        let mut settings = Settings {
+            has_milkdrop: true,
+            ..single()
+        };
+        let place = |settings: &Settings| {
+            let mut places = places(settings);
+            places.find(|place| place.0 == Pane::Milkdrop).unwrap().1
+        };
+        // Until someone changes it, it is as high as they are.
+        assert_eq!(steps(Pane::Milkdrop, &settings), (5, 10));
+        assert_eq!(place(&settings), bounds(275., 0., 400., 406.));
+        assert_eq!(whole(&settings), gpui::size(px(675.), px(406.)));
+        settings.rows = 4;
+        assert_eq!(place(&settings), bounds(275., 0., 400., 464.));
+        // A wide playlist is below it.
+        settings.columns = 40;
+        assert_eq!(place(&settings), bounds(275., 0., 400., 232.));
+        assert_eq!(whole(&settings), gpui::size(px(1275.), px(464.)));
+        // One pixel more, and it is beside everything.
+        settings.panel = Some((1, 5));
+        assert_eq!(place(&settings), bounds(1275., 0., 300., 261.));
+        assert_eq!(whole(&settings), gpui::size(px(1575.), px(464.)));
+        settings.panel = Some((1, 4));
+        assert_eq!(place(&settings), bounds(275., 0., 300., 232.));
+        // It can be higher than the others.
+        settings.panel = Some((0, 20));
+        settings.columns = 0;
+        assert_eq!(whole(&settings), gpui::size(px(550.), px(696.)));
+        // Titles alone would leave too little for it.
+        settings.panel = None;
+        settings.shades = [true; 3];
+        assert_eq!(place(&settings), bounds(275., 0., 400., 232.));
+        (settings.has_equalizer, settings.has_list) = (false, false);
+        assert_eq!(place(&settings), bounds(275., 0., 400., 232.));
+        assert_eq!(picture(&settings), Rect::new(11, 20, 381, 198));
+        // It has no title alone, and none in the player while it has its own window.
+        assert!(!is_shaded(Pane::Milkdrop, &settings));
+        settings.is_out = true;
+        assert_eq!(places(&settings).count(), 1);
     }
 
     #[test]
@@ -780,7 +1122,8 @@ mod tests {
                     }
                     let about = describe(control, pane, &settings);
                     let name = about.map(|about| about.name).unwrap_or_default();
-                    assert_eq!(name.is_empty(), *control == Control::Resize, "{control:?}");
+                    let is_silent = [Control::Resize, Control::Words].contains(control);
+                    assert_eq!(name.is_empty(), is_silent, "{control:?}");
                 }
             }
         }
@@ -957,6 +1300,13 @@ mod tests {
             button(Act::Show(Pane::List), Pane::List),
             "Close the playlist"
         );
+        for (pane, name) in [
+            (Pane::Main, "Show only the title of the player"),
+            (Pane::Equalizer, "Show only the title of the equalizer"),
+            (Pane::List, "Show only the title of the playlist"),
+        ] {
+            assert_eq!(button(Act::Shade(pane), pane), name);
+        }
         assert_eq!(button(Act::Find(Page::Search), Pane::Main), "Open music");
         assert_eq!(button(Act::Find(Page::Search), Pane::List), "Add songs");
         assert_eq!(
@@ -966,6 +1316,7 @@ mod tests {
         // No skin has a button for these.
         for (menu, name) in [
             (Menu::Playback, "Playback"),
+            (Menu::Size, "Size"),
             (Menu::Skins, "Skins"),
             (Menu::Song, "Song"),
         ] {
@@ -978,7 +1329,53 @@ mod tests {
         assert_eq!(slider(Slider::Band(10)), "16 kHz");
         assert_eq!(slider(Slider::Scroll), "Scroll the playlist");
         assert_eq!(band_name(0), "Preamp");
-        assert_eq!(PANES.map(Pane::name), ["main", "equalizer", "playlist"]);
+        assert_eq!(
+            PANES.map(Pane::name),
+            ["main", "equalizer", "playlist", "MilkDrop"]
+        );
+    }
+
+    #[test]
+    fn the_right_button_opens_the_menu_of_a_control() {
+        let button = Control::Button;
+        for (pane, control, menu) in [
+            (Pane::Main, Control::Title, Menu::Main),
+            (Pane::Main, button(Act::Minimize), Menu::Main),
+            (Pane::Main, Control::Slider(Slider::Volume), Menu::Main),
+            (Pane::Main, button(Act::NextPicture), Menu::Pictures),
+            (
+                Pane::Main,
+                button(Act::Menu(Menu::Pictures)),
+                Menu::Pictures,
+            ),
+            (Pane::Main, button(Act::Menu(Menu::Options)), Menu::Options),
+            (Pane::Main, button(Act::Large), Menu::Size),
+            (
+                Pane::Main,
+                Control::Slider(Slider::Position),
+                Menu::Playback,
+            ),
+            (Pane::Main, Control::Words, Menu::Playback),
+            (Pane::Main, button(Act::Previous), Menu::Playback),
+            (Pane::Main, button(Act::Play), Menu::Playback),
+            (Pane::Main, button(Act::Pause), Menu::Playback),
+            (Pane::Main, button(Act::Stop), Menu::Playback),
+            (Pane::Main, button(Act::Next), Menu::Playback),
+            (Pane::Main, button(Act::Shuffle), Menu::Playback),
+            (Pane::List, button(Act::Repeat), Menu::Playback),
+            (
+                Pane::Equalizer,
+                Control::Slider(Slider::Band(2)),
+                Menu::Presets,
+            ),
+            (Pane::Equalizer, button(Act::EqualizerOn), Menu::Presets),
+            (Pane::Equalizer, Control::Title, Menu::Main),
+            (Pane::List, Control::Drawer(Drawer::Add), Menu::Main),
+            (Pane::Milkdrop, Control::Picture, Menu::Milkdrop),
+            (Pane::Milkdrop, Control::Title, Menu::Milkdrop),
+        ] {
+            assert_eq!(menu_of(&control, pane), menu, "{control:?}");
+        }
     }
 
     #[test]
@@ -1001,7 +1398,7 @@ mod tests {
             is_automatic: true,
             has_thin_bars: true,
             shades: [false, true, false],
-            is_double: None,
+            size: None,
             ..Settings::default()
         };
         for act in [
@@ -1011,7 +1408,7 @@ mod tests {
             Act::Show(Pane::Equalizer),
             Act::Show(Pane::List),
             Act::Shade(Pane::Equalizer),
-            Act::DoubleSize,
+            Act::Large,
             Act::EqualizerOn,
             Act::Automatic,
             Act::Skin(None),

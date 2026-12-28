@@ -203,23 +203,78 @@ impl Canvas {
         self.pixels.iter().all(|pixel| *pixel == CLEAR)
     }
 
-    /// The same picture in another size, still with hard edges, for the graphics card.
+    /// The same picture in another size that is not smaller, for the graphics card. Edges stay
+    /// hard, except inside of a pixel where two of the picture meet.
     #[must_use]
     pub fn render(&self, width: u32, height: u32) -> Arc<RenderImage> {
-        let columns: Vec<_> = (0..width).map(|x| nearest(x, width, self.width)).collect();
+        let columns: Vec<_> = (0..width).map(|x| seen(x, width, self.width)).collect();
+        // A row of the picture in its new width.
+        let wide = |row: usize| -> Vec<Color> {
+            let row = &self.pixels[row * self.width as usize..][..self.width as usize];
+            let pixels = columns.iter();
+            pixels
+                .map(|(one, other, part)| mix(row[*one], row[*other], *part))
+                .collect()
+        };
         let mut bytes = Vec::with_capacity(width as usize * height as usize * 4);
+        let mut last: Option<(usize, Vec<Color>)> = None;
         for y in 0..height {
-            let row = nearest(y, height, self.height) * self.width as usize;
-            bytes.extend(columns.iter().flat_map(|column| self.pixels[row + column]));
+            let (one, other, part) = seen(y, height, self.height);
+            let above = match last.take() {
+                Some((row, pixels)) if row == one => pixels,
+                _ => wide(one),
+            };
+            if part == 0 {
+                bytes.extend_from_slice(above.as_flattened());
+                last = Some((one, above));
+            } else {
+                let below = wide(other);
+                let pixels = above.iter().zip(&below);
+                bytes.extend(pixels.flat_map(|(above, below)| mix(*above, *below, part)));
+                last = Some((other, below));
+            }
         }
         let buffer: Option<ImageBuffer<Rgba<u8>, _>> = ImageBuffer::from_raw(width, height, bytes);
         Arc::new(RenderImage::new([Frame::new(buffer.unwrap_or_default())]))
     }
 }
 
-/// Which of `count` pixels is seen at this one of `wide`.
-fn nearest(at: u32, wide: u32, count: i32) -> usize {
-    (u64::from(at) * count as u64 / u64::from(wide)) as usize
+/// A whole in [`seen`] and [`mix`].
+const WHOLE: u32 = 256;
+
+/// Which of `count` pixels are seen at this one of `wide`, at most two, and how much of the second.
+fn seen(at: u32, wide: u32, count: i32) -> (usize, usize, u32) {
+    let (count, wide) = (count as u64, u64::from(wide));
+    // It covers this part of all, where each of the others is `wide` long.
+    let (first, end) = (u64::from(at) * count, (u64::from(at) + 1) * count);
+    let (one, other) = (first / wide, (end - 1) / wide);
+    let part = if one == other {
+        0
+    } else {
+        (end - other * wide) * u64::from(WHOLE) / count
+    };
+    (one as usize, other as usize, part as u32)
+}
+
+/// Two colors as one. What is transparent has no color.
+fn mix(one: Color, other: Color, part: u32) -> Color {
+    if part == 0 {
+        return one;
+    }
+    let parts = [
+        u32::from(one[3]) * (WHOLE - part),
+        u32::from(other[3]) * part,
+    ];
+    let all = parts[0] + parts[1];
+    if all < WHOLE {
+        // Nobody can see so little.
+        return CLEAR;
+    }
+    let mixed = |index: usize| {
+        let sum = u32::from(one[index]) * parts[0] + u32::from(other[index]) * parts[1];
+        ((sum + all / 2) / all) as u8
+    };
+    [mixed(0), mixed(1), mixed(2), (all / WHOLE) as u8]
 }
 
 #[cfg(test)]
@@ -353,7 +408,72 @@ pub mod tests {
         canvas.set(1, 0, BLUE);
         let image = canvas.render(5, 2);
         assert_eq!((image.size(0).width.0, image.size(0).height.0), (5, 2));
-        let row = [RED, RED, RED, BLUE, BLUE].concat();
+        // Half of the third one belongs to each.
+        let middle = [128, 0, 128, 255];
+        let row = [RED, RED, middle, BLUE, BLUE].concat();
         assert_eq!(image.as_bytes(0).unwrap(), [row.clone(), row].concat());
+        let image = canvas.render(6, 1);
+        let row = [RED, RED, RED, BLUE, BLUE, BLUE].concat();
+        assert_eq!(image.as_bytes(0).unwrap(), row);
+    }
+
+    /// Skins cut the corners of the windows, so what is transparent can be anywhere.
+    #[test]
+    fn what_is_transparent_can_be_drawn_in_any_size() {
+        let mut canvas = Canvas::new(275, 116);
+        canvas.fill(Rect::new(0, 0, 275, 116), RED);
+        for (x, y) in (0..116).flat_map(|y| (0..275).map(move |x| (x, y))) {
+            if (x * 7 + y * 5) % 11 < 4 {
+                canvas.set(x, y, CLEAR);
+            }
+        }
+        for quarter in 4..=48 {
+            let image = canvas.render(275 * quarter / 4, 116 * quarter / 4);
+            let pixels = image.as_bytes(0).unwrap().as_chunks::<4>().0;
+            // No color comes from what is transparent.
+            assert!(pixels.iter().all(|[blue, green, red, opacity]| {
+                let color = if *opacity == 0 { 0 } else { 255 };
+                (*blue, *green, *red) == (0, 0, color)
+            }));
+        }
+        // Nobody can see less than this.
+        assert_eq!(mix(RED, CLEAR, WHOLE - 2), [0, 0, 255, 1]);
+        assert_eq!(mix(RED, CLEAR, WHOLE - 1), CLEAR);
+        assert_eq!(mix([0, 0, 255, 1], CLEAR, 1), CLEAR);
+        assert_eq!(mix([9, 9, 9, 1], [9, 9, 9, 1], 1), [9, 9, 9, 1]);
+    }
+
+    #[test]
+    fn every_pixel_has_the_same_space() {
+        let columns = |wide, count| -> Vec<_> {
+            let columns = (0..wide).map(|at| seen(at, wide, count));
+            columns.collect()
+        };
+        assert_eq!(columns(4, 2), [(0, 0, 0), (0, 0, 0), (1, 1, 0), (1, 1, 0)]);
+        assert_eq!(columns(3, 2), [(0, 0, 0), (0, 1, 128), (1, 1, 0)]);
+        assert_eq!(
+            columns(5, 4),
+            [(0, 0, 0), (0, 1, 192), (1, 2, 128), (2, 3, 64), (3, 3, 0)]
+        );
+        // In both directions, and also when a row is a part of two.
+        let mut canvas = Canvas::new(1, 4);
+        canvas.fill(canvas.whole(), RED);
+        canvas.set(0, 1, BLUE);
+        canvas.set(0, 3, CLEAR);
+        let image = canvas.render(1, 5);
+        let expected = [
+            RED,
+            [191, 0, 64, 255],
+            [128, 0, 128, 255],
+            // What is transparent takes away nothing of the color.
+            [0, 0, 255, 191],
+            CLEAR,
+        ];
+        assert_eq!(image.as_bytes(0).unwrap(), expected.concat());
+        let image = canvas.render(1, 8);
+        let expected = [RED, RED, BLUE, BLUE, RED, RED, CLEAR, CLEAR];
+        assert_eq!(image.as_bytes(0).unwrap(), expected.concat());
+        assert_eq!(mix(CLEAR, RED, 64), [0, 0, 255, 63]);
+        assert_eq!(mix(RED, BLUE, 0), RED);
     }
 }

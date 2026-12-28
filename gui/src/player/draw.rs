@@ -4,8 +4,8 @@ use super::controls::{
     self, Act, Control, Drawer, Menu, Page, Pane, STEP, Slider, controls, is_shaded, size,
 };
 use super::list::List;
-use super::settings::{BarStyle, Picture, Settings, WaveStyle};
-use crate::skin::canvas::{Canvas, Color, Rect};
+use super::settings::{BarStyle, ORIGINAL, Picture, Settings, WaveStyle};
+use crate::skin::canvas::{Canvas, Color, Rect, rgb};
 use crate::skin::sprites::{self as sprite, LETTER_WIDTH, Pair, Sprite};
 use crate::skin::{self, Shape, Skin};
 use crate::sound::deck::{State, Status};
@@ -31,7 +31,7 @@ pub struct Scene<'a> {
     pub position: f64,
     /// The text on the right, and how many letters went by.
     pub words: &'a str,
-    pub letter: usize,
+    pub letter: i32,
     pub bars: &'a [Bar],
     pub wave: &'a [usize],
     pub first_row: usize,
@@ -77,6 +77,10 @@ pub fn draw(pane: Pane, scene: &Scene) -> Canvas {
             scene.list_shade(&mut canvas);
             return canvas;
         }
+        (Pane::Milkdrop, _) => {
+            scene.milkdrop(&mut canvas);
+            return canvas;
+        }
     };
     scene.skin.cut(&mut canvas, shape);
     canvas
@@ -93,16 +97,16 @@ pub fn clock(seconds: u64) -> String {
     }
 }
 
-/// The part of a text that is visible after this many letters went by.
+/// The part of a text that is visible after this many letters went by, or came back.
 #[must_use]
-pub fn visible(words: &str, letter: usize, width: usize) -> String {
+pub fn visible(words: &str, letter: i32, width: usize) -> String {
     let count = words.chars().count();
     if count <= width {
         return words.to_owned();
     }
     let mut around: Vec<_> = words.chars().chain(BETWEEN.chars()).collect();
-    let gone = letter % around.len();
-    around.rotate_left(gone);
+    let gone = letter.rem_euclid(around.len() as i32);
+    around.rotate_left(gone as usize);
     around.into_iter().take(width).collect()
 }
 
@@ -229,10 +233,9 @@ impl Scene<'_> {
             Act::Menu(Menu::Options),
             Act::KeepAbove,
             Act::Information,
-            Act::DoubleSize,
+            Act::Large,
             Act::Menu(Menu::Pictures),
         ];
-        let is_double = self.settings.is_double.unwrap_or(true);
         for ((act, sprite), y) in acts
             .into_iter()
             .zip(sprite::LETTER)
@@ -240,7 +243,7 @@ impl Scene<'_> {
         {
             let is_on = match act {
                 Act::KeepAbove => self.settings.is_above,
-                Act::DoubleSize => is_double,
+                Act::Large => self.settings.size() > ORIGINAL,
                 _ => false,
             };
             if is_on || self.is_held(pane, &Control::Button(act)) {
@@ -542,6 +545,48 @@ impl Scene<'_> {
         );
     }
 
+    /// The frame around the pictures of MilkDrop.
+    fn milkdrop(&self, canvas: &mut Canvas) {
+        let pane = Pane::Milkdrop;
+        let focus = usize::from(self.has_focus);
+        let (width, height) = (canvas.width(), canvas.height());
+        let title = self.skin.title("MILKDROP", self.has_focus);
+        // The title is on tiles between two ends, with as many tiles on both sides.
+        let tiles = width / STEP.0;
+        let middle = (title.width().max(1) as u32).div_ceil(STEP.0 as u32) as i32;
+        let middle = middle + (tiles - middle) % 2;
+        let first = (tiles - middle) / 2;
+        for tile in 0..tiles {
+            let sprite = match tile - first {
+                -1 => sprite::PANEL_LEFT_END,
+                tile if tile == middle => sprite::PANEL_RIGHT_END,
+                tile if (0..middle).contains(&tile) => sprite::PANEL_TITLE,
+                _ => sprite::PANEL_LINE,
+            };
+            self.draw(canvas, sprite[focus], tile * STEP.0, 0);
+        }
+        self.draw(canvas, sprite::PANEL_TOP_LEFT[focus], 0, 0);
+        self.draw(canvas, sprite::PANEL_TOP_RIGHT[focus], width - 25, 0);
+        let whole = Rect::new(0, 0, title.width(), title.height());
+        canvas.draw(&title, whole, (width - title.width()) / 2, 4);
+        self.held(canvas, pane, &Act::Show(pane), sprite::PANEL_CLOSE);
+
+        // What comes later covers the end of these.
+        for y in (20..height).step_by(STEP.1 as usize) {
+            self.draw(canvas, sprite::PANEL_LEFT, 0, y);
+            self.draw(canvas, sprite::PANEL_RIGHT, width - 8, y);
+        }
+        let bottom = height - 14;
+        self.draw(canvas, sprite::PANEL_LAST_LEFT, 0, bottom - 24);
+        self.draw(canvas, sprite::PANEL_LAST_RIGHT, width - 8, bottom - 24);
+        for x in (0..width).step_by(STEP.0 as usize) {
+            self.draw(canvas, sprite::PANEL_BOTTOM, x, bottom);
+        }
+        self.draw(canvas, sprite::PANEL_BOTTOM_LEFT, 0, bottom);
+        self.draw(canvas, sprite::PANEL_BOTTOM_RIGHT, width - 125, bottom);
+        canvas.fill(controls::picture(self.settings), rgb(0, 0, 0));
+    }
+
     fn list(&self, canvas: &mut Canvas) {
         let settings = self.settings;
         let pane = Pane::List;
@@ -688,7 +733,7 @@ fn curve(points: &[f32], step: usize) -> Vec<f32> {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use super::super::controls::{DRAWERS, PANES};
+    use super::super::controls::{COLUMN, DRAWERS};
     use super::*;
     use crate::skin::canvas::tests::encoded;
     use crate::sound::deck::tests::song;
@@ -735,7 +780,7 @@ mod tests {
 
     fn show() -> Show {
         let settings = Settings {
-            is_double: Some(false),
+            size: Some(ORIGINAL),
             ..Settings::default()
         };
         Show {
@@ -804,7 +849,7 @@ mod tests {
         }
 
         fn all(&self) -> Canvas {
-            below_each_other(&PANES.map(|pane| self.draw_held(pane, None, None)))
+            below_each_other(&COLUMN.map(|pane| self.draw_held(pane, None, None)))
         }
     }
 
@@ -839,7 +884,7 @@ mod tests {
         (show.settings.volume, show.settings.balance) = (35, -60);
         show.settings.counts_down = true;
         show.settings.is_automatic = true;
-        show.settings.is_double = None;
+        show.settings.size = None;
         show.list.select(|entry| entry.id != 2);
         assert_picture("playing", &show.all());
     }
@@ -1111,6 +1156,66 @@ mod tests {
         assert_picture("titles", &below_each_other(&pictures));
     }
 
+    /// The frame of MilkDrop: with the keyboard, without it, as small as it can be while its
+    /// button is pressed, and a bit wider.
+    fn panels(skin: Arc<Skin>) -> Canvas {
+        let mut show = Show { skin, ..show() };
+        let mut all = Canvas::new(400, 232 * 2 + 116 + 145);
+        all.fill(Rect::new(0, 0, all.width(), all.height()), rgb(90, 90, 40));
+        let mut top = 0;
+        let close = (Pane::Milkdrop, Control::Button(Act::Show(Pane::Milkdrop)));
+        for (panel, held, has_focus) in [
+            (None, None, true),
+            (None, None, false),
+            (Some((0, 0)), Some(&close), true),
+            (Some((1, 1)), None, true),
+        ] {
+            show.settings.panel = panel;
+            show.settings.has_list = false;
+            show.scene = if has_focus {
+                |_| {}
+            } else {
+                |scene| scene.has_focus = false
+            };
+            let picture = show.draw_held(Pane::Milkdrop, held, None);
+            let whole = Rect::new(0, 0, picture.width(), picture.height());
+            all.draw(&picture, whole, 0, top);
+            top += picture.height();
+        }
+        all
+    }
+
+    #[test]
+    fn milkdrop_has_the_frame_of_the_skin() {
+        assert_picture("milkdrop", &panels(Skin::usual()));
+        // Older skins have none, and it looks like their playlist.
+        assert_picture("milkdrop-old", &panels(Skin::old()));
+        // Without letters, there is no title.
+        let mut show = show();
+        show.settings.panel = Some((0, 0));
+        show.skin = Skin::without_letters();
+        assert_picture(
+            "milkdrop-silent",
+            &show.draw_held(Pane::Milkdrop, None, None),
+        );
+    }
+
+    /// Other skins have more at the end of its sides, above the corners.
+    #[test]
+    fn the_sides_of_milkdrop_have_their_own_end() {
+        let skin = Skin::with_ends(rgb(1, 2, 3), rgb(4, 5, 6));
+        let show = Show { skin, ..show() };
+        let panel = show.draw_held(Pane::Milkdrop, None, None);
+        let (width, end) = (panel.width(), panel.height() - 14);
+        for y in 20..end {
+            let ends = y >= end - 24;
+            let left = panel.get(0, y) == Some(rgb(1, 2, 3));
+            let right = panel.get(width - 8, y) == Some(rgb(4, 5, 6));
+            assert_eq!((left, right), (ends, ends), "{y}");
+            assert_ne!(panel.get(width - 9, y), Some(rgb(4, 5, 6)));
+        }
+    }
+
     #[test]
     fn a_title_that_just_fits_is_not_cut_off() {
         let picture = |title: String| {
@@ -1150,9 +1255,9 @@ mod tests {
             list: songs(1),
             ..show()
         };
-        let mut pictures: Vec<_> = PANES.map(|pane| pressed(&show, pane, None)).into();
+        let mut pictures: Vec<_> = COLUMN.map(|pane| pressed(&show, pane, None)).into();
         show.settings.shades = [true; 3];
-        pictures.extend(PANES.map(|pane| pressed(&show, pane, None)));
+        pictures.extend(COLUMN.map(|pane| pressed(&show, pane, None)));
         assert_picture("pressed", &below_each_other(&pictures));
     }
 
@@ -1255,6 +1360,8 @@ mod tests {
         assert_eq!(visible("abcd", 4, 3), "  *");
         assert_eq!(visible("abcde", 10, 4), "  ab");
         assert_eq!(visible("abcd", 11, 3), "abc");
+        assert_eq!(visible("abcd", -1, 3), " ab");
+        assert_eq!(visible("abcd", -9, 3), "cd ");
         assert_eq!(visible("ñandú", 1, 3), "and");
     }
 

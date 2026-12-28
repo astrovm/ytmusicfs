@@ -1,6 +1,6 @@
 [package]
 name = "ytmusicfs-gui"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.100"
 description = "The window of YTMusicFS"
@@ -32,12 +32,15 @@ coreaudio-rs = { version = "0.14.2", default-features = false, features = ["audi
 # Without this, only the whole Xcode can build it, not its command line tools.
 gpui_platform = { version = "0.3.0", default-features = false, features = ["runtime_shaders"] }
 objc2 = { version = "0.6.4", default-features = false }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSResponder", "NSWindow"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSResponder", "NSScreen", "NSWindow", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSGeometry", "objc2-core-foundation"] }
 
 [dev-dependencies]
 gpui = { version = "0.3.0", default-features = false, features = ["test-support"] }
 gpui_platform = { version = "0.3.0", default-features = false, features = ["test-support"] }
 fake-youtube = { path = "../tests/fake-youtube" }
+# A made-up screen has to name its type.
+uuid = "1"
 ytmusicfs = { path = ".." }
 
 [[bin]]
