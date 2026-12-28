@@ -555,6 +555,7 @@ mod tests {
         setup.youtube.set_ytdlp("a2", &["HANG".into()]);
         let folder = tempfile::tempdir().unwrap();
         let fuse = Fuse::new(Arc::clone(&setup.core), Platform::Mac);
+        let shared = Arc::clone(&fuse.shared);
         let config = crate::mount::config();
         let mounted = fuser::spawn_mount(fuse, folder.path(), &config).unwrap();
         let track = folder.path().join("playlists/Mix/Artist - Two.m4a");
@@ -562,6 +563,10 @@ mod tests {
         let slow = std::thread::spawn(move || fs::metadata(track).unwrap().len());
         eventually("the slow track", || setup.youtube.calls_about("a2") == 1);
         drop(open);
+        // The kernel says so some time later.
+        eventually("the closed file", || {
+            lock(&shared.files).find(|_| true).is_none()
+        });
         // Everyone else can go on.
         assert_eq!(names(&folder.path().join("playlists/Mix")).len(), 2);
         assert_eq!(setup.core.closed_songs(), 0);
