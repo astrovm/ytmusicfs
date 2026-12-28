@@ -1300,6 +1300,13 @@ mod tests {
             button(Act::Show(Pane::List), Pane::List),
             "Close the playlist"
         );
+        for (pane, name) in [
+            (Pane::Main, "Show only the title of the player"),
+            (Pane::Equalizer, "Show only the title of the equalizer"),
+            (Pane::List, "Show only the title of the playlist"),
+        ] {
+            assert_eq!(button(Act::Shade(pane), pane), name);
+        }
         assert_eq!(button(Act::Find(Page::Search), Pane::Main), "Open music");
         assert_eq!(button(Act::Find(Page::Search), Pane::List), "Add songs");
         assert_eq!(
