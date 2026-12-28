@@ -2021,7 +2021,9 @@ fn menus_follow_the_pointer_and_the_keyboard(cx: &TestAppContext) {
 
 #[gpui::test]
 fn menus_have_a_way_back(cx: &TestAppContext) {
-    let mut stage = Stage::new(&settings("a"), cx);
+    let mut stage = Stage::new(&settings("tone"), cx);
+    stage.press(Pane::Main, Act::Play);
+    stage.listen(1.);
     let open = |stage: &Stage| {
         stage.read(|player| {
             let menu = player.menu.as_ref();
@@ -2032,6 +2034,7 @@ fn menus_have_a_way_back(cx: &TestAppContext) {
     // Only what opens another menu goes to the right, and there is nothing on the left.
     stage.keys("down right left");
     assert_eq!(open(&stage), Some((Menu::Main, Some(0), vec![])));
+    assert!(stage.seconds() > 0.9);
     stage.pick("Options");
     let trail = vec![Menu::Main];
     assert_eq!(open(&stage), Some((Menu::Options, None, trail.clone())));
@@ -2049,6 +2052,36 @@ fn menus_have_a_way_back(cx: &TestAppContext) {
     assert_eq!(open(&stage), Some((Menu::Main, Some(9), vec![])));
     stage.keys("escape");
     assert_eq!((open(&stage), stage.others().len()), (None, 0));
+}
+
+/// The buttons of the playlist that opened are drawn again over its text.
+#[gpui::test]
+fn open_buttons_are_those_of_the_playlist(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    let above = |stage: &Stage| {
+        stage.read(|player| {
+            let places: Vec<_> = controls::places(&player.settings).collect();
+            let image = |index: usize| player.shown[index].image.clone().unwrap();
+            let images: Vec<_> = places
+                .iter()
+                .enumerate()
+                .map(|(index, (_, place))| (image(index), *place))
+                .collect();
+            let ((image, place), part) = player.above(&places, &images)?;
+            Some((image.id == images[2].0.id, place == places[2].1, part))
+        })
+    };
+    assert_eq!(above(&stage), None);
+    stage.click(
+        Pane::List,
+        stage.place(Pane::List, &Control::Drawer(Drawer::Add)),
+    );
+    let (is_image, is_place, part) = above(&stage).unwrap();
+    assert!(is_image && is_place);
+    let list = stage.read(|player| controls::places(&player.settings).last().unwrap().1);
+    assert!(list.contains(&part.origin) && part.size.height < list.size.height);
+    stage.perform(Act::Show(Pane::List));
+    assert_eq!(above(&stage), None);
 }
 
 /// The rows of the open menu that have a line above them.
@@ -2181,7 +2214,9 @@ fn a_control_says_what_it_does_when_the_pointer_stays(cx: &TestAppContext) {
     // Someone who has pressed it knows it, until the pointer was elsewhere.
     assert!(tip(&mut stage, Act::Play, play).is_some());
     stage.press(Pane::Main, Act::Play);
-    assert!(tip(&mut stage, Act::Play, play).is_none());
+    for _ in 0..3 {
+        assert!(tip(&mut stage, Act::Play, play).is_none());
+    }
     assert!(tip(&mut stage, Act::About, about).is_some());
     assert!(tip(&mut stage, Act::Play, play).is_some());
 
@@ -2325,10 +2360,15 @@ fn a_first_menu_has_no_way_back(cx: &TestAppContext) {
     stage.update(|player, window, cx| player.pick(Act::Back, window, cx));
     assert_eq!(stage.others().len(), 0);
     // The menu bar of a Mac shows what a menu has, which has no way back either.
-    for menu in [Menu::Song, Menu::Milkdrop] {
+    for (menu, first) in [
+        (Menu::Main, Act::Find(Page::Search)),
+        (Menu::Options, Act::CountDown),
+        (Menu::Size, Act::Grow(true)),
+    ] {
         let items = stage.update(|player, _, cx| player.menu_items(menu, cx));
         assert!(items.len() > 1);
         assert!(!items.iter().any(|item| item.act == Act::Back));
+        assert_eq!(items[0].act, first);
     }
 }
 

@@ -614,6 +614,16 @@ impl Skin {
         })
     }
 
+    /// One whose panels have these colors where their sides end.
+    pub fn with_ends(left: Color, right: Color) -> Arc<Self> {
+        let mut skin = Self::changed(|_| {});
+        let new = Arc::get_mut(&mut skin).unwrap();
+        for (part, color) in [(PANEL_LAST_LEFT, left), (PANEL_LAST_RIGHT, right)] {
+            new.sheets[Sheet::Panel as usize].fill(part.place, color);
+        }
+        skin
+    }
+
     /// One whose panels have no titles.
     pub fn without_letters() -> Arc<Self> {
         let mut skin = Self::changed(|_| {});

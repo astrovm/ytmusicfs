@@ -258,7 +258,7 @@ fn seen(at: u32, wide: u32, count: i32) -> (usize, usize, u32) {
 
 /// Two colors as one. What is transparent has no color.
 fn mix(one: Color, other: Color, part: u32) -> Color {
-    if one == other || part == 0 {
+    if part == 0 {
         return one;
     }
     let parts = [
@@ -440,6 +440,7 @@ pub mod tests {
         assert_eq!(mix(RED, CLEAR, WHOLE - 2), [0, 0, 255, 1]);
         assert_eq!(mix(RED, CLEAR, WHOLE - 1), CLEAR);
         assert_eq!(mix([0, 0, 255, 1], CLEAR, 1), CLEAR);
+        assert_eq!(mix([9, 9, 9, 1], [9, 9, 9, 1], 1), [9, 9, 9, 1]);
     }
 
     #[test]
@@ -468,6 +469,9 @@ pub mod tests {
             [0, 0, 255, 191],
             CLEAR,
         ];
+        assert_eq!(image.as_bytes(0).unwrap(), expected.concat());
+        let image = canvas.render(1, 8);
+        let expected = [RED, RED, BLUE, BLUE, RED, RED, CLEAR, CLEAR];
         assert_eq!(image.as_bytes(0).unwrap(), expected.concat());
         assert_eq!(mix(CLEAR, RED, 64), [0, 0, 255, 63]);
         assert_eq!(mix(RED, BLUE, 0), RED);

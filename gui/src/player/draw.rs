@@ -1200,6 +1200,22 @@ mod tests {
         );
     }
 
+    /// Other skins have more at the end of its sides, above the corners.
+    #[test]
+    fn the_sides_of_milkdrop_have_their_own_end() {
+        let skin = Skin::with_ends(rgb(1, 2, 3), rgb(4, 5, 6));
+        let show = Show { skin, ..show() };
+        let panel = show.draw_held(Pane::Milkdrop, None, None);
+        let (width, end) = (panel.width(), panel.height() - 14);
+        for y in 20..end {
+            let ends = y >= end - 24;
+            let left = panel.get(0, y) == Some(rgb(1, 2, 3));
+            let right = panel.get(width - 8, y) == Some(rgb(4, 5, 6));
+            assert_eq!((left, right), (ends, ends), "{y}");
+            assert_ne!(panel.get(width - 9, y), Some(rgb(4, 5, 6)));
+        }
+    }
+
     #[test]
     fn a_title_that_just_fits_is_not_cut_off() {
         let picture = |title: String| {

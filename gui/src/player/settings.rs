@@ -361,7 +361,7 @@ impl Settings {
         (from, to): (i32, i32),
         steps: impl Fn(i32) -> Steps,
     ) -> i32 {
-        for to in (from + 1..=to).rev() {
+        for to in (from..=to).rev() {
             self.set_steps(pane, steps(to));
             let layout = self.layout();
             if layout.size >= size && layout.steps(pane) == steps(to) {

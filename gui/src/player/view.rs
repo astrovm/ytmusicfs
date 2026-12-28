@@ -953,6 +953,19 @@ impl Player {
             .child(text.words)
     }
 
+    /// The part of the playlist with its open buttons, which are over the text.
+    pub(super) fn above(
+        &self,
+        places: &[(Pane, Bounds<Pixels>)],
+        images: &[Placed],
+    ) -> Option<(Placed, Bounds<Pixels>)> {
+        let open = self.open?;
+        let list = places.iter().position(|(pane, _)| *pane == Pane::List)?;
+        let size = controls::size(Pane::List, &self.settings);
+        let part = self.area(Pane::List, open.whole(size));
+        Some((images[list].clone(), part))
+    }
+
     /// What screen readers and the Tab key find at the place of a control.
     fn accessible(
         &mut self,
@@ -1234,13 +1247,7 @@ impl Render for Player {
             .iter()
             .map(|(pane, place)| (self.draw(*pane, place.size, window), *place))
             .collect();
-        // The open buttons of the playlist are over the text.
-        let drawer = self.open.map(|open| {
-            let size = controls::size(Pane::List, &self.settings);
-            self.area(Pane::List, open.whole(size))
-        });
-        let list = places.iter().position(|(pane, _)| *pane == Pane::List);
-        let above = list.map(|index| images[index].clone()).zip(drawer);
+        let above = self.above(&places, &images);
         let (picture, trouble) = self.picture(window, cx);
         let entity = cx.entity();
         let pictures = canvas(

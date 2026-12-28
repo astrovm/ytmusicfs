@@ -964,6 +964,40 @@ mod tests {
     }
 
     #[test]
+    fn every_button_says_its_name_and_its_keys() {
+        let settings = single();
+        let says = |act: Act, pane, name: &str, keys| {
+            let tip = tip(&Control::Button(act.clone()), pane, &settings);
+            let expected = format!("{name} ({})", desktop::keys(keys));
+            assert_eq!(tip, Some(expected), "{act:?}");
+        };
+        says(Act::Large, Pane::Main, "Large player", "Ctrl+D");
+        says(Act::Quit, Pane::Main, "Close", "Alt+F4");
+        let equalizer = Act::Show(Pane::Equalizer);
+        says(equalizer.clone(), Pane::Main, "Equalizer", "Alt+G");
+        says(equalizer, Pane::Equalizer, "Close the equalizer", "Alt+G");
+        assert_eq!(Act::Menu(Menu::Main).keys(), "Alt+F");
+        assert_eq!(Act::Menu(Menu::Skins).keys(), "Alt+S");
+        for (pane, _) in places(&settings) {
+            for (control, _) in controls(pane, &settings, None) {
+                let tip = tip(&control, pane, &settings).unwrap_or_default();
+                assert!(!tip.contains("()"), "{tip}");
+            }
+        }
+        // They would be there all the time.
+        for control in [Control::Rows, Control::Picture] {
+            assert_eq!(super::tip(&control, Pane::List, &settings), None);
+        }
+        let stops = |stops_after| Settings {
+            stops_after,
+            ..single()
+        };
+        for is_on in [true, false] {
+            assert_eq!(Act::StopAfter.is_on(&stops(is_on)), Some(is_on));
+        }
+    }
+
+    #[test]
     fn windows_are_below_each_other() {
         let mut settings = single();
         let shown = |settings: &Settings| places(settings).collect::<Vec<_>>();

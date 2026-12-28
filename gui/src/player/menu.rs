@@ -691,7 +691,8 @@ impl Render for View {
                 .child(div().flex_1().truncate().child(item.name.clone()))
                 .child(div().flex_none().text_sm().child(item.hint.clone()))
                 .when(!item.end().is_empty(), |row| {
-                    row.child(div().flex_none().child(item.end()))
+                    let end = div().flex_none().child(item.end());
+                    row.child(end.debug_selector(|| format!("end {index}")))
                 })
                 .on_hover(move |is_over, _, cx| {
                     let row = is_over.then_some(index);
@@ -710,8 +711,9 @@ impl Render for View {
                 let line = (index > 0).then_some(line);
                 let space = div().h(px(item.height() - ROW)).pt_1();
                 space.children(line).when(!title.is_empty(), |line| {
-                    let title = div().px_3().pt_2().text_xs().truncate().child(title);
-                    line.child(title.text_color(theme.muted))
+                    let name = div().px_3().pt_2().text_xs().truncate().child(title);
+                    let name = name.debug_selector(|| format!("title {title}"));
+                    line.child(name.text_color(theme.muted))
                 })
             });
             div().flex_none().children(line).child(row)
@@ -1107,6 +1109,31 @@ mod tests {
         assert_eq!(nodes(menu, "Close").len(), 1);
     }
 
+    /// The names of the groups, and which items open another menu.
+    #[gpui::test]
+    fn someone_sees_groups_and_what_opens(cx: &TestAppContext) {
+        let mut stage = Stage::new(&settings(""), cx);
+        let has = |stage: &Stage, what: String| {
+            let menu = stage.other();
+            menu.debug_bounds(what.leak()).is_some()
+        };
+        stage.keys("alt-f");
+        let opens = stage.read(|player| {
+            let items = player.menu.as_ref().unwrap().items.iter();
+            let opens = items.map(|item| matches!(item.act, Act::Menu(_)));
+            opens.collect::<Vec<_>>()
+        });
+        assert!(opens.contains(&true) && opens.contains(&false));
+        for (row, opens) in opens.into_iter().enumerate() {
+            assert_eq!(has(&stage, format!("end {row}")), opens, "{row}");
+        }
+        assert!(!has(&stage, "title ".into()));
+        stage.pick("Visualization");
+        for title in ["Spectrum", "Wave"] {
+            assert!(has(&stage, format!("title {title}")), "{title}");
+        }
+    }
+
     /// The settings are not about the preset that is shown now.
     #[test]
     fn the_settings_do_not_name_a_preset() {
@@ -1120,6 +1147,27 @@ mod tests {
         let groups = card.groups.iter();
         let groups: Vec<_> = groups.map(|group| (group.0, &*group.1[0].name)).collect();
         assert_eq!(groups, [("", "Show all again"), ("", STAYS[0].1)]);
+    }
+
+    /// The settings do not lead to themselves, and have the sizes and the skins already.
+    #[test]
+    fn the_settings_have_nothing_twice() {
+        let settings = Settings::default();
+        let cards = cards(&known(&settings, &[]));
+        let mut groups = cards.iter().flat_map(|card| &card.groups);
+        assert!(groups.all(|group| !group.1.is_empty()));
+        let mut acts = vec![
+            Act::Show(Pane::Equalizer),
+            Act::Show(Pane::List),
+            Act::Show(Pane::Milkdrop),
+            Act::CountDown,
+            Act::Shade(Pane::Main),
+        ];
+        if cfg!(target_os = "macos") {
+            acts.push(Act::KeepAbove);
+        }
+        let items = cards[0].groups.iter().flat_map(|group| &group.1);
+        assert!(items.map(|item| &item.act).eq(&acts));
     }
 
     #[gpui::test]

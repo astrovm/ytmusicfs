@@ -957,6 +957,11 @@ mod tests {
             (desk.stage.state(), desk.stage.seconds()),
             (State::Playing, 2.)
         );
+        // The end is a part of the song too.
+        desk.stage.perform(Act::Find(Page::Time));
+        desk.stage.other().simulate_input("3");
+        desk.stage.other().simulate_keystrokes("enter");
+        assert_eq!(desk.stage.others().len(), 0);
     }
 
     #[gpui::test]
