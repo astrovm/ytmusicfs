@@ -230,6 +230,8 @@ pub struct Video {
     busy: Duration,
     /// The end of the last look for a picture.
     looked: Option<Instant>,
+    /// The picture for the start of the song, until someone hears that.
+    first: Option<Picture>,
 }
 
 impl Video {
@@ -240,12 +242,16 @@ impl Video {
             late: Duration::ZERO,
             busy: Duration::ZERO,
             looked: None,
+            first: None,
         }
     }
 
     /// See [`Projector::forget`].
     pub const fn forget(&mut self) {
-        self.projector.forget();
+        // The first one comes anyway.
+        if self.first.is_none() {
+            self.projector.forget();
+        }
     }
 
     /// Lets the first pictures come before the song plays.
@@ -253,15 +259,20 @@ impl Video {
         self.projector.prepare(moment(&self.parts, 0.));
     }
 
-    /// The picture for this moment of the song. See [`Projector::show`]. Fails when none came for
-    /// a long time, or most of them came too late.
+    /// The picture for this moment of the song. See [`Projector::show`]. Before zero, the first one
+    /// gets ready and does not come yet. Fails when none came for a long time, or most of them came
+    /// too late.
     pub fn show(
         &mut self,
         seconds: f64,
         clock: impl Fn() -> Instant,
     ) -> Result<Option<Picture>, String> {
         let start = clock();
-        let picture = self.projector.show(moment(&self.parts, seconds))?;
+        let moment = moment(&self.parts, seconds.max(0.));
+        let picture = self.projector.show(moment)?;
+        if picture.is_some() || self.projector.is_late {
+            self.first = picture;
+        }
         let end = clock();
         let (took, pause) = (end - start, start - self.looked.unwrap_or(start));
         self.looked = Some(end);
@@ -280,7 +291,11 @@ impl Video {
         if self.busy > LATEST {
             return Err(BUSY.into());
         }
-        Ok(picture)
+        Ok(if seconds < 0. {
+            None
+        } else {
+            self.first.take()
+        })
     }
 }
 
@@ -318,6 +333,11 @@ pub mod tests {
         pub fn is_reading(&self) -> bool {
             let mut orders = self.projector.orders.iter();
             orders.any(|order| !order.bytes.is_finished())
+        }
+
+        /// Whether its first picture waits for the song.
+        pub fn is_ready(&self) -> bool {
+            self.first.is_some()
         }
     }
 
@@ -614,6 +634,49 @@ pub mod tests {
         });
         shelf.wait_for(3);
         assert_eq!(lock(&shelf.reads)[2].0, part(3).start);
+    }
+
+    /// The song before is still heard, and decoding can take longer than that.
+    #[test]
+    fn the_first_picture_waits_for_the_song() {
+        let shelf = Shelf::new(STEPS);
+        let mut video = Video::new(shelf.projector(), vec![(0, 1000)]);
+        let show = |video: &mut Video, seconds: f64| {
+            let picture = video.show(seconds, Instant::now).unwrap();
+            picture.map(|picture| number(&picture.pixels))
+        };
+        let wait = |video: &mut Video| {
+            eventually("the first picture", || {
+                assert_eq!(show(video, -0.2), None);
+                video.is_ready()
+            });
+        };
+        wait(&mut video);
+        assert_eq!(show(&mut video, -0.01), None);
+        // It is not decoded again.
+        video.forget();
+        assert!(video.projector.shown < Some(u64::MAX));
+        assert_eq!(show(&mut video, 0.), Some(12));
+        assert_eq!(show(&mut video, 0.01), None);
+        assert_eq!(show(&mut video, 0.1), Some(13));
+        // Someone goes to another time before the song begins, also to one that is not here yet.
+        video.forget();
+        wait(&mut video);
+        assert_eq!(show(&mut video, 0.2), Some(14));
+        video.forget();
+        wait(&mut video);
+        let mut other = None;
+        eventually("the other part", || {
+            other = show(&mut video, 2.2);
+            other.is_some()
+        });
+        assert_eq!(other, Some(38));
+        // Nobody needs what is before the start.
+        assert!(
+            lock(&shelf.reads)
+                .iter()
+                .all(|read| read.0 != part(0).start)
+        );
     }
 
     /// Each part comes after the time for which it is needed.

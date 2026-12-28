@@ -172,7 +172,7 @@ impl Film {
         }
     }
 
-    /// Someone wants to see the videos. What was not there can be there now.
+    /// Someone wants to see the videos. What failed before is looked for again.
     pub const fn ask(&mut self) {
         self.is_asked = true;
     }
@@ -259,8 +259,8 @@ impl Film {
         self.trouble.clone().filter(|_| !self.is_video())
     }
 
-    /// Shows the next picture of the video, if there is a video now. Until there is a picture, the
-    /// last one stays.
+    /// Shows the next picture of the video, if there is a video now. Until then, the last one of the
+    /// same song stays.
     fn play(&mut self, cx: &Context<Self>) {
         let is_stopped = self.deck.status().state == State::Stopped;
         let Some(song) = self.song.clone().filter(|_| !is_stopped) else {
@@ -290,10 +290,6 @@ impl Film {
                 if current != turn {
                     // The next song has begun, and its video comes with the next look at the deck.
                     break;
-                }
-                if seconds < 0. {
-                    // The song before is still heard.
-                    continue;
                 }
                 picture = video.show(seconds, || executor.now());
                 if !matches!(picture, Ok(None)) {
@@ -491,5 +487,10 @@ impl Film {
     /// Whether something of the current video is on its way.
     pub fn is_reading(&self) -> bool {
         matches!(self.current(), Some(Found::Here(Some(video))) if video.is_reading())
+    }
+
+    /// Whether the first picture of the current video waits for its song.
+    pub fn is_ready(&self) -> bool {
+        matches!(self.current(), Some(Found::Here(Some(video))) if video.is_ready())
     }
 }

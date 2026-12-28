@@ -154,14 +154,23 @@ impl Reels {
         });
     }
 
-    /// Asks for the next picture, and returns what is there after all that were asked for.
-    fn draw(&self, stage: &mut Stage) -> Option<Shot> {
+    /// Asks for the next picture.
+    fn ask(&self, stage: &mut Stage) {
         let place = size(200., 90.);
         stage.update(|_, _, cx| {
             self.film
                 .update(cx, |film, cx| film.draw(place, None, BTreeSet::new(), cx));
         });
+    }
+
+    /// Asks for the next picture, and returns what is there after all that were asked for.
+    fn draw(&self, stage: &mut Stage) -> Option<Shot> {
+        self.ask(stage);
         stage.pictures(MANY);
+        self.shot(stage)
+    }
+
+    fn shot(&self, stage: &mut Stage) -> Option<Shot> {
         stage.update(|_, window, cx| Seen::default().update(Some(self.film.read(cx)), window))
     }
 
@@ -284,6 +293,40 @@ fn a_video_does_not_begin_again_for_the_next_song(cx: &TestAppContext) {
     }
 }
 
+/// While the end of the song before is still heard, there is time for the first picture.
+#[gpui::test]
+fn the_first_picture_is_there_when_the_song_begins(cx: &TestAppContext) {
+    // Another song, and one that repeats itself.
+    for (next, expected) in [("mono", 36..38), ("tone", 12..14)] {
+        let mut stage = playing(&format!("tone {next}"), cx);
+        stage.perform(Act::Video);
+        stage.see_video();
+        stage.hear(1.9);
+        stage.see_video();
+        let last = stage.step();
+        let mut reels = stage.take_film();
+        while turn(&stage) == reels.turn {
+            stage.hear(0.1);
+        }
+        reels.turn = turn(&stage);
+        reels.find(&mut stage, next);
+        eventually("the first picture", || {
+            // The time of the sound stands still.
+            stage.hear(0.);
+            reels.ask(&mut stage);
+            stage.pictures(10);
+            stage.cx.update(|_, cx| reels.film.read(cx).is_ready())
+        });
+        let shot = reels.shot(&mut stage);
+        assert_eq!(step(shot), last);
+        stage.pictures(MANY);
+        reels.ask(&mut stage);
+        stage.pictures(1);
+        let first = step(reels.shot(&mut stage)).unwrap();
+        assert!(expected.contains(&first), "{first} in {next}");
+    }
+}
+
 /// Only the start of its file does not take long.
 #[gpui::test]
 fn milkdrop_goes_on_until_the_first_picture(cx: &TestAppContext) {
@@ -368,7 +411,9 @@ fn milkdrop_goes_on_until_a_late_video(cx: &TestAppContext) {
     assert!(step(reels.draw(&mut stage)).is_some());
     // The last picture stays for a moment.
     assert!(reels.is_video(&mut stage));
-    reels.draw(&mut stage);
+    // The search for the next one can take longer than that.
+    reels.ask(&mut stage);
+    stage.pictures(8);
     assert!(!reels.is_video(&mut stage));
     let shot = reels.draw(&mut stage);
     assert!(shot.is_some() && step(shot).is_none());
