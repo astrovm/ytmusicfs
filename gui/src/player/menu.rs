@@ -515,6 +515,10 @@ pub struct Open {
     pub row: Option<usize>,
     /// Nothing until the desktop has opened it.
     pub window: Option<WindowHandle<View>>,
+    /// Where the pointer was last.
+    pub pointer: Option<Point<Pixels>>,
+    /// Whether the pointer was used after the keyboard.
+    pub is_pointing: bool,
 }
 
 /// Closes the window of a menu. It can be gone already.
@@ -597,12 +601,24 @@ impl Open {
             (_, false) => last,
         };
         self.row = Some(row);
+        self.is_pointing = false;
         if let Some(window) = self.window {
             let _gone = window.update(cx, |view, _, cx| {
                 view.scroll.scroll_to_item(row);
                 cx.notify();
             });
         }
+    }
+
+    /// An item is below the pointer. Returns whether that chooses it: an item can also come there
+    /// when the menu opens, or when the keyboard moves the items.
+    pub fn point_at(&mut self, row: usize, place: Option<Point<Pixels>>) -> bool {
+        if let Some(place) = place {
+            // A new window also hears about a pointer that rests.
+            let earlier = self.pointer.replace(place);
+            self.is_pointing |= earlier.is_some_and(|earlier| earlier != place);
+        }
+        self.is_pointing && self.row.replace(row) != Some(row)
     }
 }
 
@@ -662,7 +678,7 @@ impl Render for View {
                 // Nobody hears the title above the items.
                 group => format!("{group}: {}", item.name).into(),
             };
-            let (player, hovered) = (self.player.clone(), self.player.clone());
+            let [player, moved, scrolled] = [(); 3].map(|()| self.player.clone());
             let picked = self.window;
             let act = item.act.clone();
             let is_chosen = chosen == Some(index);
@@ -694,9 +710,16 @@ impl Render for View {
                     let end = div().flex_none().child(item.end());
                     row.child(end.debug_selector(|| format!("end {index}")))
                 })
+                .on_mouse_move(move |event, _, cx| {
+                    let place = Some(event.position);
+                    let _closed =
+                        moved.update(cx, |player, cx| player.point_at_item(index, place, cx));
+                })
                 .on_hover(move |is_over, _, cx| {
-                    let row = is_over.then_some(index);
-                    let _closed = hovered.update(cx, |player, cx| player.point_at_item(row, cx));
+                    if *is_over {
+                        let _closed =
+                            scrolled.update(cx, |player, cx| player.point_at_item(index, None, cx));
+                    }
                 })
                 .on_click(move |_, _, cx| {
                     let player = player.clone();
@@ -718,9 +741,15 @@ impl Render for View {
             });
             div().flex_none().children(line).child(row)
         });
+        let left = self.player.clone();
         div()
             .id("menu")
             .role(Role::Menu)
+            .on_hover(move |is_over, _, cx| {
+                if !is_over {
+                    let _closed = left.update(cx, Player::point_at_nothing);
+                }
+            })
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)

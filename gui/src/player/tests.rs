@@ -1970,7 +1970,8 @@ fn menus_open_below_their_button(cx: &TestAppContext) {
     assert!(stage.read(|player| player.settings.shades[0]));
     // A menu that is closed does nothing more.
     stage.update(|player, window, cx| {
-        player.point_at_item(Some(1), cx);
+        player.point_at_item(1, None, cx);
+        player.point_at_nothing(cx);
         player.pick(Act::Shade(Pane::Main), window, cx);
     });
     assert_eq!(kind(&stage), None);
@@ -1995,7 +1996,9 @@ fn menus_follow_the_pointer_and_the_keyboard(cx: &TestAppContext) {
     assert_eq!(row(&stage), Some(13));
     let menu = stage.other();
     let item = menu.debug_bounds("Playback").unwrap();
-    menu.simulate_mouse_move(item.center(), None, Modifiers::none());
+    for place in [item.origin, item.center()] {
+        menu.simulate_mouse_move(place, None, Modifiers::none());
+    }
     assert_eq!(row(&stage), Some(6));
     menu.simulate_mouse_move(point(px(-5.), px(-5.)), None, Modifiers::none());
     assert_eq!(row(&stage), None);
@@ -2017,6 +2020,79 @@ fn menus_follow_the_pointer_and_the_keyboard(cx: &TestAppContext) {
     stage.cx.deactivate_window();
     stage.settle();
     assert_eq!(stage.others().len(), 0);
+}
+
+#[gpui::test]
+fn the_keyboard_and_the_pointer_do_not_disturb_each_other(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    let row = |stage: &Stage| stage.read(|player| player.menu.as_ref().and_then(|menu| menu.row));
+    let to = |menu: &mut VisualTestContext, place| {
+        menu.simulate_mouse_move(place, None, Modifiers::none());
+    };
+    stage.keys("alt-f");
+    let menu = stage.other();
+    let place = |menu: &mut VisualTestContext, name| menu.debug_bounds(name).unwrap().center();
+    menu.simulate_accessibility_activation();
+    stage.settle();
+    // The menu has opened below a pointer that rests.
+    let library = place(menu, "Your library…");
+    to(menu, library);
+    to(menu, library);
+    assert_eq!(row(&stage), None);
+    stage.keys("up");
+    let last = row(&stage).unwrap();
+    assert!(last > 5);
+    to(menu, library);
+    assert_eq!(row(&stage), Some(last));
+    // Now it moves, in both directions.
+    to(menu, library + point(px(1.), px(0.)));
+    assert_eq!(row(&stage), Some(1));
+    for (name, index) in [("Add copied links", 2), ("Your library…", 1)] {
+        let item = place(menu, name);
+        to(menu, item);
+        assert_eq!(row(&stage), Some(index), "{name}");
+        assert_eq!(nodes(menu, name)[0]["selected"], true);
+    }
+    // It takes the item back from the keyboard.
+    stage.keys("down down");
+    assert_eq!(row(&stage), Some(3));
+    to(menu, library + point(px(1.), px(0.)));
+    assert_eq!(row(&stage), Some(1));
+    assert_eq!(nodes(menu, "Your library…")[0]["selected"], true);
+    to(menu, point(px(-5.), px(-5.)));
+    assert_eq!(row(&stage), None);
+    assert_ne!(nodes(menu, "Your library…")[0]["selected"], true);
+    stage.keys("escape");
+
+    // The keyboard moves other items below the pointer.
+    stage.update(|player, _, _| {
+        let own = (0..20).map(|number| (format!("Own {number}"), Sliders::default()));
+        player.settings.presets.extend(own);
+    });
+    stage.press(Pane::Equalizer, Act::Menu(Menu::Presets));
+    let menu = stage.other();
+    let last = stage.read(|player| player.menu.as_ref().unwrap().items.len()) - 1;
+    let rest = point(px(100.), px(200.));
+    to(menu, rest + point(px(1.), px(0.)));
+    to(menu, rest);
+    let first = row(&stage).unwrap();
+    for index in first + 1..=last {
+        stage.keys("down");
+        assert_eq!(row(&stage), Some(index));
+    }
+    // So does the wheel, and then it is the pointer that chooses.
+    for distance in [1., 2.] {
+        to(menu, rest + point(px(distance), px(0.)));
+    }
+    let below = row(&stage).unwrap();
+    assert!((first + 2..last).contains(&below), "{below} {last}");
+    menu.simulate_event(ScrollEvent {
+        position: rest + point(px(2.), px(0.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(96.))),
+        ..ScrollEvent::default()
+    });
+    stage.settle();
+    assert_eq!(row(&stage), Some(below - 2));
 }
 
 #[gpui::test]

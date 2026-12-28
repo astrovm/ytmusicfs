@@ -718,10 +718,23 @@ impl Player {
         true
     }
 
-    /// The pointer is over an item of the menu, or left it.
-    pub(crate) fn point_at_item(&mut self, row: Option<usize>, cx: &mut Context<Self>) {
+    /// An item of the menu is below the pointer, which is at this place or did not say.
+    pub(crate) fn point_at_item(
+        &mut self,
+        row: usize,
+        place: Option<Point<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        let menu = self.menu.as_mut();
+        if menu.is_some_and(|menu| menu.point_at(row, place)) {
+            cx.notify();
+        }
+    }
+
+    /// The pointer has left the menu.
+    pub(crate) fn point_at_nothing(&mut self, cx: &mut Context<Self>) {
         if let Some(menu) = &mut self.menu {
-            menu.row = row;
+            menu.row = None;
         }
         cx.notify();
     }

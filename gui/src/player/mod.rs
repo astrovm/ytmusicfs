@@ -1499,6 +1499,8 @@ impl Player {
             place,
             row: None,
             window: None,
+            pointer: None,
+            is_pointing: false,
         };
         let opening = menu.show(&cx.weak_entity(), window, cx);
         self.menu = Some(menu);
