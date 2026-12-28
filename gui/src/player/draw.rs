@@ -5,6 +5,7 @@ use super::controls::{
 };
 use super::list::List;
 use super::settings::{BarStyle, ORIGINAL, Picture, Settings, WaveStyle};
+use super::similar::Which;
 use crate::skin::canvas::{Canvas, Color, Rect, rgb};
 use crate::skin::sprites::{self as sprite, LETTER_WIDTH, Pair, Sprite};
 use crate::skin::{self, Shape, Skin};
@@ -232,7 +233,7 @@ impl Scene<'_> {
         let acts = [
             Act::Menu(Menu::Options),
             Act::KeepAbove,
-            Act::Information,
+            Act::Information(Which::Playing),
             Act::Large,
             Act::Menu(Menu::Pictures),
         ];

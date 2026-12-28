@@ -20,8 +20,9 @@
   <releases>
     <release version="0.4.0" date="2026-12-27">
       <description>
-        <p>A player where everything is easier to find.</p>
+        <p>A player where everything is easier to find, also new music.</p>
         <ul>
+          <li>Mixes from any song and those of your account, similar songs after the last one, and likes</li>
           <li>Each part of the player has its own menu, with groups, the current choices and the keys</li>
           <li>Eight sizes from 100% to 400%, and a smaller one by itself while the chosen one does not fit on the screen</li>
           <li>MilkDrop is a panel in the frame of the skin, and can still have its own window or the whole screen</li>

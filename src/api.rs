@@ -1,4 +1,4 @@
-//! The parts of YouTube Music's web API we use: library lists, albums, search and likes.
+//! The parts of YouTube Music's web API we use: library lists, albums, search, mixes and likes.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -67,15 +67,7 @@ impl Api {
             .library("FEmusic_liked_playlists")
             .context("Failed to fetch library playlists")?;
         // The first tile creates a playlist and has no ID.
-        Ok(items
-            .into_iter()
-            .filter_map(|item| {
-                Some(LibraryItem {
-                    id: item.id.strip_prefix("VL")?.to_owned(),
-                    title: item.title,
-                })
-            })
-            .collect())
+        Ok(items.into_iter().filter_map(playlist_item).collect())
     }
 
     pub fn albums(&self) -> Result<Vec<LibraryItem>> {
@@ -133,6 +125,48 @@ impl Api {
             .call("music/get_queue", &json!({"videoIds": [id]}))
             .with_context(|| format!("Failed to look up {id}"))?;
         Ok(find(&response, "playlistPanelVideoRenderer").and_then(parse_queued_song))
+    }
+
+    /// The mix of a song: first the song, and then similar ones.
+    pub fn mix(&self, id: &str) -> Result<Vec<Song>> {
+        let body = json!({"videoId": id, "playlistId": format!("RDAMVM{id}")});
+        self.queue(body).context("Failed to get the mix")
+    }
+
+    /// The mixes that YouTube Music makes for this account.
+    pub fn mixes(&self) -> Result<Vec<LibraryItem>> {
+        let items = self
+            .library("FEmusic_mixed_for_you")
+            .context("Failed to fetch your mixes")?;
+        let mixes = items.into_iter().filter_map(playlist_item);
+        // The liked songs are there too.
+        Ok(mixes.filter(|mix| mix.id.starts_with("RD")).collect())
+    }
+
+    /// The songs of one of [`Self::mixes`], as they are now.
+    pub fn songs_of_mix(&self, id: &str) -> Result<Vec<Song>> {
+        self.queue(json!({"playlistId": id}))
+            .context("Failed to get the mix")
+    }
+
+    /// What the player of the website would play.
+    fn queue(&self, mut body: Value) -> Result<Vec<Song>> {
+        body["enablePersistentPlaylistPanel"] = json!(true);
+        body["isAudioOnly"] = json!(true);
+        let response = self.call("next", &body)?;
+        let panel = find(&response, "playlistPanelRenderer");
+        let panel = panel.context("YouTube Music has none for this")?;
+        let items = panel["contents"].as_array();
+        let songs = items.into_iter().flatten().filter_map(|item| {
+            // A song that also has a video comes with it.
+            let both = &item["playlistPanelVideoWrapperRenderer"]["primaryRenderer"];
+            let item = if both.is_null() { item } else { both };
+            let song = &item["playlistPanelVideoRenderer"];
+            // Some do not play in this country.
+            let plays = song["unplayableText"].is_null();
+            plays.then(|| parse_queued_song(song)).flatten()
+        });
+        Ok(songs.collect())
     }
 
     pub fn like(&self, id: &str) -> Result<()> {
@@ -262,6 +296,14 @@ fn find_all<'a>(value: &'a Value, key: &str) -> Vec<&'a Value> {
 
 fn find<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     find_all(value, key).into_iter().next()
+}
+
+/// A playlist, whose page has another ID than its songs.
+fn playlist_item(item: LibraryItem) -> Option<LibraryItem> {
+    Some(LibraryItem {
+        id: item.id.strip_prefix("VL")?.to_owned(),
+        title: item.title,
+    })
 }
 
 fn library_items(items: &Value) -> Vec<LibraryItem> {

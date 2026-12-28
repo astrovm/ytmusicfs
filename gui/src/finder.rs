@@ -3,12 +3,13 @@
 use gpui::accesskit::Live;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, Focusable as _, KeyDownEvent, Role,
-    ScrollHandle, SharedString, Task, Window, div, prelude::*, px,
+    ScrollHandle, SharedString, Task, Window, div, prelude::*, px, rems,
 };
 
 use crate::field::Field;
 use crate::frame;
 use crate::player::controls::Page;
+use crate::player::similar::{Answer, added};
 use crate::player::view::key_name;
 use crate::player::{Player, count, draw};
 use crate::sound::music::{Folder, Kind, Music, Song};
@@ -37,6 +38,7 @@ pub struct Finder {
     page: Page,
     field: Entity<Field>,
     folders: Option<Vec<Folder>>,
+    mixes: Option<Vec<Folder>>,
     /// The songs that were found, or those of a folder.
     opened: Option<Opened>,
     /// What it does now, or why it did not work.
@@ -47,9 +49,10 @@ pub struct Finder {
     text_size: TextSize,
 }
 
-const TABS: [(Page, &str); 3] = [
+const TABS: [(Page, &str); 4] = [
     (Page::Search, "Search"),
     (Page::Library, "Library"),
+    (Page::Mixes, "Mixes"),
     (Page::Jump, "Playlist"),
 ];
 
@@ -70,6 +73,7 @@ impl Finder {
             page,
             field,
             folders: None,
+            mixes: None,
             opened: None,
             message: None,
             task: None,
@@ -107,25 +111,25 @@ impl Finder {
         self.message = None;
         self.task = None;
         let name = match page {
-            Page::Search | Page::Library => "Search for songs, or paste a link",
+            Page::Search | Page::Library | Page::Mixes => "Search for songs, or paste a link",
             Page::Jump => "Find in the playlist",
             Page::Preset => "Name of the preset",
             Page::Time => "Time in the song, for example 1:30",
         };
         self.field.update(cx, |field, cx| field.reset(name, cx));
         window.focus(&self.field.focus_handle(cx), cx);
-        if page == Page::Library && self.folders.is_none() {
+        if self.has_folders() && self.folders().is_none() {
             self.load(false, window, cx);
         }
         cx.notify();
     }
 
-    /// Asks the command for something in the background.
+    /// Asks the command for something that this window shows.
     fn ask<T: Send + 'static>(
         &mut self,
         message: impl Into<SharedString>,
         request: impl FnOnce(&Music) -> Result<T, String> + Send + 'static,
-        done: impl FnOnce(&mut Self, T) + 'static,
+        done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -138,22 +142,61 @@ impl Finder {
             let _closed = this.update(cx, |this, cx| {
                 this.message = None;
                 match answer {
-                    Ok(answer) => done(this, answer),
+                    Ok(answer) => {
+                        done(this, answer, cx);
+                        this.scroll = ScrollHandle::new();
+                    }
                     Err(error) => this.message = Some((error.into(), true)),
                 }
-                this.scroll = ScrollHandle::new();
                 cx.notify();
             });
         }));
         cx.notify();
     }
 
-    /// Gets the folders of the library.
+    /// The account can be another one now, with other folders.
+    pub fn forget(&mut self, window: &Window, cx: &mut Context<Self>) {
+        (self.folders, self.mixes) = (None, None);
+        if self.has_folders() {
+            self.opened = None;
+            self.load(false, window, cx);
+        }
+    }
+
+    /// Whether this page has things with songs in them.
+    const fn has_folders(&self) -> bool {
+        matches!(self.page, Page::Library | Page::Mixes)
+    }
+
+    /// Those of this page, if someone has asked for them already.
+    const fn folders(&self) -> Option<&Vec<Folder>> {
+        match self.page {
+            Page::Mixes => self.mixes.as_ref(),
+            _ => self.folders.as_ref(),
+        }
+    }
+
+    /// Gets the folders of the library, or the mixes.
     fn load(&mut self, new: bool, window: &Window, cx: &mut Context<Self>) {
+        if self.page == Page::Mixes {
+            self.ask(
+                "Looking for your mixes…",
+                Music::mixes,
+                |this, mixes, _| this.mixes = Some(mixes),
+                window,
+                cx,
+            );
+            return;
+        }
         self.ask(
             "Opening the library…",
             move |music| music.folders(new),
-            |this, folders| this.folders = Some(folders),
+            move |this, folders, cx| {
+                this.folders = Some(folders);
+                if new {
+                    this.player.update(cx, |player, _| player.forget_likes());
+                }
+            },
             window,
             cx,
         );
@@ -194,13 +237,13 @@ impl Finder {
                     }
                 }
             }
-            Page::Search | Page::Library => {
+            Page::Search | Page::Library | Page::Mixes => {
                 self.page = Page::Search;
                 let name = SharedString::from(words.clone());
                 self.ask(
                     "Searching…",
                     move |music| music.find(&words),
-                    |this, songs| this.opened = Some(Opened { name, songs }),
+                    |this, songs, _| this.opened = Some(Opened { name, songs }),
                     window,
                     cx,
                 );
@@ -214,7 +257,7 @@ impl Finder {
         self.ask(
             format!("Opening {name}…"),
             move |music| music.songs(&folder.path),
-            |this, songs| this.opened = Some(Opened { name, songs }),
+            |this, songs, _| this.opened = Some(Opened { name, songs }),
             window,
             cx,
         );
@@ -222,31 +265,50 @@ impl Finder {
 
     /// Adds a whole folder to the playlist.
     fn add_folder(&mut self, folder: Folder, plays: bool, window: &Window, cx: &mut Context<Self>) {
-        let name = folder.name;
-        self.message = Some((format!("Adding {name}…").into(), false));
-        let music = self.music.clone();
-        let songs = cx.background_spawn(async move { music.songs(&folder.path) });
-        self.task = Some(cx.spawn_in(window, async move |this, cx| {
-            let songs = songs.await;
-            let _closed = this.update(cx, |this, cx| match songs {
-                Ok(songs) => this.add(songs, plays, cx),
-                Err(error) => {
-                    this.message = Some((error.into(), true));
-                    cx.notify();
-                }
-            });
-        }));
-        cx.notify();
+        self.message = Some((format!("Adding {}…", folder.name).into(), false));
+        let answer = self
+            .player
+            .update(cx, |player, cx| player.add_folder(folder, plays, cx));
+        self.wait(answer, window, cx);
     }
 
     fn add(&mut self, songs: Vec<Song>, plays: bool, cx: &mut Context<Self>) {
-        let message = match songs.len() {
-            0 => "There are no songs here".to_owned(),
-            number => format!("Added to the playlist: {}", count(number, "song")),
-        };
-        self.message = Some((message.into(), false));
+        self.message = Some((added(songs.len()).into(), false));
         self.player
             .update(cx, |player, cx| player.add(songs, plays, cx));
+        cx.notify();
+    }
+
+    /// Puts a song after the current one.
+    fn add_next(&mut self, song: Song, cx: &mut Context<Self>) {
+        self.message = Some((format!("Comes next: {}", song.name()).into(), false));
+        self.player
+            .update(cx, |player, cx| player.add_next(vec![song], cx));
+        cx.notify();
+    }
+
+    /// Plays a song and similar ones, instead of what is in the playlist.
+    fn mix(&mut self, song: Song, window: &Window, cx: &mut Context<Self>) {
+        let words = format!("Looking for songs like {}…", song.title);
+        self.message = Some((words.into(), false));
+        let answer = self.player.update(cx, |player, cx| player.mix_of(song, cx));
+        self.wait(answer, window, cx);
+    }
+
+    /// Shows what the player says once it has the songs. It goes on without this window.
+    fn wait(&mut self, answer: Answer, window: &Window, cx: &mut Context<Self>) {
+        self.task = Some(cx.spawn_in(window, async move |this, cx| {
+            // The player is gone when there is no answer, and this window when it cannot be shown.
+            if let Ok(answer) = answer.await {
+                let _closed = this.update(cx, |this, cx| {
+                    this.message = Some(match answer {
+                        Ok(words) => (words.into(), false),
+                        Err(error) => (error.into(), true),
+                    });
+                    cx.notify();
+                });
+            }
+        }));
         cx.notify();
     }
 
@@ -284,11 +346,13 @@ impl Finder {
             .aria_label(name.clone())
             .flex()
             .flex_none()
+            // With large text, the buttons go below the name.
+            .flex_wrap()
             .items_center()
             .gap_3()
-            .child(div().flex_1().min_w_0().truncate().child(name))
+            .child(div().flex_1().min_w(rems(9.)).truncate().child(name))
             .child(div().flex_none().text_color(theme.muted).child(detail))
-            .children(buttons)
+            .child(div().flex().flex_none().gap_3().children(buttons))
             .into_any_element()
     }
 
@@ -327,11 +391,19 @@ impl Finder {
                         this.add(vec![song.clone()], plays, cx)
                     })
                 };
+                let next = song.clone();
+                let next = Self::press(cx, move |this, _, cx| this.add_next(next.clone(), cx));
+                let mix = song.clone();
+                let mix = Self::press(cx, move |this, window, cx| {
+                    this.mix(mix.clone(), window, cx)
+                });
                 let name = song.name();
                 let time = song.seconds.map(draw::clock).unwrap_or_default();
                 let buttons = vec![
                     Self::small(("play", index), "Play", &name, theme, act(true)),
+                    Self::small(("next", index), "Next", &name, theme, next),
                     Self::small(("add", index), "Add", &name, theme, act(false)),
+                    Self::small(("mix", index), "Mix", &name, theme, mix),
                 ];
                 Self::line(index, name, time, theme, buttons)
             });
@@ -347,7 +419,7 @@ impl Finder {
     }
 
     fn library(&self, theme: Theme, cx: &Context<Self>) -> Vec<AnyElement> {
-        let folders = self.folders.iter().flatten().enumerate();
+        let folders = self.folders().into_iter().flatten().enumerate();
         let lines = folders.map(|(index, folder)| {
             let act = |plays| {
                 let folder = folder.clone();
@@ -360,7 +432,7 @@ impl Finder {
                 this.open(open.clone(), window, cx)
             });
             let kind = match folder.kind {
-                Kind::Liked => "",
+                Kind::Liked | Kind::Mix => "",
                 Kind::Playlist => "Playlist",
                 Kind::Album => "Album",
             };
@@ -372,6 +444,15 @@ impl Finder {
             Self::line(index, folder.name.clone(), kind.into(), theme, buttons)
         });
         lines.collect()
+    }
+
+    /// What to say, and whether it is bad news.
+    fn message(&self) -> Option<(SharedString, bool)> {
+        // Everybody has a library.
+        let is_shown = self.page == Page::Mixes && self.opened.is_none();
+        let has_none = is_shown && self.mixes.as_ref().is_some_and(Vec::is_empty);
+        let nothing = || ("YouTube Music has no mixes for you yet".into(), false);
+        self.message.clone().or_else(|| has_none.then(nothing))
     }
 
     fn jump(&self, theme: Theme, cx: &Context<Self>) -> Vec<AnyElement> {
@@ -403,7 +484,7 @@ impl Finder {
                 Self::press(cx, move |this, _, cx| this.add(songs.clone(), plays, cx))
             };
             let mut buttons = Vec::new();
-            if self.page == Page::Library {
+            if self.has_folders() {
                 let back = Self::press(cx, |this, _, cx| {
                     this.opened = None;
                     cx.notify();
@@ -432,7 +513,8 @@ impl Finder {
         }
         let new = Self::press(cx, |this, window, cx| this.load(true, window, cx));
         let new = button("new", "Look for changes", false, theme, Some(new));
-        (self.page == Page::Library).then(|| row([new.into_any_element()]).into_any_element())
+        self.has_folders()
+            .then(|| row([new.into_any_element()]).into_any_element())
     }
 }
 
@@ -447,12 +529,12 @@ impl Render for Finder {
         });
         let submit = Self::press(cx, Self::submit);
         let name = match page {
-            Page::Search | Page::Library => "Search",
+            Page::Search | Page::Library | Page::Mixes => "Search",
             Page::Jump => "Play",
             Page::Preset => "Save",
             Page::Time => "Go",
         };
-        let message = self.message.clone().map(|(words, failed)| {
+        let message = self.message().map(|(words, failed)| {
             let color = if failed { theme.bad } else { theme.muted };
             let id = div()
                 .id("message")
@@ -483,7 +565,7 @@ impl Render for Finder {
             (Page::Preset | Page::Time, _) => Vec::new(),
             (Page::Jump, _) => self.jump(theme, cx),
             (_, Some(opened)) => Self::songs(opened, theme, cx),
-            (Page::Library, None) => self.library(theme, cx),
+            (Page::Library | Page::Mixes, None) => self.library(theme, cx),
             (Page::Search, None) => Vec::new(),
         };
         // Lines stay where they are when a message comes, because people click twice.
@@ -560,7 +642,7 @@ mod tests {
     use super::*;
     use crate::frame::tests::focus_the_frame;
     use crate::player::controls::Act;
-    use crate::player::tests::{Stage, nodes, settings};
+    use crate::player::tests::{Stage, nodes, settings, tunes};
     use crate::sound::deck::State;
     use gpui::{KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext, size};
     use serde_json::{Value, json};
@@ -634,13 +716,13 @@ mod tests {
         }
 
         /// Whether a screen reader calls these tabs chosen.
-        fn chosen(&mut self) -> [bool; 2] {
-            ["Search", "Library"].map(|name| nodes(self.cx, name)[0]["selected"] == true)
+        fn chosen(&mut self) -> [bool; 3] {
+            ["Search", "Library", "Mixes"].map(|name| nodes(self.cx, name)[0]["selected"] == true)
         }
 
         fn message(&self) -> Option<(String, bool)> {
             self.finder.read_with(self.cx, |finder, _| {
-                let message = finder.message.clone();
+                let message = finder.message();
                 message.map(|(words, failed)| (words.to_string(), failed))
             })
         }
@@ -746,6 +828,9 @@ mod tests {
     #[gpui::test]
     fn the_text_can_be_larger(cx: &TestAppContext) {
         let mut desk = Desk::new(Page::Search, "", cx);
+        desk.answer("search", &two());
+        desk.write("one");
+        desk.keys("enter");
         let height = |desk: &mut Desk| desk.cx.debug_bounds("Library").unwrap().size.height;
         assert_eq!(height(&mut desk), px(48.));
         for (keys, expected) in [
@@ -763,11 +848,20 @@ mod tests {
         assert_eq!(height(&mut desk), px(96.));
         // All of it is still inside.
         let window = desk.cx.update(|window, _| window.viewport_size());
-        for name in ["Search", "Library", "Playlist"] {
+        for name in ["Search", "Library", "Mixes", "Playlist", "Mix: Ana - tone"] {
             let place = desk.cx.debug_bounds(name).unwrap();
             assert!(place.right() <= window.width, "{name}: {place:?}");
         }
         assert_eq!(window, size(px(640.), px(640.)));
+        let place = |desk: &mut Desk, name| desk.cx.debug_bounds(name).unwrap();
+        // The buttons of a song stay together.
+        let buttons = ["Play: Ana - tone", "Mix: Ana - tone"];
+        let tops = |desk: &mut Desk| buttons.map(|name| place(desk, name).top());
+        let large = tops(&mut desk);
+        assert_eq!(large[0], large[1]);
+        desk.keys("ctrl-0");
+        let normal = tops(&mut desk);
+        assert_eq!(normal[0], normal[1]);
     }
 
     #[gpui::test]
@@ -808,9 +902,9 @@ mod tests {
     fn the_library_has_folders(cx: &TestAppContext) {
         let mut desk = Desk::new(Page::Search, "", cx);
         library(&desk);
-        assert_eq!(desk.chosen(), [true, false]);
+        assert_eq!(desk.chosen(), [true, false, false]);
         desk.click("Library");
-        assert_eq!(desk.chosen(), [false, true]);
+        assert_eq!(desk.chosen(), [false, true, false]);
         assert_eq!(desk.requests(), [json!({"do": "folders", "new": false})]);
         // It is there already.
         desk.click("Search");
@@ -859,19 +953,201 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_account_has_mixes(cx: &TestAppContext) {
+        let mut desk = Desk::new(Page::Search, "", cx);
+        library(&desk);
+        let mixes = json!([{"path": "/mixes/RD1", "name": "My mix", "kind": "mix"}]);
+        desk.answer("mixes", &mixes);
+        desk.click("Mixes");
+        assert_eq!(desk.chosen(), [false, false, true]);
+        assert_eq!(desk.requests(), [json!({"do": "mixes"})]);
+        // Both pages keep what they have.
+        desk.click("Library");
+        assert!(desk.has("Open: A") && !desk.has("Open: My mix"));
+        desk.click("Mixes");
+        assert!(!desk.has("Open: A") && desk.has("Open: My mix"));
+        assert_eq!(desk.requests(), [json!({"do": "folders", "new": false})]);
+        desk.click("Look for changes");
+        assert_eq!(desk.requests(), [json!({"do": "mixes"})]);
+
+        desk.click("Open: My mix");
+        assert_eq!(
+            desk.requests(),
+            [json!({"do": "songs", "folder": "/mixes/RD1"})]
+        );
+        assert!(desk.has("Play: mono"));
+        desk.click("Back");
+        desk.click("Add: My mix");
+        assert_eq!(desk.stage.list(), "tone mono");
+        // Not everybody has some.
+        desk.answer("mixes", &json!([]));
+        desk.click("Mixes");
+        desk.click("Look for changes");
+        let nothing = "YouTube Music has no mixes for you yet".to_owned();
+        assert_eq!(desk.message(), Some((nothing, false)));
+        assert!(desk.has("message"));
+        desk.click("Library");
+        assert_eq!(desk.message(), None);
+        assert!(!desk.has("message"));
+        desk.click("Mixes");
+        // Words lead from here to the search too.
+        desk.answer("search", &two());
+        desk.write("x");
+        desk.click("Search");
+        assert!(desk.has("Mix: mono") && !desk.has("Back"));
+    }
+
+    /// It has other playlists, mixes and likes.
+    #[gpui::test]
+    fn another_account_has_another_library(cx: &TestAppContext) {
+        let mut desk = Desk::new(Page::Library, "", cx);
+        let change = |desk: &mut Desk| {
+            let _earlier = desk.requests();
+            desk.stage.browser_change()();
+            desk.stage.listen(0.1);
+            desk.requests()
+        };
+        library(&desk);
+        desk.click("Look for changes");
+        desk.answer("songs", &two());
+        desk.click("Open: A");
+        assert!(desk.has("Back"));
+        let folders = json!([{"path": "/playlists/B", "name": "B", "kind": "playlist"}]);
+        desk.answer("folders", &folders);
+        assert_eq!(change(&mut desk), [json!({"do": "folders", "new": false})]);
+        assert!(desk.has("Open: B") && !desk.has("Back"));
+        // The other page asks when someone goes there.
+        desk.answer("mixes", &json!([]));
+        desk.click("Mixes");
+        assert_eq!(desk.requests(), [json!({"do": "mixes"})]);
+        assert_eq!(change(&mut desk), [json!({"do": "mixes"})]);
+        // What someone found stays.
+        desk.answer("search", &two());
+        desk.write("x");
+        desk.click("Search");
+        assert!(change(&mut desk).is_empty());
+        assert!(desk.has("Mix: mono"));
+    }
+
+    #[gpui::test]
+    fn a_found_song_can_come_next_or_begin_a_mix(cx: &TestAppContext) {
+        let mut desk = Desk::new(Page::Search, "a b", cx);
+        desk.answer("search", &two());
+        desk.write("one");
+        desk.keys("enter");
+        desk.stage.perform(Act::Play);
+        desk.click("Next: mono");
+        assert_eq!(desk.said(), "Comes next: mono");
+        assert_eq!(desk.stage.list(), ">a mono b");
+        let _earlier = desk.requests();
+
+        desk.answer("mix", &json!([]));
+        desk.click("Mix: mono");
+        assert_eq!(desk.requests()[0], json!({"do": "mix", "song": "mono"}));
+        assert_eq!(desk.said(), "YouTube Music knows no similar songs");
+        assert_eq!(desk.stage.list(), ">a mono b");
+        desk.answer("mix", &two());
+        desk.click("Mix: mono");
+        let said = ("Mix of mono".to_owned(), false);
+        assert_eq!(desk.message(), Some(said));
+        assert_eq!(desk.stage.list(), ">mono tone");
+        std::fs::write(desk.stage.fake.path("mix.error"), "No network").unwrap();
+        desk.click("Mix: Ana - tone");
+        assert_eq!(desk.message(), Some(("No network".into(), true)));
+        assert!(desk.has("Open the settings"));
+    }
+
+    /// Wants something and closes the window at once. Returns the playlist from then.
+    fn leave(
+        cx: &TestAppContext,
+        want: impl FnOnce(&mut Finder, &Window, &mut Context<Finder>),
+    ) -> String {
+        let mut desk = Desk::new(Page::Search, "a", cx);
+        desk.answer("mix", &two());
+        desk.answer("songs", &two());
+        desk.cx.update(|window, cx| {
+            desk.finder
+                .update(cx, |finder, cx| want(finder, window, cx));
+            window.remove_window();
+        });
+        desk.stage.settle();
+        assert!(desk.stage.others().is_empty());
+        assert_eq!(desk.stage.state(), State::Playing);
+        desk.stage.list()
+    }
+
+    /// The player has begun already, so it goes on.
+    #[gpui::test]
+    fn a_mix_comes_without_this_window(cx: &TestAppContext) {
+        let mono = || tunes("mono").remove(0);
+        let list = leave(cx, |finder, window, cx| finder.mix(mono(), window, cx));
+        assert_eq!(list, ">mono tone");
+    }
+
+    #[gpui::test]
+    fn a_playlist_comes_without_this_window(cx: &TestAppContext) {
+        let list = leave(cx, |finder, window, cx| {
+            finder.add_folder(liked(), true, window, cx);
+        });
+        assert_eq!(list, "a >tone mono");
+    }
+
+    /// Someone chose other music while the songs of a playlist were on their way.
+    #[gpui::test]
+    fn a_playlist_can_come_too_late(cx: &TestAppContext) {
+        let mut desk = Desk::new(Page::Search, "a", cx);
+        desk.answer("songs", &two());
+        for (act, list) in [
+            (Act::Louder(1), "a >tone mono"),
+            (Act::Previous, ">a tone mono tone mono"),
+        ] {
+            desk.stage.update(|player, window, cx| {
+                let _said = player.add_folder(liked(), true, cx);
+                player.perform(act, window, cx);
+            });
+            assert_eq!(desk.stage.list(), list);
+        }
+        std::fs::write(desk.stage.fake.path("songs.error"), "No network").unwrap();
+        desk.stage.update(|player, _, cx| {
+            let _nobody_hears_it = player.add_folder(liked(), true, cx);
+        });
+        assert_eq!(desk.stage.words(), "No network");
+    }
+
+    /// The player is closing.
+    #[gpui::test]
+    fn a_wish_can_stay_without_an_answer(cx: &TestAppContext) {
+        let mut desk = Desk::new(Page::Search, "a", cx);
+        let words = "Looking for songs…";
+        desk.cx.update(|window, cx| {
+            let (tell, answer) = futures::channel::oneshot::channel();
+            drop(tell);
+            desk.finder.update(cx, |finder, cx| {
+                finder.message = Some((words.into(), false));
+                finder.wait(answer, window, cx);
+            });
+        });
+        desk.stage.settle();
+        assert_eq!(desk.message(), Some((words.into(), false)));
+    }
+
+    fn liked() -> Folder {
+        Folder {
+            path: "Liked songs".into(),
+            name: "Liked songs".into(),
+            kind: Kind::Liked,
+        }
+    }
+
+    #[gpui::test]
     fn the_newest_request_counts(cx: &TestAppContext) {
         let desk = Desk::new(Page::Search, "", cx);
         library(&desk);
         desk.cx.update(|window, cx| {
             desk.finder.update(cx, |finder, cx| {
-                let liked = Folder {
-                    path: "Liked songs".into(),
-                    name: "Liked songs".into(),
-                    kind: Kind::Liked,
-                };
-                finder.open(liked.clone(), window, cx);
+                finder.open(liked(), window, cx);
                 assert_eq!(finder.message, Some(("Opening Liked songs…".into(), false)));
-                finder.add_folder(liked, false, window, cx);
+                finder.add_folder(liked(), false, window, cx);
                 assert_eq!(finder.message, Some(("Adding Liked songs…".into(), false)));
                 finder.show(Page::Library, window, cx);
                 assert_eq!(finder.message, Some(("Opening the library…".into(), false)));
@@ -882,7 +1158,8 @@ mod tests {
             (finder.folders.as_ref().map(Vec::len), finder.opened.clone())
         });
         assert_eq!((folders, opened, desk.message()), (Some(3), None, None));
-        assert_eq!(desk.stage.list(), "");
+        // Someone wanted those, and not only to see them.
+        assert_eq!(desk.stage.list(), "tone mono");
         // The answer comes when nobody waits for it.
         desk.cx.update(|window, cx| {
             desk.finder

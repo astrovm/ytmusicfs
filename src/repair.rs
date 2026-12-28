@@ -734,6 +734,8 @@ mod tests {
         let track = [(DEAD, "[Deleted video]", "", 61)];
         setup.youtube.set_playlist("LM", &track);
         setup.library.remove_liked_song(DEAD);
+        // Someone likes it again later.
+        age(&setup.folder, 120.0);
         setup.library.refresh(&Folder::liked_songs()).unwrap();
         assert_eq!(setup.plan().skipped, 1);
         // Nothing can be found the second time either.

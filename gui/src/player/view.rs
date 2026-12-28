@@ -5,9 +5,9 @@ use std::sync::Arc;
 use gpui::accesskit::{ActionData, Live};
 use gpui::{
     AccessibleAction, App, Bounds, Context, Corners, CursorStyle, Entity, ExternalPaths,
-    FocusHandle, Hsla, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, RenderImage, Rgba, Role, ScrollEvent, SharedString, Size,
-    Stateful, Toggled, Window, canvas, div, point, prelude::*, px, size,
+    FocusHandle, Hsla, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, Rgba, Role, ScrollEvent,
+    SharedString, Size, Stateful, Toggled, Window, canvas, div, point, prelude::*, px, size,
 };
 
 use super::controls::{
@@ -16,6 +16,7 @@ use super::controls::{
 use super::draw::{self, Scene, WORDS};
 use super::list::{Choice, Order};
 use super::settings::{ORIGINAL, Wish};
+use super::similar::Which;
 use super::{BLINK, Player};
 use crate::desktop;
 use crate::skin::can_write;
@@ -57,7 +58,8 @@ pub struct Held {
 impl Held {
     /// What the title says meanwhile. The buttons with one letter need some explanation.
     pub fn words(&self) -> Option<String> {
-        let Control::Button(act @ (Act::KeepAbove | Act::Information | Act::Large)) = &self.what.1
+        let Control::Button(act @ (Act::KeepAbove | Act::Information(_) | Act::Large)) =
+            &self.what.1
         else {
             return None;
         };
@@ -568,8 +570,13 @@ impl Player {
     }
 
     /// Finds what a key means and does it. Returns whether it means something.
-    fn type_key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let name = key_name(key);
+    fn type_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let name = key_name(&event.keystroke);
         let is_button = |key: &Key| {
             matches!(
                 key.control,
@@ -645,7 +652,16 @@ impl Player {
             return true;
         }
         let act = act_in(self.active, &name).or_else(|| act(&name, self.active));
-        act.map(|act| self.perform(act, window, cx)).is_some()
+        let Some(act) = act else {
+            return false;
+        };
+        let is_held = event.is_held || self.key.as_ref() == Some(&name);
+        let is_wanted = !is_held || !act.asks();
+        self.key = act.asks().then_some(name).and_then(desktop::held_key);
+        if is_wanted {
+            self.perform(act, window, cx);
+        }
+        true
     }
 
     /// The control that has the keyboard, unless it is the player itself.
@@ -1177,7 +1193,9 @@ fn more_steps(pane: Pane, name: &str) -> Option<(i32, i32)> {
 pub(super) fn act_in(pane: Pane, name: &str) -> Option<Act> {
     Some(match (pane, name) {
         (Pane::List, "enter") => Act::PlaySelected,
+        (Pane::List, "shift-enter") => Act::PlayNext,
         (Pane::List, "delete") => Act::RemoveSelected,
+        (Pane::List, "alt-3") => Act::Information(Which::Selected),
         (Pane::List, "ctrl-delete") => Act::Crop,
         (Pane::Equalizer, "n") => Act::EqualizerOn,
         (Pane::Equalizer, "a") => Act::Automatic,
@@ -1212,12 +1230,15 @@ pub fn act(name: &str, active: Pane) -> Option<Act> {
         "r" => Act::Repeat,
         "l" | "0" | "ctrl-l" => Act::Find(Page::Search),
         "shift-l" => Act::Find(Page::Library),
+        "m" => Act::Find(Page::Mixes),
+        "ctrl-shift-m" => Act::Mix(Which::Playing),
+        "ctrl-shift-l" => Act::Like,
         "j" => Act::Find(Page::Jump),
         "ctrl-j" => Act::Find(Page::Time),
         "alt-e" => Act::Show(Pane::List),
         "alt-g" => Act::Show(Pane::Equalizer),
         "alt-m" => Act::Minimize,
-        "alt-3" => Act::Information,
+        "alt-3" => Act::Information(Which::Playing),
         "ctrl-d" => Act::Large,
         // The key with + can need Shift, and still be called =.
         "ctrl-+" | "ctrl-=" | "ctrl-shift-+" | "ctrl-shift-=" => Act::Grow(true),
@@ -1316,10 +1337,11 @@ impl Render for Player {
                 }
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.type_key(&event.keystroke, window, cx) {
+                if this.type_key(event, window, cx) {
                     cx.stop_propagation();
                 }
             }))
+            .on_key_up(cx.listener(|this, _: &KeyUpEvent, _, _| this.key = None))
             .on_drop(cx.listener(|this, files: &ExternalPaths, _, cx| {
                 for path in files.paths() {
                     this.open_path(path, cx);

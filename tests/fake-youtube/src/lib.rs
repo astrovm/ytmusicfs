@@ -517,19 +517,41 @@ pub fn search(tracks: &[Track]) -> Value {
 }
 
 /// What the player of the website gets about one video.
-pub fn queued((id, title, names, seconds): Track) -> Value {
+pub fn queued(track: Track) -> Value {
+    json!({"queueDatas": [{"content": in_queue(track)}]})
+}
+
+/// What the player of the website plays. Every second song comes together with its video.
+pub fn queue(tracks: &[Track]) -> Value {
+    let both = |track: &Track| {
+        let video = in_queue(("video", "Video", "Someone", 9));
+        json!({"playlistPanelVideoWrapperRenderer": {
+            "counterpart": [{"counterpartRenderer": video}],
+            "primaryRenderer": in_queue(*track),
+        }})
+    };
+    let mut items: Vec<_> = tracks.iter().map(|track| in_queue(*track)).collect();
+    for (item, track) in items.iter_mut().zip(tracks).skip(1).step_by(2) {
+        *item = both(track);
+    }
+    items.push(json!({"automixPreviewVideoRenderer": {}}));
+    let panel = json!({"playlistPanelRenderer": {"contents": items}});
+    json!({"contents": {"musicQueueRenderer": {"content": panel}}})
+}
+
+fn in_queue((id, title, names, seconds): Track) -> Value {
     let mut byline: Vec<_> = artists(names)
         .iter()
         .map(|name| json!({"text": name}))
         .collect();
     byline.extend([json!({"text": " • "}), json!({"text": "1.8B views"})]);
     let time = format!("{}:{:02}", seconds / 60, seconds % 60);
-    json!({"queueDatas": [{"content": {"playlistPanelVideoRenderer": {
+    json!({"playlistPanelVideoRenderer": {
         "title": {"runs": [{"text": title}]},
         "longBylineText": {"runs": byline},
         "lengthText": {"runs": [{"text": time}]},
         "videoId": id,
-    }}}]})
+    }})
 }
 
 /// Nobody can write in this folder, whoever runs the test.

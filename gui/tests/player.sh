@@ -1,9 +1,22 @@
 # Stands in for `ytmusicfs player`: answers each line, from the files beside it.
+chosen() {
+    browser=brave
+    [ ! -e "$here/browser" ] || read -r browser <"$here/browser" || true
+}
+chosen
+mine=$browser
 while read -r line; do
-    echo "$line" >>"$here/requests"
     id=$(expr "$line" : '.*"id":\([0-9]*\)')
     what=$(expr "$line" : '.*"do":"\([a-z]*\)"')
-    if [ -e "$here/$what.error" ]; then
+    # Each command starts with this, whatever someone wants from it.
+    [ "$what" = browser ] || echo "$line" >>"$here/requests"
+    chosen
+    if [ "$browser" != "$mine" ] && [ "$what" != read ]; then
+        # Only the next command has the new browser.
+        printf '{"id":%s,"error":"The browser has changed"}\n' "$id"
+    elif [ "$what" = browser ]; then
+        printf '{"id":%s,"ok":"%s"}\n' "$id" "$mine"
+    elif [ -e "$here/$what.error" ]; then
         printf '{"id":%s,"error":"%s"}\n' "$id" "$(cat "$here/$what.error")"
     elif [ "$what" = read ]; then
         offset=$(expr "$line" : '.*"offset":\([0-9]*\)')

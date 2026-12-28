@@ -117,13 +117,16 @@ The player uses the first browser that it finds, and you can choose another one 
 
 ### The player
 
-Open **YTMusicFS** from your app menu. Press `L` to search, or `Shift+L` for your playlists, liked songs and albums.
+Open **YTMusicFS** from your app menu. Press `L` to search, `Shift+L` for your playlists, liked songs and albums, or `M` for the mixes that YouTube Music makes for you.
 You can also paste links to songs, playlists and albums with `Ctrl+V`.
-The player gets the songs of a playlist or album again when it has them for more than a day. **Look for changes** in the library does it at once.
+The player gets the songs of a playlist or album again when it has them for more than a day. **Look for changes** in the library does it at once, and gets your likes again.
 
 - **Main window.** Time, spectrum or wave, volume, balance, position, shuffle and repeat.
 - **Equalizer.** Ten bands and a preamplifier, with 17 presets. You can save your own, also for a single song. After that song, the sliders go back to where they were.
 - **Playlist.** Select, move, sort and remove songs, and open or save the list as an M3U file. It is still there the next time.
+- **Mixes.** **Play a mix of it** in the menu of a song plays this song and similar ones. Your playlist from before stays: **Go back to the playlist from before** in the **This song** and **Playback** menus brings it back, and the song goes on. The player keeps one playlist this way. Songs that you add while a mix plays belong to the mix.
+- **Similar songs.** When the last song of the playlist plays, the player adds up to 25 similar ones after it. They stay in the playlist. **Go on with similar songs** in the **Playback** menu turns that off.
+- **Likes.** Like a song in its menu, or take the like back. The menu of the song that plays opens with the right button on its title. When you select several songs, **Likes of … songs** in their menu does it for all of them. The folder of YTMusicFS shows the change too.
 - **Skins.** The **Skins** menu has the original skin of Winamp 2, and classic versions of the looks of Winamp 3, 5 and 5.5. The first time you choose one, it downloads it from the [Winamp Skin Museum](https://skins.webamp.org/), and then it is on your computer. You can also open any classic skin (`.wsz`) with `Alt+S`, or drop it on the player. It finds the skins of Audacious too.
 - **MilkDrop.** `Ctrl+Shift+K` shows pictures that move with the music beside the other windows. See [MilkDrop](#milkdrop).
 - **Eight sizes.** The **Size** menu goes from 100%, which is the size of Winamp, to 400%. `Ctrl++` and `Ctrl+-` go one step, and `Ctrl+D` goes to 100% and back. While that does not fit on your screen, MilkDrop is narrower or everything is smaller. X11 counts all your screens as one. `Ctrl+W` or two clicks on a title show only the title.
@@ -139,7 +142,9 @@ The keys are those of Winamp:
 | `Left` `Right` | 5 seconds back or forward |
 | `Ctrl+J` | Jump to a time in the song |
 | `Up` `Down` | Volume |
-| `L` `Shift+L` | Search, library |
+| `L` `Shift+L` `M` | Search, library, your mixes |
+| `Ctrl+Shift+M` | Play a mix of the song that plays |
+| `Ctrl+Shift+L` | Like the song that plays, or take the like back |
 | `J` | Find a song in the playlist |
 | `Ctrl+Z` | First song of the playlist |
 | `1` `3` | 10 songs back or forward |
@@ -154,7 +159,7 @@ The keys are those of Winamp:
 | `Alt+F` `Alt+S` `Ctrl+P` | Menu, skins, settings |
 | The menu key or `Shift+F10` | The menu of the window that you use |
 
-In the playlist, `Enter` plays, `Delete` removes, and `Alt+Up` and `Alt+Down` move the selected songs. `Ctrl+Shift` with an arrow key makes the playlist or MilkDrop larger or smaller. In the equalizer, `1` to `0` raise a band and `Q` to `P` lower it.
+In the playlist, `Enter` plays, `Shift+Enter` puts the selected songs after the current one, `Delete` removes, and `Alt+Up` and `Alt+Down` move the selected songs. `Ctrl+Shift` with an arrow key makes the playlist or MilkDrop larger or smaller. In the equalizer, `1` to `0` raise a band and `Q` to `P` lower it.
 `Tab` goes through all buttons, and screen readers know their names.
 
 On a Mac, `Command` does the same as `Ctrl`, and `Option` is `Alt`. `Command+Q` closes the player, and `Command+H` hides it. The menu bar has the menus of the player too, except the one for selected songs. The player remembers whether it stays above other windows.
@@ -412,6 +417,7 @@ ytmusicfs service {install,uninstall,start,stop,restart,status}
 ## Features
 
 - **Classic player.** Plays from YouTube Music with an equalizer, a playlist, a spectrum, MilkDrop and Winamp skins.
+- **Mixes and likes.** Plays songs like the one you hear, and the mixes that YouTube Music makes for you.
 - **Filesystem interface.** Access your YouTube Music library through a standard filesystem.
 - **Traditional player support.** Play songs with any audio player that can read files.
 - **Complete library access.** Browse playlists, liked songs, and albums.

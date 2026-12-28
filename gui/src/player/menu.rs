@@ -9,10 +9,11 @@ use gpui::{
     WindowOptions, div, point, popup, prelude::*, px, size,
 };
 
-use super::Player;
 use super::controls::{Act, Menu, Page, Pane};
 use super::list::Order;
 use super::settings::{BarStyle, ORIGINAL, Picture, SIZES, STAYS, Settings, WaveStyle};
+use super::similar::Which;
+use super::{Player, count};
 use crate::desktop;
 use crate::skin::ORIGINALS;
 use crate::sound::equalizer;
@@ -97,6 +98,13 @@ pub struct Known<'a> {
     pub song: Option<&'a str>,
     /// Whether MilkDrop fills the screen.
     pub is_whole: bool,
+    /// Whether the account likes the current song.
+    pub is_liked: bool,
+    /// How many songs are selected, and whether the account likes the first one.
+    pub selected: usize,
+    pub is_selected_liked: bool,
+    /// Whether there is a playlist from before a mix, or the mix itself.
+    pub has_other: bool,
     /// The preset that MilkDrop shows, if there is one.
     pub preset: &'static str,
     /// The menu that opened this one.
@@ -136,6 +144,10 @@ pub fn cards(known: &Known) -> Vec<Card> {
         (
             "Size",
             part(Menu::Size, |act| matches!(act, Act::Size(_))).collect(),
+        ),
+        (
+            "Playback",
+            part(Menu::Playback, |act| *act == Act::GoOn).collect(),
         ),
         ("Skin", part(Menu::Skins, any).collect()),
         (
@@ -203,6 +215,7 @@ fn groups(menu: Menu, known: &Known) -> Vec<Group> {
                 vec![
                     item("Search music…", Act::Find(Page::Search)),
                     item("Your library…", Act::Find(Page::Library)),
+                    item("Mixes for you…", Act::Find(Page::Mixes)),
                     item("Add copied links", Act::Paste),
                 ],
             ),
@@ -217,6 +230,7 @@ fn groups(menu: Menu, known: &Known) -> Vec<Group> {
             (
                 "",
                 vec![
+                    menu_item(Menu::Now),
                     menu_item(Menu::Playback),
                     menu_item(Menu::Pictures).hint(settings.picture.name()),
                     menu_item(Menu::Skins),
@@ -270,13 +284,44 @@ fn groups(menu: Menu, known: &Known) -> Vec<Group> {
             ),
             (
                 "",
-                vec![item("Shuffle", Act::Shuffle), item("Repeat", Act::Repeat)],
+                vec![
+                    item("Shuffle", Act::Shuffle),
+                    item("Repeat", Act::Repeat),
+                    item("Go on with similar songs", Act::GoOn),
+                ],
             ),
+            ("", other_list(known)),
+        ],
+        Menu::Now => vec![
             (
                 "",
-                vec![item("Open the page of the song", Act::Information)],
+                vec![
+                    known.song.map_or_else(
+                        || item("Like", Act::Like),
+                        |song| like(known.is_liked, |liked| Act::LikeSong(song.into(), liked)),
+                    ),
+                    item("Play a mix of it", Act::Mix(Which::Playing)),
+                    item(
+                        "Open the page of the song",
+                        Act::Information(Which::Playing),
+                    ),
+                ],
             ),
+            ("", other_list(known)),
         ],
+        Menu::Likes => {
+            let songs = count(known.selected, "song");
+            vec![(
+                "",
+                vec![
+                    Item::new(format!("Like {songs}"), Act::LikeSelected(true)),
+                    Item::new(
+                        format!("Remove the likes of {songs}"),
+                        Act::LikeSelected(false),
+                    ),
+                ],
+            )]
+        }
         Menu::Options => {
             // The menu above has these too.
             let mut groups = if known.parent.is_some() {
@@ -375,6 +420,7 @@ fn groups(menu: Menu, known: &Known) -> Vec<Group> {
             "",
             vec![
                 item("Jump to a song…", Act::Find(Page::Jump)),
+                item("Play next", Act::PlayNext),
                 item("Copy links", Act::CopyLinks),
                 item("Move up", Act::Shift(false)),
                 item("Move down", Act::Shift(true)),
@@ -385,7 +431,33 @@ fn groups(menu: Menu, known: &Known) -> Vec<Group> {
                 "",
                 vec![
                     item("Play", Act::PlaySelected),
-                    item("Open the page of the song", Act::Information),
+                    item("Play next", Act::PlayNext),
+                    item(
+                        if known.selected > 1 {
+                            "Play a mix of the first one"
+                        } else {
+                            "Play a mix of it"
+                        },
+                        Act::Mix(Which::Selected),
+                    ),
+                ],
+            ),
+            (
+                "",
+                vec![
+                    if known.selected > 1 {
+                        let songs = count(known.selected, "song");
+                        Item::new(
+                            format!("{} of {songs}", Menu::Likes.name()),
+                            Act::Menu(Menu::Likes),
+                        )
+                    } else {
+                        like(known.is_selected_liked, Act::LikeSelected)
+                    },
+                    item(
+                        "Open the page of the song",
+                        Act::Information(Which::Selected),
+                    ),
                     item("Copy links", Act::CopyLinks),
                 ],
             ),
@@ -398,6 +470,23 @@ fn groups(menu: Menu, known: &Known) -> Vec<Group> {
             ),
         ],
     }
+}
+
+/// Likes one song, or not anymore.
+fn like(is_liked: bool, act: impl Fn(bool) -> Act) -> Item {
+    let name = if is_liked { "Remove the like" } else { "Like" };
+    Item::new(name, act(!is_liked))
+}
+
+/// The way back from a mix.
+fn other_list(known: &Known) -> Vec<Item> {
+    let name = if known.settings.is_other_mix {
+        "Go back to the mix"
+    } else {
+        "Go back to the playlist from before"
+    };
+    let items = known.has_other.then(|| Item::new(name, Act::OtherList));
+    items.into_iter().collect()
 }
 
 fn milkdrop(known: &Known) -> Vec<Group> {
@@ -791,6 +880,10 @@ mod tests {
             folder: Path::new("/skins"),
             song: None,
             is_whole: false,
+            is_liked: false,
+            selected: 1,
+            is_selected_liked: false,
+            has_other: false,
             preset: "",
             parent: None,
         }
@@ -811,15 +904,16 @@ mod tests {
         let settings = Settings::default();
         let mut known = known(&settings, &[]);
         for (menu, first, items, groups) in [
-            (Menu::Main, "Search music…", 14, 3),
-            (Menu::Playback, "Previous song", 17, 5),
+            (Menu::Main, "Search music…", 16, 3),
+            (Menu::Playback, "Previous song", 17, 4),
+            (Menu::Now, "Like", 3, 0),
             (Menu::Options, "Settings…", 6, 2),
             (Menu::Size, "Larger", 10, 1),
             (Menu::Pictures, "--Show", 13, 4),
             (Menu::Remove, "Remove repeated songs", 2, 0),
             (Menu::Sort, "Sort by title", 5, 0),
-            (Menu::Misc, "Jump to a song…", 4, 0),
-            (Menu::Song, "Play", 5, 1),
+            (Menu::Misc, "Jump to a song…", 5, 0),
+            (Menu::Song, "Play", 8, 2),
             (Menu::Milkdrop, STAYS[0].1, 7, 1),
         ] {
             let names = names(menu, &known);
@@ -842,6 +936,61 @@ mod tests {
         );
         let back = &items(Menu::Options, &known)[0];
         assert_eq!((back.mark(), back.end(), &*back.hint), ("‹", "", "Menu"));
+    }
+
+    #[test]
+    fn menus_know_what_the_account_likes() {
+        let mut settings = Settings::default();
+        let has = |menu, known: &Known, name: &str, act: &Act| {
+            let items = items(menu, known);
+            items
+                .iter()
+                .any(|item| item.name == name && item.act == *act)
+        };
+        let mut now = known(&settings, &[]);
+        assert!(has(Menu::Now, &now, "Like", &Act::Like));
+        now.song = Some("a");
+        for (is_liked, name) in [(false, "Like"), (true, "Remove the like")] {
+            (now.is_liked, now.is_selected_liked) = (is_liked, !is_liked);
+            let act = Act::LikeSong("a".into(), !is_liked);
+            assert!(has(Menu::Now, &now, name, &act));
+            assert!(!has(Menu::Song, &now, name, &Act::LikeSelected(!is_liked)));
+            now.is_selected_liked = is_liked;
+            assert!(has(Menu::Song, &now, name, &Act::LikeSelected(!is_liked)));
+        }
+        assert!(has(
+            Menu::Song,
+            &now,
+            "Play a mix of it",
+            &Act::Mix(Which::Selected)
+        ));
+        now.selected = 2;
+        let several = "Play a mix of the first one";
+        assert!(has(Menu::Song, &now, several, &Act::Mix(Which::Selected)));
+        assert!(has(
+            Menu::Song,
+            &now,
+            "Likes of 2 songs",
+            &Act::Menu(Menu::Likes)
+        ));
+        for (is_other_mix, name) in [
+            (false, "Go back to the playlist from before"),
+            (true, "Go back to the mix"),
+        ] {
+            settings.is_other_mix = is_other_mix;
+            let mut known = known(&settings, &[]);
+            for menu in [Menu::Now, Menu::Playback] {
+                known.has_other = false;
+                assert!(
+                    items(menu, &known)
+                        .iter()
+                        .all(|item| item.act != Act::OtherList)
+                );
+                known.has_other = true;
+                let items = items(menu, &known);
+                assert_eq!(items.last().unwrap().name, name);
+            }
+        }
     }
 
     #[test]
@@ -939,6 +1088,7 @@ mod tests {
             Menu::Sort,
             Menu::Misc,
             Menu::Song,
+            Menu::Now,
             Menu::Milkdrop,
         ];
         let acts = menus
@@ -968,14 +1118,20 @@ mod tests {
             };
             let pane = match act {
                 Act::Find(Page::Preset) => Pane::Equalizer,
-                Act::PlaySelected | Act::RemoveSelected | Act::Crop => Pane::List,
+                Act::PlaySelected | Act::PlayNext | Act::RemoveSelected | Act::Crop => Pane::List,
+                Act::Information(Which::Selected) => Pane::List,
                 Act::Step(_) | Act::FillScreen => Pane::Milkdrop,
                 _ => Pane::Main,
             };
             let found = view::act_in(pane, name).or_else(|| view::act(name, pane));
+            let act = match act {
+                // The key is about whatever plays now.
+                Act::LikeSong(..) => Act::Like,
+                act => act,
+            };
             assert_eq!(found, Some(act), "{name}");
         }
-        assert_eq!(count, 57);
+        assert_eq!(count, 62);
     }
 
     #[test]

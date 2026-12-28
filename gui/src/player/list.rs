@@ -1,5 +1,6 @@
 //! The songs in the playlist window.
 
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher as _, RandomState};
 
 use crate::sound::music::Song;
@@ -26,6 +27,8 @@ pub struct List {
     /// Where the current song was before someone removed it, also in the shuffled order.
     gap: usize,
     chance: u64,
+    /// The last one of the songs that someone wants to hear next.
+    next: Option<u64>,
     /// The last row that was chosen, where a range begins.
     pub row: usize,
     random: RandomState,
@@ -86,8 +89,11 @@ impl List {
 
     /// Adds songs at the end. Returns the first one.
     pub fn add(&mut self, songs: impl IntoIterator<Item = Song>) -> Option<u64> {
-        // A shuffled list does not go back to places before the current song.
+        // A shuffled list does not go back to places before the current song, and what someone
+        // wants to hear next stays there.
         let start = self.playing().map_or(self.chance, |entry| entry.chance);
+        let next = self.next.and_then(|id| self.find(id));
+        let start = start.max(next.map_or(0, |entry| entry.chance));
         let room = (u64::MAX - start).max(1);
         let first = self.last + 1;
         for song in songs {
@@ -102,10 +108,96 @@ impl List {
         (self.last >= first).then_some(first)
     }
 
+    /// Puts songs after the current one, also in the shuffled order. Returns the first one.
+    pub fn put_next(&mut self, songs: impl IntoIterator<Item = Song>) -> Option<u64> {
+        let first = self.last + 1;
+        let new = songs.into_iter().map(|song| {
+            self.last += 1;
+            Entry {
+                id: self.last,
+                song,
+                ..Entry::default()
+            }
+        });
+        let new = new.collect();
+        self.insert_next(new);
+        (self.last >= first).then_some(first)
+    }
+
+    /// Moves the selected songs after the current one.
+    pub fn move_next(&mut self) {
+        let current = self.current;
+        let is_moved = |entry: &Entry| entry.is_selected && Some(entry.id) != current;
+        let moved = self.entries.iter().filter(|entry| is_moved(entry));
+        let moved: Vec<_> = moved.cloned().collect();
+        if moved.is_empty() {
+            return;
+        }
+        self.remove(is_moved);
+        self.insert_next(moved);
+    }
+
+    /// Makes a song that plays already the current one. It is put there if the list does not have
+    /// it. In the shuffled order, no song before it is left out.
+    pub fn hold(&mut self, song: Song) {
+        let current = self.playing().into_iter();
+        let mut entries = current.chain(&self.entries);
+        let known = entries.find(|entry| entry.song.id == song.id);
+        let known = known.map(|entry| entry.id);
+        if known.is_some() && known != self.current {
+            self.come_next(&known.into_iter().collect());
+        }
+        self.current = known.or_else(|| self.put_next([song]));
+    }
+
+    fn insert_next(&mut self, new: Vec<Entry>) {
+        let row = self.current().map_or(self.gap, |row| row + 1);
+        let ids = new.iter().map(|entry| entry.id).collect();
+        self.row = row;
+        self.entries.splice(row..row, new);
+        self.come_next(&ids);
+    }
+
+    /// Puts songs of the list after the current one in the shuffled order. Among themselves, they
+    /// have the order of the list.
+    fn come_next(&mut self, ids: &BTreeSet<u64>) {
+        let (next, mut order): (Vec<_>, Vec<_>) = self
+            .entries
+            .iter()
+            .partition(|entry| ids.contains(&entry.id));
+        order.sort_by_key(|entry| entry.chance);
+        let playing = |entry: &&Entry| Some(entry.id) == self.current;
+        let place = order.iter().position(playing).map(|place| place + 1);
+        let gap = || order.partition_point(|entry| entry.chance < self.chance);
+        let place = place.unwrap_or_else(gap);
+        // Others can wait there already.
+        let mut last = order[place..].iter().chain(next.last());
+        let last = last.find(|entry| Some(entry.id) == self.next);
+        let last = last.or(next.last()).map(|entry| entry.id);
+        let mut order: Vec<_> = order.into_iter().map(|entry| entry.id).collect();
+        order.splice(place..place, next.into_iter().map(|entry| entry.id));
+        // All of them get new places, so that there is always one between two others.
+        let step = u64::MAX / (order.len() as u64 + 1);
+        let places = order.iter().zip(1..).map(|(id, place)| (*id, place * step));
+        let places: HashMap<_, _> = places.collect();
+        for entry in &mut self.entries {
+            entry.chance = places.get(&entry.id).copied().unwrap_or(entry.chance);
+        }
+        self.chance = (place as u64 + 1) * step;
+        self.next = last;
+    }
+
+    /// Puts another list there. No song in one of them has the ID of a song in the other.
+    pub fn swap(&mut self, other: &mut Self) {
+        let last = self.last.max(other.last);
+        std::mem::swap(self, other);
+        (self.last, other.last) = (last, last);
+    }
+
     /// Shuffles again. This song comes first.
     pub fn shuffle(&mut self, first: Option<u64>) {
         self.random = RandomState::new();
-        self.chance = 0;
+        (self.chance, self.next) = (0, None);
         for entry in &mut self.entries {
             let is_first = Some(entry.id) == first;
             entry.chance = if is_first {
@@ -187,10 +279,10 @@ impl List {
 
     /// Keeps the first of each song.
     pub fn remove_repeated(&mut self) {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         let songs = self.entries.iter();
         let repeated = songs.filter(|entry| !seen.insert(entry.song.id.clone()));
-        let repeated: std::collections::HashSet<_> = repeated.map(|entry| entry.id).collect();
+        let repeated: HashSet<_> = repeated.map(|entry| entry.id).collect();
         self.remove(|entry| repeated.contains(&entry.id));
     }
 
@@ -346,6 +438,150 @@ mod tests {
         assert_eq!(title(&list, Some(2)), Some("b"));
         assert_eq!(list.find(4), None);
         assert_eq!(list.songs().count(), 3);
+    }
+
+    /// The titles in the shuffled order.
+    fn chances(list: &List) -> String {
+        let mut order: Vec<_> = list.entries().iter().collect();
+        order.sort_by_key(|entry| entry.chance);
+        let titles = order.iter().map(|entry| entry.song.title.as_str());
+        titles.collect::<Vec<_>>().join(" ")
+    }
+
+    /// What comes after the current song: the next one, and all others after it.
+    fn upcoming(list: &mut List, shuffled: bool) -> String {
+        let before = (list.current, list.chance, list.gap);
+        let mut titles = Vec::new();
+        while let Some(id) = list.neighbor(true, shuffled, false) {
+            titles.push(title(list, Some(id)).unwrap().to_owned());
+            list.set_current(Some(id));
+        }
+        (list.current, list.chance, list.gap) = before;
+        titles.join(" ")
+    }
+
+    #[test]
+    fn songs_can_come_next() {
+        let mut list = list("a b c");
+        // Before the music began, they come first.
+        assert_eq!(list.put_next([]), None);
+        assert_eq!(list.put_next([song("x"), song("y")]), Some(4));
+        assert_eq!(shown(&list), "x y a b c");
+        assert_eq!(list.row, 0);
+        assert!(chances(&list).starts_with("x y "));
+        assert!(upcoming(&mut list, true).starts_with("x y "));
+
+        list.set_current(Some(2));
+        list.shuffle(Some(2));
+        for title in ["p", "q"] {
+            list.put_next([song(title)]);
+        }
+        assert_eq!((shown(&list).as_str(), list.row), ("x y a b q p c", 4));
+        assert!(chances(&list).starts_with("b q p "), "{}", chances(&list));
+        // There is always room for one more.
+        for _ in 0..200 {
+            list.put_next([song("z")]);
+        }
+        assert!(chances(&list).starts_with(&format!("b {}q p ", "z ".repeat(200))));
+        assert!(upcoming(&mut list, false).starts_with(&"z ".repeat(200)));
+        // Later songs go anywhere after them.
+        let next = format!("b {}q p ", "z ".repeat(200));
+        list.add((0..50).map(|_| song("new")));
+        assert!(chances(&list).starts_with(&next));
+        // Those are over once a song after them plays.
+        let far = list.entries().iter().max_by_key(|entry| entry.chance);
+        list.set_current(far.map(|entry| entry.id));
+        list.add([song("late")]);
+        assert!(chances(&list).ends_with("new late"));
+        list.shuffle(None);
+        list.add((0..500).map(|_| song("later")));
+        assert!(!chances(&list).starts_with(&next));
+    }
+
+    #[test]
+    fn songs_come_next_where_the_current_one_was() {
+        for shuffled in [false, true] {
+            let mut list = list("a b c d");
+            let mut order: Vec<_> = list.entries().to_vec();
+            if shuffled {
+                order.sort_by_key(|entry| entry.chance);
+            }
+            list.set_current(Some(order[1].id));
+            list.remove(|entry| entry.id == order[1].id);
+            list.put_next([song("x")]);
+            let rest = [&order[2], &order[3]].map(|entry| entry.song.title.clone());
+            let expected = format!("x {}", rest.join(" "));
+            assert_eq!(upcoming(&mut list, shuffled), expected);
+        }
+    }
+
+    #[test]
+    fn selected_songs_move_next() {
+        let mut list = list("a b c d e");
+        list.set_current(Some(3));
+        list.move_next();
+        assert_eq!((shown(&list).as_str(), list.row), ("a b c d e", 0));
+        // The current one stays where it is.
+        list.select(|entry| "ace".contains(&entry.song.title));
+        list.move_next();
+        assert_eq!((shown(&list).as_str(), list.row), ("b c* a* e* d", 2));
+        assert_eq!(list.playing().unwrap().song.title, "c");
+        assert!(chances(&list).contains("c a e"), "{}", chances(&list));
+    }
+
+    #[test]
+    fn two_lists_change_places() {
+        let (mut one, mut other) = (list("a b"), List::default());
+        one.set_current(Some(2));
+        one.swap(&mut other);
+        assert!(one.is_empty() && one.current().is_none());
+        assert_eq!(one.add([song("x")]), Some(3));
+        one.swap(&mut other);
+        assert_eq!((shown(&one).as_str(), one.current()), ("a b", Some(1)));
+        assert_eq!(one.add([song("c")]), Some(4));
+    }
+
+    #[test]
+    fn a_song_goes_on_in_another_list() {
+        let mut list = list("a b a c");
+        for (current, song_title, row, expected) in [
+            (3, "a", 2, "a b a c"),
+            (2, "a", 0, "a b a c"),
+            (2, "x", 2, "a b x a c"),
+        ] {
+            list.set_current(Some(current));
+            list.hold(song(song_title));
+            assert_eq!(
+                (list.current(), shown(&list).as_str()),
+                (Some(row), expected)
+            );
+        }
+    }
+
+    /// Whoever goes back from a mix still hears all the others.
+    #[test]
+    fn a_song_that_goes_on_leaves_none_out() {
+        let mut list = list("a b c d e f g h");
+        for round in 0..20 {
+            list.shuffle(Some(1));
+            list.set_current(Some(1));
+            let mut left = 7;
+            let title = ["h", "x"][round % 2];
+            list.hold(song(title));
+            while let Some(next) = list.neighbor(true, true, false) {
+                assert_ne!(list.find(next).unwrap().song.title, title);
+                list.set_current(Some(next));
+                left -= 1;
+            }
+            assert_eq!(left, usize::from(title == "h"), "{}", chances(&list));
+            list.remove(|entry| entry.song.title == "x");
+        }
+        // One that is already the current one stays where it is.
+        list.shuffle(Some(1));
+        let before = chances(&list);
+        list.set_current(Some(1));
+        list.hold(song("a"));
+        assert_eq!(chances(&list), before);
     }
 
     #[test]

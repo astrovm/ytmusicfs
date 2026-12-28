@@ -8,15 +8,15 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use log::{debug, warn};
 use nix::errno::Errno;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::api::{Song, join_artists};
+use crate::api::{LibraryItem, Song, join_artists};
 use crate::fs::{Core, OpenFile};
-use crate::library::{Folder, Kind, NAMELESS};
+use crate::library::{Folder, Kind, Listing, NAMELESS};
 use crate::util::{lock, unix_now};
 use crate::ytdlp::{Entry, video_id};
 
@@ -24,6 +24,8 @@ use crate::ytdlp::{Entry, video_id};
 const MAX_READ: usize = 1024 * 1024;
 /// After this many seconds, the songs of a folder are fetched again.
 const DAY: f64 = 86_400.;
+/// Where the mixes seem to be. No mount shows this folder.
+const MIXES: &str = "/mixes/";
 
 #[derive(Deserialize)]
 struct Request {
@@ -35,6 +37,8 @@ struct Request {
 #[derive(Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
 enum Task {
+    /// Says which browser this is for.
+    Browser,
     /// Lists the folders of the library. With `new`, they come from YouTube Music and not from
     /// an earlier time.
     Folders {
@@ -46,6 +50,22 @@ enum Task {
     },
     Search {
         text: String,
+    },
+    /// Lists a song and similar ones.
+    Mix {
+        song: String,
+    },
+    /// Lists the mixes that YouTube Music makes for this account, as folders.
+    Mixes,
+    /// Lists the IDs of the liked songs.
+    Likes,
+    /// Likes a song, or not anymore.
+    Like {
+        song: String,
+        title: String,
+        artist: Option<String>,
+        seconds: Option<u64>,
+        liked: bool,
     },
     /// Lists what is behind a link to YouTube.
     Link {
@@ -85,16 +105,31 @@ enum Link {
 
 struct Player<'a> {
     core: &'a Arc<Core>,
+    is_current: &'a (dyn Fn() -> bool + Sync),
     output: Mutex<&'a mut (dyn Write + Send)>,
     files: Mutex<HashMap<u64, Arc<OpenFile>>>,
     /// When the window last asked for what is new. Songs from before that are fetched again.
     asked: Mutex<f64>,
 }
 
-/// Answers requests until there are no more, then stops the core.
-pub fn serve(core: &Arc<Core>, input: &mut dyn BufRead, output: &mut (dyn Write + Send)) {
+/// The answer once someone has chosen another browser, which can have another account. A new
+/// command has the new one. Songs that are open can still be read here.
+pub const CHANGED: &str = "The browser has changed";
+
+/// Answers requests until there are no more, then stops the core. `is_current` tells whether the
+/// browser of this core is still the one that someone wants.
+pub fn serve(
+    core: &Arc<Core>,
+    is_current: &(dyn Fn() -> bool + Sync),
+    input: &mut dyn BufRead,
+    output: &mut (dyn Write + Send),
+) {
+    if let Err(error) = core.check_browser() {
+        warn!("{error:#}");
+    }
     let player = &Player {
         core,
+        is_current,
         output: Mutex::new(output),
         files: Mutex::default(),
         asked: Mutex::default(),
@@ -136,14 +171,52 @@ impl Player<'_> {
 
     fn perform(&self, id: u64, task: Task) -> Result<(Value, Vec<u8>)> {
         if !matches!(task, Task::Read { .. } | Task::Close { .. }) {
+            ensure!((self.is_current)(), CHANGED);
+            let is_about_library = matches!(
+                task,
+                Task::Folders { .. } | Task::Songs { .. } | Task::Likes | Task::Like { .. }
+            );
+            if is_about_library && !self.core.has_library() {
+                // It can have a login since the last time.
+                self.core.check_browser()?;
+            }
             self.core.notice_clear();
         }
         let value = match task {
+            Task::Browser => json!(self.core.browser()),
             Task::Folders { new } => self.folders(new)?,
             Task::Songs { folder } => self.songs(&folder)?,
             Task::Search { text } => {
                 let songs = self.core.api.search(&text)?;
                 songs.iter().map(found_song).collect()
+            }
+            Task::Mix { song } => {
+                let songs = self.core.api.mix(&valid(&song)?)?;
+                self.playable(&songs)
+            }
+            Task::Mixes => {
+                let mixes = self.core.api.mixes()?;
+                mixes.iter().map(listed_mix).collect()
+            }
+            Task::Likes => {
+                let listing = self.newest(&Folder::liked_songs())?;
+                listing.tracks.iter().map(|track| json!(track.id)).collect()
+            }
+            Task::Like {
+                song,
+                title,
+                artist,
+                seconds,
+                liked,
+            } => {
+                let song = Entry {
+                    id: valid(&song)?,
+                    title: Some(title),
+                    artist,
+                    duration: seconds,
+                };
+                self.like(&song, liked)?;
+                Value::Null
             }
             Task::Link { link } => self.follow(&link)?,
             Task::Open {
@@ -151,7 +224,7 @@ impl Player<'_> {
                 path,
                 seconds,
             } => {
-                let song = video_id(&json!(song)).context("This is not a song")?;
+                let song = valid(&song)?;
                 self.check_again(&song, &path);
                 let file = Arc::new(self.core.open_song(&song, &path, seconds));
                 let size = self.core.open_attributes(&file).size;
@@ -179,6 +252,11 @@ impl Player<'_> {
         let is_known = library.load_saved();
         if new || !is_known {
             library.refresh_folders()?;
+        } else if library.has_old_folders()
+            && let Err(error) = library.refresh_folders()
+        {
+            // Old ones are better than none.
+            warn!("Failed to refresh the library: {error:#}");
         }
         if new {
             *lock(&self.asked) = now;
@@ -187,6 +265,10 @@ impl Player<'_> {
     }
 
     fn songs(&self, folder: &str) -> Result<Value> {
+        if let Some(mix) = folder.strip_prefix(MIXES) {
+            let songs = self.core.api.songs_of_mix(mix)?;
+            return Ok(self.playable(&songs));
+        }
         let library = &self.core.library;
         // A mount can have found another folder with this name.
         library.load_saved();
@@ -196,12 +278,7 @@ impl Player<'_> {
         }
         let found = library.folder(folder);
         let found = found.context("This folder is not in your library anymore")?;
-        // A mount looks for new ones itself, but there may be none.
-        let since = lock(&self.asked).max(unix_now() - DAY);
-        let (listing, is_new) = library.listing_since(&found, since)?;
-        if is_new {
-            self.core.check_dead(folder);
-        }
+        let listing = self.newest(&found)?;
         let songs = listing
             .tracks
             .iter()
@@ -217,6 +294,45 @@ impl Player<'_> {
             })
         });
         Ok(songs.collect())
+    }
+
+    /// The songs without those that are known to be gone.
+    fn playable(&self, songs: &[Song]) -> Value {
+        let library = &self.core.library;
+        let songs = songs.iter();
+        let songs = songs.filter(|song| library.unavailable(&song.id).is_none());
+        songs.map(found_song).collect()
+    }
+
+    /// The tracks of a folder. Dead ones are looked at again when the list is new.
+    fn newest(&self, folder: &Folder) -> Result<Arc<Listing>> {
+        // A mount looks for new ones itself, but there may be none.
+        let since = lock(&self.asked).max(unix_now() - DAY);
+        let (listing, is_new) = self.core.library.listing_since(folder, since)?;
+        if is_new {
+            self.core.check_dead(&folder.path);
+        }
+        Ok(listing)
+    }
+
+    fn like(&self, song: &Entry, liked: bool) -> Result<()> {
+        // A mount can have changed the list meanwhile.
+        let library = &self.core.library;
+        library.reload();
+        let changed = if liked {
+            self.core.api.like(&song.id).map(|()| {
+                library.add_liked_song(song);
+            })
+        } else {
+            library.likes_behind(&song.id).iter().try_for_each(|id| {
+                self.core.api.remove_like(id)?;
+                library.remove_liked_song(id);
+                Ok(())
+            })
+        };
+        // Without this, a mount shows the change when it looks for new songs.
+        let _told = self.core.tell_mount();
+        changed
     }
 
     /// YouTube can say for a while that a song is gone.
@@ -258,6 +374,15 @@ impl Player<'_> {
         let total = self.core.open_attributes(&file).size;
         Ok((json!({"bytes": bytes.len(), "size": total}), bytes))
     }
+}
+
+/// Whoever writes to the command can send anything.
+fn valid(song: &str) -> Result<String> {
+    video_id(&json!(song)).context("This is not a song")
+}
+
+fn listed_mix(mix: &LibraryItem) -> Value {
+    json!({"path": format!("{MIXES}{}", mix.id), "name": mix.title, "kind": "mix"})
 }
 
 fn found_song(song: &Song) -> Value {
@@ -333,8 +458,10 @@ mod tests {
     use super::*;
     use crate::fs::Trigger;
     use crate::fs::tests::{Setup, quick, setup};
+    use crate::store::tests::forget_browser;
     use fake_youtube::{Answer, audio, eventually};
     use std::io::{BufReader, PipeWriter, Read, pipe};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread::JoinHandle;
 
     /// The window's side of a player that runs.
@@ -343,6 +470,8 @@ mod tests {
         requests: Option<PipeWriter>,
         answers: BufReader<std::io::PipeReader>,
         server: Option<JoinHandle<()>>,
+        /// Whether someone has chosen another browser.
+        is_old: Arc<AtomicBool>,
         last: u64,
     }
 
@@ -354,14 +483,18 @@ mod tests {
         let (input, requests) = pipe().unwrap();
         let (answers, mut output) = pipe().unwrap();
         let core = Arc::clone(&setup.core);
+        let is_old = Arc::new(AtomicBool::default());
+        let is_current = Arc::clone(&is_old);
+        let is_current = move || !is_current.load(Ordering::Relaxed);
         let server = std::thread::spawn(move || {
-            serve(&core, &mut BufReader::new(input), &mut output);
+            serve(&core, &is_current, &mut BufReader::new(input), &mut output);
         });
         Window {
             setup,
             requests: Some(requests),
             answers: BufReader::new(answers),
             server: Some(server),
+            is_old,
             last: 0,
         }
     }
@@ -455,6 +588,35 @@ mod tests {
         let mut window = window_of(setup);
         let folders = window.ask(json!({"do": "folders", "new": false}));
         assert_eq!(folders["ok"].as_array().unwrap().len(), 3);
+        window.close();
+    }
+
+    /// Earlier versions did not save from which browser it is.
+    #[test]
+    fn the_library_of_an_earlier_version_is_fetched_again() {
+        let mut window = window();
+        window.close();
+        forget_browser(&window.setup.folder);
+        window.setup.restart_with("brave");
+        let playlists = "FEmusic_liked_playlists";
+        window
+            .setup
+            .youtube
+            .set_answers(playlists, vec![Answer::Nothing]);
+        let mut window = window_of(window.setup);
+        let folders = |window: &mut Window| {
+            let answer = window.ask(json!({"do": "folders", "new": false}));
+            let folders = answer["ok"].as_array().unwrap().iter();
+            let names = folders.map(|folder| folder["name"].as_str().unwrap().to_owned());
+            names.collect::<Vec<_>>()
+        };
+        // Without a network, they are better than none.
+        assert_eq!(folders(&mut window), ["Liked songs", "Mix", "First"]);
+        window.setup.youtube.set_library(&[("PL9", "Other")], &[]);
+        assert_eq!(folders(&mut window), ["Liked songs", "Other"]);
+        let asked = window.setup.youtube.requests(playlists).len();
+        assert_eq!(folders(&mut window), ["Liked songs", "Other"]);
+        assert_eq!(window.setup.youtube.requests(playlists).len(), asked);
         window.close();
     }
 
@@ -776,6 +938,31 @@ mod tests {
         window.close();
     }
 
+    /// Another browser can have another account.
+    #[test]
+    fn a_command_only_works_for_its_browser() {
+        let mut window = window();
+        let browser = json!({"do": "browser"});
+        assert_eq!(window.ask(browser.clone())["ok"], "brave");
+        let file = window.send(json!({"do": "open", "song": "a1"}));
+        assert!(window.answer()["ok"]["size"].is_u64());
+        window.is_old.store(true, Ordering::Relaxed);
+        for request in [
+            browser,
+            json!({"do": "likes"}),
+            json!({"do": "like", "song": "a1", "title": "One", "liked": true}),
+            json!({"do": "folders", "new": false}),
+            json!({"do": "open", "song": "a1"}),
+        ] {
+            assert_eq!(window.error(request), CHANGED);
+        }
+        // The song that plays goes on.
+        assert_eq!(window.read(file, 0, 10).1.len(), 10);
+        assert!(window.ask(json!({"do": "close", "file": file}))["ok"].is_null());
+        assert!(window.setup.youtube.requests("like/like").is_empty());
+        window.close();
+    }
+
     #[test]
     fn a_search_finds_songs() {
         let mut window = window();
@@ -789,6 +976,285 @@ mod tests {
             window.setup.youtube.requests("search")[0].body["query"],
             "words"
         );
+        window.close();
+    }
+
+    #[test]
+    fn a_mix_has_songs_that_fit() {
+        let mut window = window();
+        let youtube = &window.setup.youtube;
+        let mut mix = fake_youtube::queue(&[
+            ("a1", "One", "A & B", 61),
+            ("s2", "Similar", "C", 75),
+            ("s3", "Not here", "D", 75),
+            ("dead1", "Gone", "E", 75),
+        ]);
+        let library = &window.setup.core.library;
+        library.mark_unavailable("dead1", "/liked_songs/E - Gone.m4a", "gone");
+        let items = "/contents/musicQueueRenderer/content/playlistPanelRenderer/contents";
+        let last = &mut mix.pointer_mut(items).unwrap()[2]["playlistPanelVideoRenderer"];
+        last["unplayableText"] = json!({"runs": [{"text": "Not available"}]});
+        let answers = vec![
+            Answer::Json(mix.clone()),
+            Answer::Json(mix),
+            Answer::Json(json!({})),
+        ];
+        youtube.set_answers("next", answers);
+        let mixes = [("VLLM", "Liked"), ("VLRDmy", "My Mix"), ("RDx", "Other")];
+        let mixes = fake_youtube::library(&mixes, None, None);
+        youtube.set_answers("FEmusic_mixed_for_you", vec![Answer::Json(mixes)]);
+        let songs = json!([
+            {"id": "a1", "title": "One", "artist": "A, B", "seconds": 61},
+            {"id": "s2", "title": "Similar", "artist": "C", "seconds": 75},
+        ]);
+        let answer = window.ask(json!({"do": "mix", "song": "a1"}));
+        assert_eq!(answer["ok"], songs);
+        let answer = window.ask(json!({"do": "mixes"}));
+        let mix = json!({"path": "/mixes/RDmy", "name": "My Mix", "kind": "mix"});
+        assert_eq!(answer["ok"], json!([mix]));
+        let mut open = || window.ask(json!({"do": "songs", "folder": "/mixes/RDmy"}));
+        assert_eq!(open()["ok"], songs);
+        let error = open()["error"].clone();
+        let none = "Failed to get the mix: YouTube Music has none for this";
+        assert_eq!(error, none);
+        let asked = window.setup.youtube.requests("next");
+        let asked: Vec<_> = asked.iter().map(|request| &request.body).collect();
+        let expected = json!({"videoId": "a1", "playlistId": "RDAMVMa1"});
+        for (key, value) in expected.as_object().unwrap() {
+            assert_eq!(asked[0][key], *value);
+        }
+        let queue = |body: &Value| (body["playlistId"].clone(), body["videoId"].clone());
+        assert_eq!(queue(asked[1]), (json!("RDmy"), Value::Null));
+
+        let error = window.error(json!({"do": "mix", "song": "a1"}));
+        assert_eq!(error, none);
+        let error = window.error(json!({"do": "mix", "song": "../file"}));
+        assert_eq!(error, "This is not a song");
+        let youtube = &window.setup.youtube;
+        youtube.set_answers("FEmusic_mixed_for_you", vec![Answer::Json(json!({}))]);
+        let error = window.error(json!({"do": "mixes"}));
+        assert!(error.starts_with("Failed to fetch your mixes: "), "{error}");
+        window.close();
+    }
+
+    #[test]
+    fn a_song_is_liked_and_not_anymore() {
+        let mut window = window();
+        let youtube = &window.setup.youtube;
+        youtube.set_playlist(
+            "LM",
+            &[("a1", "One", "Artist", 61), ("a2", "Two", "Artist", 100)],
+        );
+        for key in ["like/like", "like/removelike"] {
+            youtube.set_answers(key, vec![Answer::Json(json!({}))]);
+        }
+        let likes = |window: &mut Window| window.ask(json!({"do": "likes"}))["ok"].clone();
+        let like = |song: &str, liked: bool| {
+            json!({
+                "do": "like", "song": song, "title": "New", "artist": "Someone", "seconds": 5,
+                "liked": liked,
+            })
+        };
+        assert_eq!(likes(&mut window), json!(["a1", "a2"]));
+        assert_eq!(window.ask(like("n1", true))["ok"], Value::Null);
+        // Not twice.
+        window.ask(like("n1", true));
+        assert_eq!(likes(&mut window), json!(["n1", "a1", "a2"]));
+        let songs = window.ask(json!({"do": "songs", "folder": "/liked_songs"}));
+        let song = json!({
+            "id": "n1", "title": "New", "artist": "Someone", "seconds": 5,
+            "path": "/liked_songs/Someone - New.m4a",
+        });
+        assert_eq!(songs["ok"][0], song);
+
+        // The account likes the dead song, and not the one that plays instead.
+        let song = Song {
+            id: "b2".into(),
+            title: "Two again".into(),
+            artists: vec!["Artist".into()],
+            duration: None,
+        };
+        window.setup.core.library.replace_track("a2", &song);
+        assert_eq!(likes(&mut window), json!(["n1", "a1", "b2"]));
+        window.ask(like("b2", false));
+        window.ask(like("n1", false));
+        assert_eq!(likes(&mut window), json!(["a1"]));
+        assert_eq!(window.setup.core.library.dead_likes(), []);
+        let asked = |window: &Window, key| {
+            let requests = window.setup.youtube.requests(key).into_iter();
+            let songs = requests.map(|request| request.body["target"]["videoId"].clone());
+            songs.collect::<Vec<_>>()
+        };
+        assert_eq!(asked(&window, "like/like"), ["n1", "n1"]);
+        assert_eq!(asked(&window, "like/removelike"), ["b2", "a2", "n1"]);
+
+        // Nothing changes here when it does not change there.
+        let refused = || vec![Answer::Error(403, "no".into())];
+        for key in ["like/like", "like/removelike"] {
+            window.setup.youtube.set_answers(key, refused());
+        }
+        for (song, liked) in [("n2", true), ("a1", false)] {
+            let error = window.error(like(song, liked));
+            assert!(error.starts_with("Failed to update the like of"), "{error}");
+        }
+        assert_eq!(likes(&mut window), json!(["a1"]));
+        assert_eq!(window.error(like("../x", true)), "This is not a song");
+        window.close();
+    }
+
+    /// A folder that is mounted has the liked songs too.
+    #[test]
+    fn a_mount_and_the_player_change_the_same_likes() {
+        let mut window = window();
+        let mount = window.setup.mount();
+        mount.library.load_saved();
+        let likes = |window: &mut Window| window.ask(json!({"do": "likes"}))["ok"].clone();
+        assert_eq!(likes(&mut window), json!(["a1"]));
+        let songs = [("a3", "Three", "Artist", 61), ("a1", "One", "Artist", 61)];
+        let youtube = &window.setup.youtube;
+        youtube.set_playlist("LM", &songs);
+        youtube.set_answers("like/like", vec![Answer::Json(json!({}))]);
+        let liked = Folder::liked_songs();
+        mount.library.refresh(&liked).unwrap();
+        let trigger = window.setup.folder.path().join(Trigger::Repair.file_name());
+        assert!(!trigger.exists());
+        let like = json!({"do": "like", "song": "n1", "title": "New", "liked": true});
+        assert_eq!(window.ask(like)["ok"], Value::Null);
+        assert_eq!(likes(&mut window), json!(["n1", "a3", "a1"]));
+        assert!(trigger.exists());
+        mount.read_again();
+        let saved = mount.library.peek(&liked.path).unwrap();
+        let ids: Vec<_> = saved.tracks.iter().map(|track| &track.id).collect();
+        assert_eq!(ids, ["n1", "a3", "a1"]);
+        mount.stop();
+        window.close();
+    }
+
+    /// The library that is saved is that of the browser from before.
+    #[test]
+    fn another_browser_has_other_songs() {
+        let mut window = window();
+        let likes = |window: &mut Window| window.ask(json!({"do": "likes"}));
+        let folders = |window: &mut Window| {
+            let answer = window.ask(json!({"do": "folders", "new": false}));
+            answer["ok"].as_array().unwrap().len()
+        };
+        assert_eq!(likes(&mut window)["ok"], json!(["a1"]));
+        assert_eq!((window.mix().len(), folders(&mut window)), (2, 3));
+        window.ask(json!({"do": "prepare", "song": "a1"}));
+        assert!(window.setup.is_downloaded("a1"));
+        window.setup.youtube.set_library(&[("PL1", "Mix")], &[]);
+        window.setup.youtube.set_playlist("LM", &[]);
+        let songs = [("a3", "Three", "Artist", 61)];
+        window.setup.youtube.set_playlist("PL1", &songs);
+        // The same browser knows it all already.
+        window.close();
+        window.setup.restart_with("brave");
+        let mut window = window_of(window.setup);
+        assert_eq!(likes(&mut window)["ok"], json!(["a1"]));
+        assert_eq!((window.mix().len(), folders(&mut window)), (2, 3));
+        window.close();
+        // The answer can be an error, or that there are none.
+        let answers = ["ERROR: No network".into(), fake_youtube::playlist(&[], 0)];
+        window.setup.youtube.set_ytdlp("LM", &answers);
+        window.setup.restart_with("firefox");
+        let mut window = window_of(window.setup);
+        assert_eq!(likes(&mut window)["error"], "No network");
+        window.close();
+        window.setup.restart_with("firefox");
+        let mut window = window_of(window.setup);
+        assert_eq!(likes(&mut window)["ok"], json!([]));
+        assert_eq!((folders(&mut window), window.mix().len()), (2, 1));
+        // The sound is the same for everyone.
+        assert!(window.setup.is_downloaded("a1"));
+        window.close();
+    }
+
+    /// Someone can choose one by mistake.
+    #[test]
+    fn a_browser_without_a_login_replaces_no_library() {
+        let mut window = window();
+        let likes = |window: &mut Window| window.ask(json!({"do": "likes"}));
+        assert_eq!(likes(&mut window)["ok"], json!(["a1"]));
+        let songs = [("a3", "Three", "Artist", 61)];
+        window.setup.youtube.set_playlist("LM", &songs);
+        window.ask(json!({"do": "prepare", "song": "a1"}));
+        window.close();
+        window.setup.youtube.set_cookies(None);
+        window.setup.restart_with("firefox");
+        let mut window = window_of(window.setup);
+        assert!(window.setup.core.check_browser().is_err());
+        let error = likes(&mut window)["error"].to_string();
+        assert!(
+            error.contains("Failed to read cookies from firefox"),
+            "{error}"
+        );
+        // The songs on the disk play without one.
+        assert_eq!(
+            window.ask(json!({"do": "prepare", "song": "a1"}))["ok"],
+            true
+        );
+        window.close();
+        window.setup.restart_with("brave");
+        // Whose library it is does not need the network.
+        assert!(!window.setup.core.check_browser().unwrap());
+        let mut window = window_of(window.setup);
+        assert_eq!(likes(&mut window)["ok"], json!(["a1"]));
+        window.close();
+        // Someone can also sign in there.
+        let mut setup = window.setup;
+        let cookies = Some(fake_youtube::COOKIES);
+        setup.youtube.set_cookies(cookies);
+        let like = json!({"do": "like", "song": "a1", "title": "One", "liked": true});
+        for (browser, request) in [
+            ("firefox", json!({"do": "likes"})),
+            ("chrome", json!({"do": "folders", "new": false})),
+            ("firefox", json!({"do": "songs", "folder": "Liked songs"})),
+            ("chrome", like),
+        ] {
+            setup.youtube.set_cookies(None);
+            setup.restart_with(browser);
+            let mut window = window_of(setup);
+            assert!(window.ask(request.clone())["error"].is_string());
+            window.setup.youtube.set_cookies(cookies);
+            window.ask(request.clone());
+            assert!(window.setup.core.has_library(), "{request}");
+            window.close();
+            setup = window.setup;
+        }
+    }
+
+    /// The next browser knows nothing about the songs that the last one has downloaded.
+    #[test]
+    fn a_song_without_its_end_is_noticed_with_another_browser() {
+        let mut window = window();
+        for song in ["a1", "a2"] {
+            window.ask(json!({"do": "prepare", "song": song}));
+        }
+        window.close();
+        let path = window.setup.folder.path().join("audio/a1.m4a");
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_len(3000).unwrap();
+        window.setup.restart_with("firefox");
+        let mut window = window_of(window.setup);
+        window.ask(json!({"do": "likes"}));
+        assert!(!window.setup.is_downloaded("a1") && window.setup.is_downloaded("a2"));
+        window.close();
+    }
+
+    /// The window asks for the likes long before someone opens the liked songs.
+    #[test]
+    fn dead_liked_songs_are_looked_at_again() {
+        let mut window = window();
+        let songs = [("dead1", "Dead", "Artist", 61), ("a1", "One", "Artist", 61)];
+        window.setup.youtube.set_playlist("LM", &songs);
+        window.setup.youtube.set_ytdlp("dead1", &["HANG".into()]);
+        let library = &window.setup.core.library;
+        library.mark_unavailable("dead1", "/liked_songs/Artist - Dead.m4a", "gone");
+        window.ask(json!({"do": "folders", "new": true}));
+        window.ask(json!({"do": "likes"}));
+        let youtube = &window.setup.youtube;
+        eventually("the dead song", || youtube.calls_about("dead1") > 0);
         window.close();
     }
 

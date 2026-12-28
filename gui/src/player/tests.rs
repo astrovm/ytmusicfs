@@ -14,15 +14,17 @@ use crate::visual::show::tests::Easel;
 use fake_youtube::eventually;
 use futures::FutureExt as _;
 use gpui::{
-    AccessibleAction, AnyWindowHandle, DisplayId, Entity, ExternalPaths, FileDropEvent, KeyUpEvent,
-    Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseExitEvent, Point, ScrollDelta,
-    ScrollEvent, TestAppContext, VisualContext as _, VisualTestContext, point, px, size,
+    AccessibleAction, AnyWindowHandle, DisplayId, Entity, ExternalPaths, FileDropEvent,
+    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseExitEvent,
+    Point, ScrollDelta, ScrollEvent, TestAppContext, VisualContext as _, VisualTestContext, point,
+    px, size,
 };
 use serde_json::{Value, json};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::Ordering;
 
 mod milkdrop;
+mod similar;
 
 /// What the player says while nothing plays.
 const TITLE: &str = concat!("YTMusicFS ", env!("CARGO_PKG_VERSION"));
@@ -43,6 +45,8 @@ pub fn settings(songs: &str) -> Settings {
     Settings {
         size: Some(ORIGINAL),
         songs: tunes(songs),
+        // Most tests end with their last song.
+        goes_on: false,
         ..Settings::default()
     }
 }
@@ -150,7 +154,7 @@ impl Stage {
         self.player.read_with(self.cx, |player, _| read(player))
     }
 
-    fn update<R>(
+    pub fn update<R>(
         &mut self,
         update: impl FnOnce(&mut Player, &mut Window, &mut Context<Player>) -> R,
     ) -> R {
@@ -262,10 +266,30 @@ impl Stage {
     pub fn keys(&mut self, keys: &'static str) {
         for key in keys.split(' ') {
             self.cx.simulate_keystrokes(key);
-            let keystroke = Keystroke::parse(key).unwrap();
-            self.cx.simulate_event(KeyUpEvent { keystroke });
-            self.settle();
+            self.let_go(key);
         }
+    }
+
+    /// Presses a key, or says that the keyboard repeats it.
+    pub fn hold(&mut self, key: &'static str, is_held: bool) {
+        self.cx.simulate_event(KeyDownEvent {
+            keystroke: Keystroke::parse(key).unwrap(),
+            is_held,
+            prefer_character_input: false,
+        });
+        self.settle();
+    }
+
+    pub fn let_go(&mut self, key: &'static str) {
+        let keystroke = Keystroke::parse(key).unwrap();
+        self.cx.simulate_event(KeyUpEvent { keystroke });
+        self.settle();
+    }
+
+    /// How often this was asked since the last time.
+    pub fn asked(&self, what: &str) -> usize {
+        let requests = self.fake.all_requests().into_iter();
+        requests.filter(|request| request["do"] == what).count()
     }
 
     fn wheel(&mut self, pane: Pane, spot: (i32, i32), up: f32) {
@@ -304,6 +328,15 @@ impl Stage {
 
     pub fn music(&self) -> Music {
         self.read(|player| player.services.music.clone())
+    }
+
+    /// Someone chooses another browser each time that this is called, and the command starts again.
+    pub fn browser_change(&self) -> impl Fn() + use<> {
+        let (music, chosen) = (self.music(), self.fake.path("browser"));
+        move || {
+            std::fs::write(&chosen, format!("other{}", music.account())).unwrap();
+            music.restart();
+        }
     }
 
     /// As if nothing was on the screen yet.
@@ -1516,14 +1549,9 @@ fn the_next_song_is_prepared_while_this_one_plays(cx: &TestAppContext) {
     stage.keys("delete");
     stage.press(Pane::Main, Act::Next);
     stage.listen(2.5);
-    // The requests arrive in order.
+    eventually("the other song", || prepared(&stage) == [json!("tone")]);
     stage.music().prepare(&song("last"));
-    let mut all = Vec::new();
-    eventually("the last request", || {
-        all.extend(prepared(&stage));
-        all.contains(&json!("last"))
-    });
-    assert_eq!(all, [json!("tone"), json!("last")]);
+    eventually("the last request", || prepared(&stage) == [json!("last")]);
 }
 
 #[gpui::test]
@@ -1799,7 +1827,7 @@ fn links_are_copied_and_opened(cx: &TestAppContext) {
     stage.keys("ctrl-c");
     assert!(stage.cx.read_from_clipboard().is_none());
     stage.press(Pane::Main, Act::Next);
-    stage.press(Pane::Main, Act::Information);
+    stage.press(Pane::Main, Act::Information(Which::Playing));
     assert_eq!(stage.cx.opened_url(), link("a"));
     // The selected song comes before the one that plays.
     stage.click(Pane::List, stage.row(1));
@@ -1951,7 +1979,7 @@ fn menus_open_below_their_button(cx: &TestAppContext) {
     let menu = stage.other();
     let bounds = menu.update(|window, _| window.bounds());
     // Between its groups are three lines.
-    let height = 14. * 48. + 3. * 9. + 16.;
+    let height = 16. * 48. + 3. * 9. + 16.;
     assert_eq!(bounds.size, size(px(340.), px(height)));
     let last = menu.debug_bounds("Close").unwrap();
     assert_eq!(last.bottom(), px(height - 8.));
@@ -1987,22 +2015,22 @@ fn menus_follow_the_pointer_and_the_keyboard(cx: &TestAppContext) {
     stage.keys("enter");
     assert_eq!(stage.others().len(), 1);
     stage.keys("up");
-    assert_eq!(row(&stage), Some(13));
+    assert_eq!(row(&stage), Some(15));
     stage.keys("down down");
     assert_eq!(row(&stage), Some(1));
     stage.keys("up");
     assert_eq!(row(&stage), Some(0));
     stage.keys("up");
-    assert_eq!(row(&stage), Some(13));
+    assert_eq!(row(&stage), Some(15));
     let menu = stage.other();
     let item = menu.debug_bounds("Playback").unwrap();
     for place in [item.origin, item.center()] {
         menu.simulate_mouse_move(place, None, Modifiers::none());
     }
-    assert_eq!(row(&stage), Some(6));
+    assert_eq!(row(&stage), Some(8));
     menu.simulate_mouse_move(point(px(-5.), px(-5.)), None, Modifiers::none());
     assert_eq!(row(&stage), None);
-    stage.keys("down down down down down down down enter");
+    stage.keys("down down down down down down down down down enter");
     let kind = stage.read(|player| player.menu.as_ref().map(|menu| menu.kind));
     assert_eq!(kind, Some(Menu::Playback));
     // Other keys work as always.
@@ -2047,7 +2075,7 @@ fn the_keyboard_and_the_pointer_do_not_disturb_each_other(cx: &TestAppContext) {
     // Now it moves, in both directions.
     to(menu, library + point(px(1.), px(0.)));
     assert_eq!(row(&stage), Some(1));
-    for (name, index) in [("Add copied links", 2), ("Your library…", 1)] {
+    for (name, index) in [("Add copied links", 3), ("Your library…", 1)] {
         let item = place(menu, name);
         to(menu, item);
         assert_eq!(row(&stage), Some(index), "{name}");
@@ -2124,16 +2152,16 @@ fn menus_have_a_way_back(cx: &TestAppContext) {
     assert_eq!(open(&stage), Some((Menu::Options, None, trail.clone())));
     // Someone who comes back is where they were.
     stage.pick("Back");
-    assert_eq!(open(&stage), Some((Menu::Main, Some(10), vec![])));
+    assert_eq!(open(&stage), Some((Menu::Main, Some(12), vec![])));
     // The keyboard begins after the way back.
     stage.keys("right");
     assert_eq!(open(&stage), Some((Menu::Options, Some(1), trail.clone())));
     stage.keys("left");
-    assert_eq!(open(&stage), Some((Menu::Main, Some(10), vec![])));
+    assert_eq!(open(&stage), Some((Menu::Main, Some(12), vec![])));
     stage.keys("up space");
     assert_eq!(open(&stage), Some((Menu::Size, Some(1), trail)));
     stage.keys("escape");
-    assert_eq!(open(&stage), Some((Menu::Main, Some(9), vec![])));
+    assert_eq!(open(&stage), Some((Menu::Main, Some(11), vec![])));
     stage.keys("escape");
     assert_eq!((open(&stage), stage.others().len()), (None, 0));
 }
@@ -2179,7 +2207,7 @@ fn lines(stage: &Stage) -> Vec<usize> {
 fn lines_are_between_the_groups_of_a_menu(cx: &TestAppContext) {
     let mut stage = Stage::new(&settings("a"), cx);
     stage.keys("alt-f");
-    assert_eq!(lines(&stage), [3, 6, 11]);
+    assert_eq!(lines(&stage), [4, 7, 13]);
     // The way back is a group too.
     stage.pick("Options");
     assert_eq!(lines(&stage)[0], 1);
@@ -2369,7 +2397,10 @@ fn the_buttons_with_a_letter_say_what_they_do(cx: &TestAppContext) {
     let usual = stage.words();
     for (act, words) in [
         (Act::Large, "Large player"),
-        (Act::Information, "Open the page of the song"),
+        (
+            Act::Information(Which::Playing),
+            "Open the page of the song",
+        ),
         (Act::KeepAbove, desktop::ABOVE[1]),
         (Act::Shuffle, &usual),
     ] {
@@ -2576,7 +2607,7 @@ fn the_right_button_opens_menus(cx: &TestAppContext) {
     stage.down(Pane::Main, (150, 5), right);
     assert_eq!(kind(&stage), Some(Menu::Main));
     stage.down(Pane::Main, (150, 30), right);
-    assert_eq!(kind(&stage), Some(Menu::Playback));
+    assert_eq!(kind(&stage), Some(Menu::Now));
 }
 
 #[gpui::test]
@@ -3631,7 +3662,7 @@ fn keys_are_those_of_winamp() {
         ("alt-e", Act::Show(Pane::List)),
         ("alt-g", Act::Show(Pane::Equalizer)),
         ("alt-m", Act::Minimize),
-        ("alt-3", Act::Information),
+        ("alt-3", Act::Information(Which::Playing)),
         ("ctrl-d", Act::Large),
         ("ctrl-+", Act::Grow(true)),
         ("ctrl-=", Act::Grow(true)),

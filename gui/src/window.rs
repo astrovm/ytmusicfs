@@ -86,14 +86,21 @@ pub fn open_panel(
     let options = options(panel::NAME, panel::USUAL, Bounds::maximized(None, cx));
     cx.open_window(options, |window, cx| {
         desktop::show(window);
+        let owner = player.clone();
         let panel = cx.new(|cx| Panel::new(backend, player, window, cx));
         let mut known = None;
         let watch = cx.observe(&panel, move |panel, cx| {
             let new = panel.read(cx).sources();
             if known.is_some() && known != new {
-                // The command only looks at its start which browser to use, and it still has what
+                // The command looks only at its start which browser to use, and it still has what
                 // was in the cache.
-                music.close();
+                let (music, player) = (music.clone(), owner.clone());
+                let restart = cx.background_spawn(async move { music.restart() });
+                cx.spawn(async move |cx| {
+                    restart.await;
+                    player.update(cx, Player::look_again)
+                })
+                .detach();
             }
             known = new;
         });
@@ -362,25 +369,29 @@ mod tests {
         let ask = || music.folders(false).unwrap();
         let players = |stage: &Stage| {
             let calls = stage.fake.calls().into_iter();
-            calls.filter(|call| call == "player").count()
+            calls.filter(|call| call.starts_with("player")).count()
         };
         ask();
         stage.perform(Act::Preferences);
         stage.cx.run_until_parked();
         ask();
         assert_eq!(players(&stage), 1);
-        stage
-            .fake
-            .set_report(|report| report["browser"] = json!("firefox"));
-        // The window looks for changes from time to time.
-        for _ in 0..20 {
-            stage.cx.executor().advance_clock(Duration::from_secs(1));
-            stage.settle();
+        // The first choice can be another one than the browser that was used without it.
+        for (account, browser) in [(1, "firefox"), (2, "brave")] {
+            std::fs::write(stage.fake.path("browser"), browser).unwrap();
+            stage
+                .fake
+                .set_report(|report| report["browser"] = json!(browser));
+            // The window looks for changes from time to time.
+            for _ in 0..20 {
+                stage.cx.executor().advance_clock(Duration::from_secs(1));
+                stage.settle();
+            }
+            // Before anyone asks for something.
+            assert_eq!((players(&stage), music.account()), (1, account));
+            ask();
+            assert_eq!(players(&stage), 0);
         }
-        ask();
-        assert_eq!(players(&stage), 1);
-        ask();
-        assert_eq!(players(&stage), 0);
         // So does a cache that was emptied under it.
         let panel = stage.others()[0].downcast::<Panel>().unwrap();
         for (change, name) in [
@@ -396,6 +407,7 @@ mod tests {
             ask();
             assert_eq!(players(&stage), 1, "{name}");
         }
+        assert_eq!(music.account(), 2);
     }
 
     #[gpui::test]

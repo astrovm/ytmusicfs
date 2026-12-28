@@ -39,6 +39,12 @@ pub const fn held(modifiers: Modifiers) -> Modifiers {
     modifiers
 }
 
+/// The key to remember until it goes up. X11 does not tell that a key comes again because someone
+/// holds it.
+pub const fn held_key(name: String) -> Option<String> {
+    Some(name)
+}
+
 /// What a key means in a text field, where Ctrl moves by words.
 pub fn edit(key: &Keystroke) -> (&str, Modifiers) {
     (&key.key, key.modifiers)
@@ -73,5 +79,28 @@ mod tests {
         let is_on = stage.read(|player| Act::KeepAbove.is_on(&player.settings));
         assert_eq!(is_on, None);
         stage.perform(Act::KeepAbove);
+    }
+
+    /// X11 does not tell that a key comes again.
+    #[gpui::test]
+    fn a_key_is_held_until_it_goes_up(cx: &TestAppContext) {
+        let mut stage = Stage::new(&settings("tone"), cx);
+        stage.cx.update(|window, _| window.activate_window());
+        stage.perform(Act::Play);
+        let mix = "ctrl-shift-m";
+        let hold = |stage: &mut Stage| {
+            stage.hold(mix, false);
+            stage.asked("mix")
+        };
+        assert_eq!([hold(&mut stage), hold(&mut stage)], [1, 0]);
+        stage.let_go(mix);
+        assert_eq!([hold(&mut stage), hold(&mut stage)], [1, 0]);
+        // Another window got the end of it.
+        stage.cx.deactivate_window();
+        stage.settle();
+        assert_eq!(hold(&mut stage), 1);
+        // Another key is another wish.
+        stage.hold("down", false);
+        assert_eq!(hold(&mut stage), 1);
     }
 }
