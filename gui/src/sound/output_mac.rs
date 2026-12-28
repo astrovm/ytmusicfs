@@ -162,11 +162,20 @@ mod tests {
         room.wait_for(1.);
         let second = start.elapsed().as_secs_f64();
         assert!((0.8..1.1).contains(&second), "{second}");
+        // The next one has another rate, and one second.
+        let first = room.deck.status().turn;
+        eventually("the next song", || room.deck.status().turn != first);
+        room.wait_for(0.1);
+        let next = Instant::now();
         room.wait_for_the_end();
         assert_eq!(room.deck.status().end, Some(End::Finished));
-        // The second one has another rate, and one second.
+        let second = next.elapsed().as_secs_f64();
+        assert!((0.8..1.1).contains(&second), "{second}");
+        // Between them, the output opens again. How long that takes depends on the Mac, but nobody
+        // waits for the next look at the deck.
         let length = start.elapsed().as_secs_f64();
-        assert!((3.7..4.4).contains(&length), "{length}");
+        let longest = 3.9 + CHECK.as_secs_f64();
+        assert!((3.7..longest).contains(&length), "{length}");
     }
 
     #[test]
