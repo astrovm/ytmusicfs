@@ -303,19 +303,21 @@ impl Library {
                 folders.len(),
                 known.len()
             );
-            folders.clone_from(&known);
         }
         // Whoever asks for the folders again also wants the songs that failed a moment ago.
         lock(&self.state).paused.clear();
-        info!("The library has {} folders", folders.len());
         // Whoever saves songs now would save them for the wrong folder.
         let _changing = lock(&self.changing);
         // Another process can have changed them since.
         let (saved, time) = self.saved_folders();
-        if is_unclear && !saved.is_empty() && !self.is_unsaved(time) {
-            // They do not get newer, so the next one who needs them can ask again.
-            return Ok(());
+        if is_unclear {
+            if !saved.is_empty() && !self.is_unsaved(time) {
+                // They do not get newer, so the next one who needs them can ask again.
+                return Ok(());
+            }
+            folders = self.folders();
         }
+        info!("The library has {} folders", folders.len());
         // Tracks are saved by path, and another folder can have had this one until now.
         let is_new = |folder: &&Folder| folder.kind != Kind::LikedSongs && !is_only(folder, &saved);
         // Someone can have saved its tracks after everything was deleted, also the folders.
@@ -1922,6 +1924,24 @@ mod tests {
         other.refresh_folders().unwrap();
         assert_eq!(refresh(vec![page(1), page(5)]), (4, 2));
         assert_eq!(library.saved_folders().0.len(), 7);
+
+        // Another part of this process can find newer ones meanwhile, that do not fit either.
+        let newer = [liked(), folder(Kind::Playlist, "P9", "/playlists/9")];
+        std::thread::scope(|scope| {
+            let changing = lock(&library.changing);
+            let asked = youtube.requests("FEmusic_liked_albums").len();
+            youtube.set_answers("FEmusic_liked_playlists", vec![page(1), page(2)]);
+            let refresh = scope.spawn(|| library.refresh_folders().unwrap());
+            eventually("two answers", || {
+                youtube.requests("FEmusic_liked_albums").len() == asked + 2
+            });
+            library.set_folders(newer.to_vec());
+            lock(&library.state).unsaved = Some(unix_now());
+            drop(changing);
+            refresh.join().unwrap();
+        });
+        assert_eq!(library.folders(), newer);
+        assert_eq!(library.saved_folders().0, newer);
     }
 
     #[test]
