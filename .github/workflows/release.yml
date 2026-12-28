@@ -39,8 +39,6 @@ jobs:
   publish:
     name: Publish
     needs: packages
-    # Not when a package is missing because its job found no runner.
-    if: ${{ needs.packages.result == 'success' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
