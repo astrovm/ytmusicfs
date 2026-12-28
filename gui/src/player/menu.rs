@@ -1163,7 +1163,8 @@ mod tests {
             Act::CountDown,
             Act::Shade(Pane::Main),
         ];
-        if cfg!(target_os = "macos") {
+        // Elsewhere only the desktop knows it.
+        if desktop::is_above(&settings).is_some() {
             acts.push(Act::KeepAbove);
         }
         let items = cards[0].groups.iter().flat_map(|group| &group.1);
