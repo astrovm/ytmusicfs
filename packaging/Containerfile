@@ -2,7 +2,7 @@
 # where that is at least as new as the one here: Ubuntu 22.04 has glibc 2.35. The command is
 # static, because the Flatpak runs it outside its sandbox, on any distribution.
 FROM docker.io/library/rust:1.100.1-slim AS rust
-FROM docker.io/library/ubuntu:22.04
+FROM docker.io/library/ubuntu:26.04
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     build-essential ca-certificates cmake libegl-dev libfontconfig-dev libfreetype-dev libgl-dev \
     libxcb1-dev libxcursor1 libxi6 libxkbcommon-dev libxkbcommon-x11-dev musl-tools pkg-config \
