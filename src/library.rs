@@ -300,10 +300,14 @@ impl Library {
             );
             folders.clone_from(&known);
         }
-        // Whoever asks for the folders again also wants the songs that failed a moment ago.
-        lock(&self.state).paused.clear();
+        let is_saved = {
+            let mut state = lock(&self.state);
+            // Whoever asks for the folders again also wants the songs that failed a moment ago.
+            state.paused.clear();
+            state.unsaved.is_none()
+        };
         info!("The library has {} folders", folders.len());
-        if is_unclear && self.store.get_old(REGISTRY_KEY).is_some() {
+        if is_unclear && is_saved && self.store.get_old(REGISTRY_KEY).is_some() {
             // They do not get newer, so the next one who needs them can ask again.
             return Ok(());
         }
@@ -1901,6 +1905,13 @@ mod tests {
         assert_eq!(refresh(vec![page(1), page(4)]), (4, 2));
         assert_eq!(library.saved_folders().0.len(), 5);
         assert_eq!(refresh(vec![page(2), page(2)]), (2, 2));
+        // The next clear answer did not fit on the disk, and now there is space.
+        let database = break_database(&setup, "INSERT ON cache_entries");
+        assert_eq!(refresh(vec![page(5)]), (5, 1));
+        assert_eq!(library.saved_folders().0.len(), 3);
+        repair_database(&database);
+        assert_eq!(refresh(vec![page(1), page(4)]), (5, 2));
+        assert_eq!(library.saved_folders().0.len(), 6);
     }
 
     #[test]

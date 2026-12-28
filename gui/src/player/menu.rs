@@ -480,10 +480,11 @@ fn like(is_liked: bool, act: impl Fn(bool) -> Act) -> Item {
 
 /// The way back from a mix.
 fn other_list(known: &Known) -> Vec<Item> {
-    let name = if known.settings.is_other_mix {
-        "Go back to the mix"
-    } else {
-        "Go back to your playlist"
+    let name = match (known.settings.is_mix, known.settings.is_other_mix) {
+        (true, false) => "Go back to your playlist",
+        (false, false) => "Go to your other playlist",
+        (false, true) => "Go back to the mix",
+        (true, true) => "Go to the other mix",
     };
     let items = known.has_other.then(|| Item::new(name, Act::OtherList));
     items.into_iter().collect()
@@ -973,11 +974,13 @@ mod tests {
             "Likes of 2 songs",
             &Act::Menu(Menu::Likes)
         ));
-        for (is_other_mix, name) in [
-            (false, "Go back to your playlist"),
-            (true, "Go back to the mix"),
+        for (is_mix, is_other_mix, name) in [
+            (true, false, "Go back to your playlist"),
+            (false, false, "Go to your other playlist"),
+            (false, true, "Go back to the mix"),
+            (true, true, "Go to the other mix"),
         ] {
-            settings.is_other_mix = is_other_mix;
+            (settings.is_mix, settings.is_other_mix) = (is_mix, is_other_mix);
             let mut known = known(&settings, &[]);
             for menu in [Menu::Now, Menu::Playback] {
                 known.has_other = false;

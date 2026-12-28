@@ -50,8 +50,9 @@ pub struct Similar {
     folders: HashMap<String, u64>,
     /// The number of the last wish for music. A mix for an earlier one comes too late.
     pub wish: u64,
-    /// The turn of the deck for which similar songs were looked for. Once is enough.
-    pub continued: Option<u64>,
+    /// The turn of the deck, and the last song of the playlist, for which similar songs were looked
+    /// for. Once is enough.
+    continued: Option<(u64, u64)>,
     /// The turn after which the music was over. What someone changes later does not start it.
     over: Option<u64>,
     /// The turn in which someone wanted silence after it.
@@ -365,22 +366,23 @@ impl Player {
             return;
         }
         self.list.swap(&mut self.similar.other);
-        // Similar songs that are on their way belong to the other one.
-        self.similar.continued = None;
         let settings = &mut self.settings;
         std::mem::swap(&mut settings.is_mix, &mut settings.is_other_mix);
-        // The list does not have to have it.
-        let song = self.similar.plays.clone();
-        if let Some(song) = song.filter(|_| self.status.state != State::Stopped) {
+        if self.status.state == State::Stopped {
+            // This one does not start the music when the last song of the other one has failed.
+            self.similar.over = Some(self.status.turn);
+        } else if let Some(song) = self.similar.plays.clone() {
+            // The list does not have to have it.
             self.list.hold(song);
         }
         self.plan();
         self.scroll_to(0);
         self.show_current();
-        self.say(if self.settings.is_mix {
-            "The mix is there again"
-        } else {
-            "Your playlist is there again"
+        self.say(match (self.settings.is_mix, self.settings.is_other_mix) {
+            (true, false) => "The mix is there again",
+            (true, true) => "The other mix is there now",
+            (false, true) => "Your playlist is there again",
+            (false, false) => "Your other playlist is there now",
         });
     }
 
@@ -419,7 +421,8 @@ impl Player {
         let Some(last) = self.list.playing() else {
             return;
         };
-        if self.similar.continued.replace(turn) == Some(turn) {
+        let last_id = last.id;
+        if self.similar.continued.replace((turn, last_id)) == Some((turn, last_id)) {
             return;
         }
         // YouTube can have forgotten a song that does not work.
@@ -431,7 +434,7 @@ impl Player {
             let mix = mix.await;
             this.update(cx, |this, cx| {
                 match mix {
-                    Ok(songs) => this.add_similar(turn, songs),
+                    Ok(songs) => this.add_similar(turn, last_id, songs),
                     Err(error) => this.say(error),
                 }
                 cx.notify();
@@ -450,18 +453,19 @@ impl Player {
         self.settings.goes_on && !self.settings.stops_after
     }
 
-    /// Adds similar songs after the last one, which plays or played in this turn.
-    pub(super) fn add_similar(&mut self, turn: u64, mut songs: Vec<Song>) {
+    /// Adds similar songs after the last one, which plays or played in this turn. This is its ID.
+    pub(super) fn add_similar(&mut self, turn: u64, last: u64, mut songs: Vec<Song>) {
         self.follow();
         // Someone can have changed everything meanwhile.
-        let is_last = self.similar.continued == Some(turn)
-            && self.status.turn == turn
+        let is_last = self.status.turn == turn
             && self.similar.stopped != Some(turn)
-            && self.list.playing().is_some()
+            && self.list.playing().is_some_and(|entry| entry.id == last)
             && self.neighbor(true).is_none();
         if !is_last || !self.wants_more() {
             // It can be the last one again.
-            self.similar.continued.take_if(|other| *other == turn);
+            self.similar
+                .continued
+                .take_if(|other| *other == (turn, last));
             return;
         }
         let known: HashSet<_> = self.list.songs().map(|song| song.id.clone()).collect();

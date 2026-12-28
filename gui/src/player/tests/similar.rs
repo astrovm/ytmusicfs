@@ -26,10 +26,10 @@ fn turn(stage: &Stage) -> u64 {
     stage.deck.status().turn
 }
 
-/// Similar songs come, which the player has asked for in this turn.
+/// Similar songs come for the current song, which the player has asked for in this turn.
 fn similar_come(player: &mut Player, turn: u64, songs: Vec<Song>) {
-    player.similar.continued = Some(turn);
-    player.add_similar(turn, songs);
+    let last = player.list.playing().map(|entry| entry.id);
+    player.add_similar(turn, last.unwrap_or_default(), songs);
 }
 
 /// The names in the menu of the song that plays.
@@ -145,6 +145,8 @@ fn a_playlist_is_not_lost_after_a_mix(cx: &TestAppContext) {
         mix(&mut stage, songs);
         stage.perform(Act::OtherList);
         assert_eq!(now(&stage), (before.into(), (true, true)));
+        assert_eq!(stage.words(), "The other mix is there now");
+        assert!(names(&mut stage, Menu::Now).contains(&"Go to the other mix".into()));
         stage.perform(Act::OtherList);
     }
     stage.perform(Act::Stop);
@@ -167,6 +169,15 @@ fn a_playlist_is_not_lost_after_a_mix(cx: &TestAppContext) {
         stage.perform(Act::OtherList);
         assert_eq!(now(&stage), (before, (false, true)));
     }
+    // Someone can also make another playlist in the place of the mix.
+    stage.perform(Act::OtherList);
+    stage.perform(Act::Clear);
+    stage.update(|player, _, cx| player.add(tunes("b"), false, cx));
+    let other = "Go to your other playlist";
+    assert!(names(&mut stage, Menu::Now).contains(&other.into()));
+    stage.perform(Act::OtherList);
+    assert_eq!(now(&stage).1, (false, false));
+    assert_eq!(stage.words(), "Your other playlist is there now");
 }
 
 /// The song goes on, wherever it was in the playlist from before.
@@ -470,32 +481,73 @@ fn a_failure_is_counted_before_the_music_goes_on(cx: &TestAppContext) {
     assert!(mixes(&stage).is_empty());
 }
 
-/// They were for the other playlist, and someone only wanted to see this one.
-#[gpui::test]
-fn similar_songs_for_the_other_playlist_come_too_late(cx: &TestAppContext) {
+/// A playlist with a song that does not play, and a mix with two of them. The player goes on.
+fn mix_without_music(cx: &TestAppContext) -> Stage {
     let mut stage = Stage::new(&settings("a"), cx);
     stage.perform(Act::Play);
     stage.until("the failure", |player| player.failures == 1);
     stage.perform(Act::GoOn);
     set_mix(&stage, "x y");
     stage.update(|player, _, cx| drop(player.mix_of(song("x"), cx)));
-    assert_eq!(stage.list(), ">x y");
-    // The answer for the last one is on its way.
-    let wait = stage.fake.path("mix.wait");
-    std::fs::write(&wait, "").unwrap();
-    stage.fake.requests();
-    eventually("the request", || {
+    eventually("the end of the mix", || {
         stage.tick(1);
         mixes(&stage) == ["y"]
     });
+    assert_eq!(stage.list(), "x! >y!");
+    stage
+}
+
+/// Someone goes to the playlist from before the mix, and the answer comes for the mix.
+#[gpui::test]
+fn similar_songs_stay_in_their_playlist(cx: &TestAppContext) {
+    let mut stage = mix_without_music(cx);
     let turn = turn(&stage);
+    let last = stage.read(|player| player.list.playing().unwrap().id);
+    let come = |stage: &mut Stage| {
+        stage.perform(Act::OtherList);
+        stage.update(|player, _, _| player.add_similar(turn, last, tunes("tone")));
+        (stage.list(), stage.state())
+    };
+    assert_eq!(come(&mut stage), (">a!".into(), State::Stopped));
+    // Someone can be back before it comes.
+    let playing = ("x! y! >tone".into(), State::Playing);
+    assert_eq!(come(&mut stage), playing);
+}
+
+/// The song that plays is the last one of the mix, and of the playlist from before it.
+#[gpui::test]
+fn each_playlist_gets_similar_songs(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("tone"), cx);
+    stage.perform(Act::Play);
+    set_mix(&stage, "x");
+    stage.update(|player, _, cx| drop(player.mix_of(song("tone"), cx)));
+    stage.update(|player, _, _| player.list.remove(|entry| entry.song.id == "x"));
+    // This has nothing new for any of them.
+    set_mix(&stage, "tone");
+    stage.perform(Act::GoOn);
+    settle_in(&mut stage);
+    assert_eq!(mixes(&stage), ["tone", "tone"]);
+    stage.tick(3);
+    assert!(mixes(&stage).is_empty());
     stage.perform(Act::OtherList);
-    stage.update(|player, _, _| player.add_similar(turn, tunes("tone")));
+    assert_eq!(stage.list(), ">tone");
+    stage.tick(3);
+    assert_eq!(mixes(&stage), ["tone"]);
+}
+
+/// The last song has just failed, and the player knows it only now.
+#[gpui::test]
+fn another_playlist_starts_no_music(cx: &TestAppContext) {
+    let mut stage = mix_without_music(cx);
+    stage.update(|player, _, _| player.play(player.list.playing().unwrap().id));
+    eventually("the failure", || stage.deck.status().end.is_some());
+    stage.perform(Act::OtherList);
+    stage.tick(3);
+    assert!(mixes(&stage).is_empty());
     assert_eq!(
         (stage.list(), stage.state()),
         (">a!".into(), State::Stopped)
     );
-    std::fs::remove_file(wait).unwrap();
 }
 
 /// Someone stops the music while the player looks for similar songs.
@@ -826,7 +878,7 @@ fn similar_songs_get_another_chance(cx: &TestAppContext) {
         player.plan();
         player.settings.repeats = true;
         // An answer for an earlier song changes nothing.
-        player.add_similar(turn - 1, tunes("y"));
+        similar_come(player, turn - 1, tunes("y"));
         player.settings.repeats = false;
     });
     stage.tick(3);
