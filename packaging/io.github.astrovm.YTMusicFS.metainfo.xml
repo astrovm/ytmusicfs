@@ -18,14 +18,22 @@
   <url type="bugtracker">https://github.com/astrovm/ytmusicfs/issues</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.6.0" date="2026-12-28">
+      <description>
+        <p>A player that shows the video of the song.</p>
+        <ul>
+          <li>The video of a song, in time with it, in the player, in its own window or on the whole screen</li>
+          <li>MilkDrop goes on for a song without a video, and while the video is not there yet</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.5.0" date="2026-12-28">
       <description>
-        <p>A player that finds more music for you, and shows its video.</p>
+        <p>A player that finds more music for you.</p>
         <ul>
           <li>A mix of any song, and the mixes that YouTube Music makes for you</li>
           <li>Similar songs go on after the last one of the playlist, and one choice turns that off</li>
           <li>Like songs in the player, and put songs right after the current one</li>
-          <li>The video of a song, in time with it, in the player, in its own window or on the whole screen</li>
         </ul>
       </description>
     </release>

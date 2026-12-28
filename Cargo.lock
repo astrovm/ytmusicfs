@@ -7451,7 +7451,7 @@ dependencies = [
 
 [[package]]
 name = "ytmusicfs"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -7479,7 +7479,7 @@ dependencies = [
 
 [[package]]
 name = "ytmusicfs-gui"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-channel",
