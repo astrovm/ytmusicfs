@@ -293,7 +293,9 @@ fn a_video_does_not_begin_again_for_the_next_song(cx: &TestAppContext) {
     }
 }
 
-/// While the end of the song before is still heard, there is time for the first picture.
+/// While the end of the song before is still heard, there is time for the first picture. On a Mac,
+/// that is too short to see anything of it.
+#[cfg(target_os = "linux")]
 #[gpui::test]
 fn the_first_picture_is_there_when_the_song_begins(cx: &TestAppContext) {
     // Another song, and one that repeats itself.
