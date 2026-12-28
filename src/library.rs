@@ -2633,6 +2633,23 @@ mod tests {
             let known = library.peek_recent(LIKED_SONGS).unwrap();
             assert_eq!(listed(&known.unwrap()), expected);
         }
+        // After a minute, YouTube has it in its list.
+        for (seconds, is_new) in [(30., true), (60., false)] {
+            age(&setup.folder, seconds);
+            assert_eq!(library.has_new_like(), is_new);
+        }
+    }
+
+    #[test]
+    fn a_like_is_noted_for_a_day() {
+        let setup = setup();
+        let library = &setup.library;
+        library.add_liked_song(&entry("n1", "n1", "A"));
+        let liked = library.store.scan("like:")[0].1.time;
+        for (hours, notes) in [(2., 1), (24., 1), (24.1, 0)] {
+            let known = library.new_likes(liked + hours * 3600.);
+            assert_eq!((known.len(), library.store.scan("like:").len()), (0, notes));
+        }
     }
 
     /// Someone likes many songs while a mount changes the list.
@@ -2667,6 +2684,8 @@ mod tests {
         library.refresh(&liked()).unwrap();
         library.replace_track(THREE.0, &new_song("b3", "Three"));
         player.reload();
+        assert_eq!(player.likes_behind("b3"), ["b3", THREE.0]);
+        assert_eq!(player.likes_behind(TWO.0), [TWO.0]);
         let answer = fake_youtube::playlist(&[ONE, TWO, THREE], 3);
         let answers = [format!("WAIT\n{answer}"), answer];
         setup.youtube.set_ytdlp("LM", &answers);

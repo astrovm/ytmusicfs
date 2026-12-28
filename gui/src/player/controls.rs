@@ -1444,11 +1444,13 @@ mod tests {
             bars: BarStyle::Line,
             wave: WaveStyle::Dots,
             skin: Some("/some.wsz".into()),
+            goes_on: false,
             ..single()
         };
         let on = Settings {
             shuffles: true,
             repeats: true,
+            goes_on: true,
             counts_down: true,
             is_automatic: true,
             has_thin_bars: true,
@@ -1459,6 +1461,7 @@ mod tests {
         for act in [
             Act::Shuffle,
             Act::Repeat,
+            Act::GoOn,
             Act::CountDown,
             Act::Show(Pane::Equalizer),
             Act::Show(Pane::List),

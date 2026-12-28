@@ -302,6 +302,24 @@ fn settle_in(stage: &mut Stage) {
 }
 
 #[gpui::test]
+fn similar_songs_come_after_two_seconds(cx: &TestAppContext) {
+    let before = Settings {
+        goes_on: true,
+        ..settings("tone")
+    };
+    let mut stage = Stage::new(&before, cx);
+    for (seconds, wanted) in [(SETTLED - 0.01, 0), (SETTLED, 1)] {
+        stage.update(|player, _, cx| {
+            player.list.set_current(Some(1));
+            player.status.state = State::Playing;
+            player.status.seconds = seconds;
+            player.go_on(cx);
+        });
+        assert_eq!(mixes(&stage).len(), wanted, "{seconds}");
+    }
+}
+
+#[gpui::test]
 fn the_music_goes_on_with_similar_songs(cx: &TestAppContext) {
     let before = Settings {
         goes_on: true,

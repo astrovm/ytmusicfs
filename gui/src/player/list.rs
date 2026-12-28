@@ -576,12 +576,16 @@ mod tests {
             assert_eq!(left, usize::from(title == "h"), "{}", chances(&list));
             list.remove(|entry| entry.song.title == "x");
         }
-        // One that is already the current one stays where it is.
+        // One that is already the current one stays where it is, also when others were before it.
         list.shuffle(Some(1));
         let before = chances(&list);
         list.set_current(Some(1));
-        list.hold(song("a"));
-        assert_eq!(chances(&list), before);
+        for _ in 0..3 {
+            let title = list.playing().unwrap().song.title.clone();
+            list.hold(song(&title));
+            assert_eq!(chances(&list), before);
+            list.set_current(list.neighbor(true, true, false));
+        }
     }
 
     #[test]
