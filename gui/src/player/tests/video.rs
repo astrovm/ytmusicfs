@@ -303,6 +303,7 @@ fn the_first_picture_is_there_when_the_song_begins(cx: &TestAppContext) {
         let mut stage = playing(&format!("tone {next}"), cx);
         stage.perform(Act::Video);
         stage.see_video();
+        stage.find_videos();
         stage.hear(1.9);
         stage.see_video();
         let last = stage.step();
@@ -317,6 +318,10 @@ fn the_first_picture_is_there_when_the_song_begins(cx: &TestAppContext) {
             stage.hear(0.);
             reels.ask(&mut stage);
             stage.pictures(10);
+            // The clock of a test does not wait for a busy computer.
+            eventually("the part", || {
+                !stage.cx.update(|_, cx| reels.film.read(cx).is_reading())
+            });
             stage.cx.update(|_, cx| reels.film.read(cx).is_ready())
         });
         let shot = reels.shot(&mut stage);

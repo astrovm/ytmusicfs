@@ -270,8 +270,11 @@ impl Video {
         let start = clock();
         let moment = moment(&self.parts, seconds.max(0.));
         let picture = self.projector.show(moment)?;
-        if picture.is_some() || self.projector.is_late {
+        if picture.is_some() {
             self.first = picture;
+        } else if self.projector.is_late && self.first.take().is_some() {
+            // Someone went to another time, and can come back.
+            self.projector.forget();
         }
         let end = clock();
         let (took, pause) = (end - start, start - self.looked.unwrap_or(start));
@@ -663,6 +666,11 @@ pub mod tests {
         video.forget();
         wait(&mut video);
         assert_eq!(show(&mut video, 0.2), Some(14));
+        video.forget();
+        wait(&mut video);
+        // They can come back before that is here.
+        assert_eq!(show(&mut video, 2.2), None);
+        assert_eq!(show(&mut video, 0.), Some(12));
         video.forget();
         wait(&mut video);
         let mut other = None;
