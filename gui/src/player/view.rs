@@ -734,7 +734,8 @@ impl Player {
     /// The pointer has left the menu.
     pub(crate) fn point_at_nothing(&mut self, cx: &mut Context<Self>) {
         if let Some(menu) = &mut self.menu {
-            menu.row = None;
+            // GPUI still has the last place of the pointer in the menu.
+            (menu.row, menu.is_pointing) = (None, false);
         }
         cx.notify();
     }

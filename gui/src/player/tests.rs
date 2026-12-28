@@ -15,8 +15,8 @@ use fake_youtube::eventually;
 use futures::FutureExt as _;
 use gpui::{
     AccessibleAction, AnyWindowHandle, DisplayId, Entity, ExternalPaths, FileDropEvent, KeyUpEvent,
-    Keystroke, Modifiers, MouseButton, MouseDownEvent, Point, ScrollDelta, ScrollEvent,
-    TestAppContext, VisualContext as _, VisualTestContext, point, px, size,
+    Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseExitEvent, Point, ScrollDelta,
+    ScrollEvent, TestAppContext, VisualContext as _, VisualTestContext, point, px, size,
 };
 use serde_json::{Value, json};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -2059,9 +2059,17 @@ fn the_keyboard_and_the_pointer_do_not_disturb_each_other(cx: &TestAppContext) {
     to(menu, library + point(px(1.), px(0.)));
     assert_eq!(row(&stage), Some(1));
     assert_eq!(nodes(menu, "Your library…")[0]["selected"], true);
-    to(menu, point(px(-5.), px(-5.)));
+    // Linux only says that it has left, and not where it is then.
+    menu.simulate_event(MouseExitEvent {
+        position: library,
+        ..MouseExitEvent::default()
+    });
+    menu.update(|window, _| window.refresh());
+    stage.settle();
     assert_eq!(row(&stage), None);
     assert_ne!(nodes(menu, "Your library…")[0]["selected"], true);
+    to(menu, library);
+    assert_eq!(row(&stage), Some(1));
     stage.keys("escape");
 
     // The keyboard moves other items below the pointer.
