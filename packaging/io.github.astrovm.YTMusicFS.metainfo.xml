@@ -20,22 +20,21 @@
   <releases>
     <release version="0.5.0" date="2026-12-28">
       <description>
-        <p>A player that finds more music for you.</p>
+        <p>A player that finds more music for you, and shows its video.</p>
         <ul>
           <li>A mix of any song, and the mixes that YouTube Music makes for you</li>
           <li>Similar songs go on after the last one of the playlist, and one choice turns that off</li>
           <li>Like songs in the player, and put songs right after the current one</li>
+          <li>The video of a song, in time with it, in the player, in its own window or on the whole screen</li>
         </ul>
       </description>
     </release>
     <release version="0.4.0" date="2026-12-27">
       <description>
-        <p>A player where everything is easier to find, also new music.</p>
+        <p>A player where everything is easier to find.</p>
         <ul>
-          <li>Mixes from any song and those of your account, similar songs after the last one, and likes</li>
           <li>Each part of the player has its own menu, with groups, the current choices and the keys</li>
           <li>Eight sizes from 100% to 400%, and a smaller one by itself while the chosen one does not fit on the screen</li>
-          <li>The video of a song, in time with it, in the player, in its own window or on the whole screen</li>
           <li>MilkDrop is a panel in the frame of the skin, and can still have its own window or the whole screen</li>
           <li>More of Winamp: tips on buttons, stop after this song, fade out and stop, and jump to a time</li>
         </ul>
