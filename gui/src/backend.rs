@@ -425,8 +425,15 @@ pub mod tests {
             self.answer("player", include_str!("../tests/player.sh"));
         }
 
-        /// What the player was asked, without the numbers of the requests.
+        /// What the player was asked, without the numbers of the requests. It asks for the likes
+        /// some time after the music began, which most tests are not about.
         pub fn requests(&self) -> Vec<Value> {
+            let mut requests = self.all_requests();
+            requests.retain(|request| request["do"] != "likes");
+            requests
+        }
+
+        pub fn all_requests(&self) -> Vec<Value> {
             let requests = self.new_lines("requests").into_iter().map(|line| {
                 let mut request: Value = serde_json::from_str(&line).unwrap();
                 request.as_object_mut().unwrap().remove("id");

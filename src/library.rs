@@ -13,16 +13,20 @@ use serde_json::{Value, json};
 use crate::api::{Api, LibraryItem, Song, join_artists, without_topic};
 use crate::store::{MAX_AGE_SECONDS, Saved, Source, Store};
 use crate::util::{is_within, lock, system_time, unix_now};
-use crate::ytdlp::{self, Playlist, Refused, YtDlp, is_partial};
+use crate::ytdlp::{Entry, Playlist, Refused, YtDlp, is_partial};
 
 pub const PLAYLISTS: &str = "/playlists";
 pub const ALBUMS: &str = "/albums";
 pub const LIKED_SONGS: &str = "/liked_songs";
 
-const REGISTRY_KEY: &str = "playlist_registry_entries";
+pub const REGISTRY_KEY: &str = "playlist_registry_entries";
 /// The podcast playlist. Its episodes are not songs.
 const PODCASTS_ID: &str = "SE";
 const NO_REPLACEMENT_SECONDS: f64 = 24.0 * 3600.0;
+/// How long YouTube can need until its list of liked songs has a change.
+const SETTLING_SECONDS: f64 = 60.0;
+/// How long a changed like is noted. No fetch takes that long.
+const LIKE_SECONDS: f64 = 24.0 * 3600.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -127,6 +131,14 @@ pub struct DeadLike {
     pub song: Option<Song>,
 }
 
+/// A song that someone liked here a moment ago, or not anymore.
+#[derive(Serialize, Deserialize)]
+struct Like {
+    id: String,
+    /// Nothing when the like is gone.
+    track: Option<Track>,
+}
+
 /// A folder that was empty or failed to load, so that asking again right away does not
 /// send another request.
 struct Pause {
@@ -214,7 +226,7 @@ impl Library {
             fetched: Condvar::new(),
             changing: Mutex::default(),
         };
-        library.reload();
+        library.clear();
         library
     }
 
@@ -226,9 +238,8 @@ impl Library {
 
     /// Like [`Self::load_saved`], for whoever is changing something.
     fn adopt_saved(&self) -> bool {
-        let unsaved = lock(&self.state).unsaved;
         let (folders, time) = self.saved_folders();
-        if unsaved.is_some_and(|unsaved| time <= unsaved) {
+        if self.is_unsaved(time) {
             return !folders.is_empty();
         }
         if folders.iter().all(|folder| folder.kind == Kind::LikedSongs) {
@@ -236,6 +247,12 @@ impl Library {
         }
         self.set_folders(folders);
         true
+    }
+
+    /// Whether the folders here are newer than those that were saved at this time.
+    fn is_unsaved(&self, time: f64) -> bool {
+        let unsaved = lock(&self.state).unsaved;
+        unsaved.is_some_and(|unsaved| time <= unsaved)
     }
 
     /// The folders on disk, and when they were saved. Every mount fetches them again, so old ones
@@ -267,27 +284,40 @@ impl Library {
         state.changed = unix_now();
     }
 
+    /// Whether the folders on disk should be fetched again.
+    pub fn has_old_folders(&self) -> bool {
+        let saved = self.store.get_old(REGISTRY_KEY);
+        saved.is_some_and(|saved| saved.is_old())
+    }
+
     /// Fetches the lists of playlists and albums.
     pub fn refresh_folders(&self) -> Result<()> {
         let start = unix_now();
         let known = self.folders();
         let mut folders = self.fetch_folders()?;
         // YouTube sometimes sends a part of the library, so a big loss must show up twice.
-        if lost_too_many(&known, &folders) && self.fetch_folders()? != folders {
+        let is_unclear = lost_too_many(&known, &folders) && self.fetch_folders()? != folders;
+        if is_unclear {
             warn!(
                 "YouTube Music returned {} folders and {} are saved; keeping the saved ones",
                 folders.len(),
                 known.len()
             );
-            folders.clone_from(&known);
         }
         // Whoever asks for the folders again also wants the songs that failed a moment ago.
         lock(&self.state).paused.clear();
-        info!("The library has {} folders", folders.len());
         // Whoever saves songs now would save them for the wrong folder.
         let _changing = lock(&self.changing);
         // Another process can have changed them since.
-        let (saved, _) = self.saved_folders();
+        let (saved, time) = self.saved_folders();
+        if is_unclear {
+            if !saved.is_empty() && !self.is_unsaved(time) {
+                // They do not get newer, so the next one who needs them can ask again.
+                return Ok(());
+            }
+            folders = self.folders();
+        }
+        info!("The library has {} folders", folders.len());
         // Tracks are saved by path, and another folder can have had this one until now.
         let is_new = |folder: &&Folder| folder.kind != Kind::LikedSongs && !is_only(folder, &saved);
         // Someone can have saved its tracks after everything was deleted, also the folders.
@@ -333,14 +363,14 @@ impl Library {
     /// Reads the saved tracks of a folder if they were fetched since then, and remembers them.
     fn read(&self, path: &str, since: f64) -> Option<Arc<Listing>> {
         let version = lock(&self.state).version;
-        let (tracks, time, source) = self.saved(path)?;
-        let fetched = fetch_time(source.as_ref());
+        let (tracks, saved) = self.saved(path)?;
+        let fetched = fetch_time(&saved);
         if fetched < since {
             return None;
         }
         // Another process can have found a replacement while this one saved the list.
         let tracks = self.with_replacements(tracks);
-        let listing = Arc::new(Listing::new(tracks, time, fetched));
+        let listing = Arc::new(Listing::new(tracks, saved.time, fetched));
         let mut state = lock(&self.state);
         if state.version == version {
             state.listings.insert(path.to_owned(), Arc::clone(&listing));
@@ -348,8 +378,8 @@ impl Library {
         Some(listing)
     }
 
-    /// The saved tracks of a folder, when that was, and where they come from.
-    fn saved(&self, path: &str) -> Option<(Vec<Track>, f64, Option<Source>)> {
+    /// The saved tracks of a folder, and what they were read from.
+    fn saved(&self, path: &str) -> Option<(Vec<Track>, Saved)> {
         let key = tracks_key(path);
         let mut saved = self.store.get(&key)?;
         let folder = self.folder(path);
@@ -367,8 +397,8 @@ impl Library {
             // It is gone if another folder got this path just before that.
             saved = self.store.get(&key).filter(|now| *now == saved)?;
         }
-        let tracks: Vec<Track> = values(Some(saved.value));
-        (!tracks.is_empty()).then_some((tracks, saved.time, saved.source))
+        let tracks: Vec<Track> = values(Some(saved.value.clone()));
+        (!tracks.is_empty()).then_some((tracks, saved))
     }
 
     fn remember(&self, path: &str, listing: &Arc<Listing>) {
@@ -455,8 +485,9 @@ impl Library {
     /// answer.
     fn fetch(&self, folder: &Folder) -> Result<(Arc<Listing>, HashSet<String>)> {
         self.load_saved();
+        let asked = unix_now();
         let mut folder = self.folder(&folder.path).unwrap_or_else(|| folder.clone());
-        loop {
+        let (listing, mut ids) = loop {
             info!("Fetching {}", folder.path);
             let playlist = match folder.kind {
                 Kind::Album => self.api.album(&folder.id),
@@ -467,9 +498,22 @@ impl Library {
             self.adopt_saved();
             match self.folder(&folder.path) {
                 Some(now) if now.id != folder.id => folder = now,
-                _ => return self.take(&folder, playlist),
+                _ => break self.take(&folder, playlist)?,
             }
+        };
+        if folder.kind != Kind::LikedSongs {
+            return Ok((listing, ids));
         }
+        // The answer can be from before these.
+        for like in self.new_likes(asked - SETTLING_SECONDS) {
+            if like.track.is_some() {
+                ids.insert(like.id.clone());
+            } else {
+                ids.remove(&like.id);
+            }
+            self.change_like(like);
+        }
+        Ok((self.peek(&folder.path).unwrap_or(listing), ids))
     }
 
     /// Saves what YouTube answered.
@@ -597,8 +641,16 @@ impl Library {
         listing
     }
 
-    /// Forgets what was read from the database, after another process changed it.
+    /// Forgets what was read from the database, after another process changed it. When it has the
+    /// library of another browser now, this process only has what it remembers.
     pub fn reload(&self) {
+        if self.store.is_mine() {
+            self.clear();
+        }
+    }
+
+    /// Forgets what was read from the database.
+    pub fn clear(&self) {
         let _changing = lock(&self.changing);
         let unavailable = self.saved_marks::<Unavailable>("unavailable:").into_iter();
         let replaced = self.saved_marks::<Replaced>("replaced:").into_iter();
@@ -787,48 +839,109 @@ impl Library {
         let mut paths: HashSet<_> = folders.collect();
         paths.insert(LIKED_SONGS.into());
         for path in paths {
-            self.update_tracks(&path, |_| true);
+            self.update_tracks(&path, |_| ());
         }
     }
 
-    /// Removes a dead track from the liked songs, and the song that plays instead.
+    /// Puts a song that the account likes from now on into the list, as YouTube does.
+    pub fn add_liked_song(&self, song: &Entry) {
+        self.note_like(&song.id, Some(track(song)));
+    }
+
+    /// The likes of an account that make the library list this song: the one of the song, and
+    /// those of dead tracks that it plays instead of.
+    pub fn likes_behind(&self, id: &str) -> Vec<String> {
+        let mut replaced = self.replaced();
+        replaced.retain(|track| track.liked && track.song.id == id);
+        let mut likes: Vec<_> = replaced.into_iter().map(|track| track.id).collect();
+        likes.sort();
+        likes.insert(0, id.to_owned());
+        likes
+    }
+
+    /// Removes a track from the liked songs, and the song that plays instead.
     pub fn remove_liked_song(&self, id: &str) {
-        let song = self.replacement(id).map(|song| song.id);
-        self.update_tracks(LIKED_SONGS, |track| {
-            track.id != id && Some(&track.id) != song.as_ref()
-        });
-        self.remove_like(id);
+        self.note_like(id, None);
     }
 
-    /// Puts replacements into a list that is known, and leaves out what nobody wants to keep.
-    fn update_tracks(&self, path: &str, keep: impl Fn(&Track) -> bool) {
-        let _changing = lock(&self.changing);
-        let Some(mut known) = self.peek(path) else {
-            return;
+    /// Changes a like in the list, and lets whoever is fetching that know. It can be a mount.
+    fn note_like(&self, id: &str, track: Option<Track>) {
+        let like = Like {
+            id: id.to_owned(),
+            track,
         };
-        // Without a saved list, someone has just deleted it because it is old, or saved the one
-        // of another folder.
-        let mut saved = None;
-        // Another process can have changed the list, or saved a newer one.
-        if let Some((tracks, time, source)) = self.saved(path) {
-            let fetched = fetch_time(source.as_ref());
-            if fetched >= known.fetched {
-                known = Arc::new(Listing::new(tracks, time, fetched));
+        self.store.set(&like_key(id), &like);
+        self.change_like(like);
+    }
+
+    fn change_like(&self, Like { id, track }: Like) {
+        let Some(track) = track else {
+            let song = self.replacement(&id).map(|song| song.id);
+            self.update_tracks(LIKED_SONGS, |tracks| {
+                tracks.retain(|track| track.id != id && Some(&track.id) != song.as_ref());
+            });
+            return self.remove_like(&id);
+        };
+        self.update_tracks(LIKED_SONGS, |tracks| {
+            if tracks.iter().all(|known| known.id != id) {
+                tracks.insert(0, track.clone());
             }
-            saved = Some(source);
+        });
+    }
+
+    /// Whether someone has liked a song a moment ago.
+    pub fn has_new_like(&self) -> bool {
+        let likes = self.new_likes(unix_now() - SETTLING_SECONDS);
+        likes.iter().any(|like| like.track.is_some())
+    }
+
+    /// The likes that were changed here since then, in this order. Forgets very old ones.
+    fn new_likes(&self, since: f64) -> Vec<Like> {
+        let mut likes = self.store.scan("like:");
+        likes.sort_by(|one, other| one.1.time.total_cmp(&other.1.time));
+        let old = likes
+            .iter()
+            .filter(|(_, saved)| saved.time < since - LIKE_SECONDS);
+        for (id, _) in old {
+            self.store
+                .delete(&like_key(id.as_deref().unwrap_or_default()));
         }
-        let mut tracks = self.with_replacements(known.tracks.clone());
-        tracks.retain(keep);
-        if tracks != known.tracks {
-            known = Arc::new(Listing::new(tracks, unix_now(), known.fetched));
-            if let Some(source) = saved {
-                let fetched = known.fetched;
-                let source = source.map(|source| Source { fetched, ..source });
-                let key = tracks_key(path);
-                self.store.update(&key, &known.tracks, source);
+        likes.retain(|(_, saved)| saved.time >= since);
+        let likes = likes.into_iter().map(|(_, saved)| saved.value);
+        values(Some(likes.collect()))
+    }
+
+    /// Puts replacements into a list that is known, and changes it.
+    fn update_tracks(&self, path: &str, change: impl Fn(&mut Vec<Track>)) {
+        let _changing = lock(&self.changing);
+        // Also when it was empty a moment ago.
+        while let Some(Ok(mut known)) = self.peek_recent(path) {
+            // Another process can have changed the list, or saved a newer one. Without a saved
+            // list, someone has just deleted it because it is old, or saved the one of another
+            // folder.
+            let saved = self.saved(path).map(|(tracks, saved)| {
+                let fetched = fetch_time(&saved);
+                if fetched >= known.fetched {
+                    known = Arc::new(Listing::new(tracks, saved.time, fetched));
+                }
+                saved
+            });
+            let mut tracks = self.with_replacements(known.tracks.clone());
+            change(&mut tracks);
+            if tracks != known.tracks {
+                known = Arc::new(Listing::new(tracks, unix_now(), known.fetched));
+                if let Some(saved) = saved {
+                    let (key, fetched) = (tracks_key(path), known.fetched);
+                    let source = saved.source.clone();
+                    let source = source.map(|source| Source { fetched, ..source });
+                    if self.store.update(&key, &saved, &known.tracks, source) {
+                        // Another process was faster, and that change has to stay too.
+                        continue;
+                    }
+                }
             }
+            return self.remember(path, &known);
         }
-        self.remember(path, &known);
     }
 }
 
@@ -848,12 +961,17 @@ fn tracks_key(path: &str) -> String {
 }
 
 /// When YouTube sent a saved list. Nobody knows that about the lists of earlier versions.
-fn fetch_time(source: Option<&Source>) -> f64 {
+fn fetch_time(saved: &Saved) -> f64 {
+    let source = saved.source.as_ref();
     source.map_or(0., |source| source.fetched)
 }
 
 fn unavailable_key(id: &str) -> String {
     format!("unavailable:{id}")
+}
+
+fn like_key(id: &str) -> String {
+    format!("like:{id}")
 }
 
 fn no_replacement_key(id: &str) -> String {
@@ -890,7 +1008,7 @@ fn merge(fetched: &Playlist, known: &[Track]) -> Option<Vec<Track>> {
     Some(tracks)
 }
 
-fn track(entry: &ytdlp::Entry) -> Track {
+fn track(entry: &Entry) -> Track {
     let named = |name: &Option<String>| name.clone().filter(|name| !name.is_empty());
     let title = named(&entry.title).unwrap_or_else(|| "Unknown Title".into());
     let artist = named(&entry.artist).unwrap_or_else(|| "Unknown Artist".into());
@@ -1109,8 +1227,8 @@ mod tests {
         let two = library.folder("/playlists/Two").unwrap();
         library.refresh(&two).unwrap();
         let ages = ["/playlists/Mix", "/playlists/Two"].map(|path| {
-            let (_, _, source) = library.saved(path).unwrap();
-            ((unix_now() - fetch_time(source.as_ref())) / DAY).round()
+            let (_, saved) = library.saved(path).unwrap();
+            ((unix_now() - fetch_time(&saved)) / DAY).round()
         });
         assert_eq!(ages, [1., 0.]);
     }
@@ -1490,6 +1608,17 @@ mod tests {
         library.store.set(&tracks_key(MIX), &tracks);
         library.refresh_folders().unwrap();
         assert_eq!(library.peek(MIX).unwrap().tracks[0].id, "a");
+        // It did not save from which browser they are either.
+        library.store.use_browser("brave");
+        assert!(!library.store.take());
+        library.reload();
+        assert!(library.load_saved());
+        library.refresh_folders().unwrap();
+        // YouTube has forgotten this name.
+        let gone = [("a", "[Deleted video]", "", 0)];
+        setup.youtube.set_playlist("PL1", &gone);
+        let listing = library.refresh(&mix()).unwrap();
+        assert_eq!(names(&listing), ["B - A.m4a"]);
     }
 
     #[test]
@@ -1672,8 +1801,8 @@ mod tests {
         folders.map(|folder| folder.path).collect()
     }
 
-    fn entry(id: &str, title: &str, artist: &str) -> ytdlp::Entry {
-        ytdlp::Entry {
+    fn entry(id: &str, title: &str, artist: &str) -> Entry {
+        Entry {
             id: id.into(),
             title: Some(title.into()),
             artist: Some(artist.into()),
@@ -1767,8 +1896,52 @@ mod tests {
             )
         };
         assert_eq!(refresh(vec![page(3), page(5)]), (5, 2));
+        // Nobody can say whether these are right, so they do not get newer.
+        let library = &setup.library;
+        age(&setup.folder, 31. * DAY);
+        assert_eq!(refresh(vec![page(3), page(5)]), (5, 2));
+        assert!(library.has_old_folders());
         assert_eq!(refresh(vec![page(4)]), (4, 1));
+        assert!(!library.has_old_folders());
+        // Another command has deleted them meanwhile.
+        library.store.clear();
+        assert_eq!(refresh(vec![page(1), page(4)]), (4, 2));
+        assert_eq!(library.saved_folders().0.len(), 5);
         assert_eq!(refresh(vec![page(2), page(2)]), (2, 2));
+        // The next clear answer did not fit on the disk, and now there is space.
+        let database = break_database(&setup, "INSERT ON cache_entries");
+        assert_eq!(refresh(vec![page(5)]), (5, 1));
+        assert_eq!(library.saved_folders().0.len(), 3);
+        repair_database(&database);
+        assert_eq!(refresh(vec![page(1), page(4)]), (5, 2));
+        assert_eq!(library.saved_folders().0.len(), 6);
+        // The next one did not fit either, and then another process has saved a newer one.
+        let database = break_database(&setup, "INSERT ON cache_entries");
+        assert_eq!(refresh(vec![page(4)]), (4, 1));
+        repair_database(&database);
+        let other = open(youtube, &setup.folder, PAUSE);
+        youtube.set_answers("FEmusic_liked_playlists", vec![page(6)]);
+        other.refresh_folders().unwrap();
+        assert_eq!(refresh(vec![page(1), page(5)]), (4, 2));
+        assert_eq!(library.saved_folders().0.len(), 7);
+
+        // Another part of this process can find newer ones meanwhile, that do not fit either.
+        let newer = [liked(), folder(Kind::Playlist, "P9", "/playlists/9")];
+        std::thread::scope(|scope| {
+            let changing = lock(&library.changing);
+            let asked = youtube.requests("FEmusic_liked_albums").len();
+            youtube.set_answers("FEmusic_liked_playlists", vec![page(1), page(2)]);
+            let refresh = scope.spawn(|| library.refresh_folders().unwrap());
+            eventually("two answers", || {
+                youtube.requests("FEmusic_liked_albums").len() == asked + 2
+            });
+            library.set_folders(newer.to_vec());
+            lock(&library.state).unsaved = Some(unix_now());
+            drop(changing);
+            refresh.join().unwrap();
+        });
+        assert_eq!(library.folders(), newer);
+        assert_eq!(library.saved_folders().0, newer);
     }
 
     #[test]
@@ -2417,6 +2590,147 @@ mod tests {
         assert!(library.peek("/liked_songs").is_none());
     }
 
+    fn listed(listing: &Listing) -> Vec<String> {
+        let ids = listing.tracks.iter().map(|track| track.id.clone());
+        ids.collect()
+    }
+
+    /// The cache can have them in another order.
+    #[test]
+    fn the_newest_like_is_the_first_one() {
+        let setup = setup();
+        let library = &setup.library;
+        setup.youtube.set_playlist("LM", &[ONE]);
+        library.refresh(&liked()).unwrap();
+        for id in ["n1", "n2"] {
+            library.add_liked_song(&entry(id, id, "A"));
+        }
+        let key = like_key("n1");
+        let first = library.store.get(&key).unwrap();
+        // This keeps its place in the cache.
+        library.store.update(&key, &first, &first.value, None);
+        let listing = library.refresh(&liked()).unwrap();
+        assert_eq!(listed(&listing), ["n1", "n2", ONE.0]);
+    }
+
+    /// YouTube can say for a moment that there are none.
+    #[test]
+    fn the_first_like_shows_up() {
+        let setup = setup();
+        let library = &setup.library;
+        setup.youtube.set_playlist("LM", &[]);
+        assert_eq!(listed(&library.refresh(&liked()).unwrap()), [""; 0]);
+        let player = open(&setup.youtube, &setup.folder, PAUSE);
+        for (is_liked, expected) in [(true, vec!["n1"]), (false, vec![]), (true, vec!["n1"])] {
+            if is_liked {
+                player.add_liked_song(&entry("n1", "n1", "A"));
+            } else {
+                player.remove_liked_song("n1");
+            }
+            library.reload();
+            assert_eq!(library.has_new_like(), is_liked);
+            assert_eq!(listed(&library.refresh(&liked()).unwrap()), expected);
+            let known = library.peek_recent(LIKED_SONGS).unwrap();
+            assert_eq!(listed(&known.unwrap()), expected);
+        }
+        // After a minute, YouTube has it in its list.
+        for (seconds, is_new) in [(30., true), (60., false)] {
+            age(&setup.folder, seconds);
+            assert_eq!(library.has_new_like(), is_new);
+        }
+    }
+
+    #[test]
+    fn a_like_is_noted_for_a_day() {
+        let setup = setup();
+        let library = &setup.library;
+        library.add_liked_song(&entry("n1", "n1", "A"));
+        let liked = library.store.scan("like:")[0].1.time;
+        for (hours, notes) in [(2., 1), (24., 1), (24.1, 0)] {
+            let known = library.new_likes(liked + hours * 3600.);
+            assert_eq!((known.len(), library.store.scan("like:").len()), (0, notes));
+        }
+    }
+
+    /// Someone likes many songs while a mount changes the list.
+    #[test]
+    fn many_can_change_the_likes_at_once() {
+        let setup = setup();
+        setup.youtube.set_playlist("LM", &[ONE]);
+        setup.library.refresh(&liked()).unwrap();
+        let other = open(&setup.youtube, &setup.folder, PAUSE);
+        std::thread::scope(|scope| {
+            for (library, name) in [(&setup.library, "x"), (&other, "y")] {
+                scope.spawn(move || {
+                    for number in 0..50 {
+                        let id = format!("{name}{number}");
+                        library.add_liked_song(&entry(&id, &id, "A"));
+                    }
+                });
+            }
+        });
+        setup.library.reload();
+        let listing = setup.library.peek(LIKED_SONGS).unwrap();
+        assert_eq!(listing.tracks.len(), 101);
+    }
+
+    /// The answer of YouTube can be from before that. With thousands of songs it takes a while.
+    #[test]
+    fn a_like_during_a_fetch_is_kept() {
+        let setup = setup();
+        let library = &setup.library;
+        let player = open(&setup.youtube, &setup.folder, PAUSE);
+        setup.youtube.set_playlist("LM", &[ONE, TWO, THREE]);
+        library.refresh(&liked()).unwrap();
+        library.replace_track(THREE.0, &new_song("b3", "Three"));
+        player.reload();
+        assert_eq!(player.likes_behind("b3"), ["b3", THREE.0]);
+        assert_eq!(player.likes_behind(TWO.0), [TWO.0]);
+        let answer = fake_youtube::playlist(&[ONE, TWO, THREE], 3);
+        let answers = [format!("WAIT\n{answer}"), answer];
+        setup.youtube.set_ytdlp("LM", &answers);
+        std::thread::scope(|scope| {
+            let fetch = scope.spawn(|| library.current_likes().unwrap());
+            eventually("the question", || setup.youtube.calls_about("LM") == 2);
+            for id in ["n1", "n2", "n3"] {
+                player.add_liked_song(&entry(id, id, "A"));
+            }
+            for id in ["n1", "n2", ONE.0, THREE.0] {
+                player.remove_liked_song(id);
+            }
+            // Someone changes their mind, and then this is the newest one.
+            player.add_liked_song(&entry("n1", "n1", "A"));
+            setup.youtube.go_on();
+            let mut ids: Vec<_> = fetch.join().unwrap().into_iter().collect();
+            ids.sort();
+            assert_eq!(ids, [TWO.0, "n1", "n3"]);
+        });
+        let ids = |library: &Library| listed(&library.peek(LIKED_SONGS).unwrap());
+        for library in [library, &player] {
+            assert_eq!(ids(library), ["n1", "n3", TWO.0]);
+            library.reload();
+            assert_eq!(ids(library), ["n1", "n3", TWO.0]);
+            assert_eq!(dead_likes(library), []);
+        }
+        // YouTube needs a moment for its list. This is about no other playlist.
+        age(&setup.folder, 30.);
+        let listing = library.refresh(&liked()).unwrap();
+        assert_eq!(listed(&listing), ids(library));
+        assert_eq!(ids(library), ["n1", "n3", TWO.0]);
+        setup.youtube.set_playlist("PL1", &[ONE]);
+        assert!(library.fetch(&mix()).unwrap().1.contains(ONE.0));
+        // After some time, YouTube knows better.
+        let notes = || library.store.scan("like:").len();
+        assert_eq!(notes(), 5);
+        age(&setup.folder, 120.);
+        library.refresh(&liked()).unwrap();
+        assert_eq!(ids(library), [ONE.0, TWO.0, "b3"]);
+        assert_eq!(notes(), 5);
+        age(&setup.folder, 2. * DAY);
+        library.refresh(&liked()).unwrap();
+        assert_eq!(notes(), 0);
+    }
+
     #[test]
     fn a_track_is_found_by_id_and_then_by_name() {
         let setup = setup();
@@ -2447,7 +2761,7 @@ mod tests {
         setup.youtube.set_playlist("LM", &[]);
         setup.library.listing(&liked()).unwrap();
         let other = open(&setup.youtube, &setup.folder, PAUSE);
-        other.update_tracks("/playlists/Mix", |track| track.id == ONE.0);
+        other.update_tracks("/playlists/Mix", |tracks| tracks.truncate(1));
         other.mark_unavailable("a", "/liked_songs/A.m4a", "gone");
         assert_eq!(
             setup.library.peek("/playlists/Mix").unwrap().tracks.len(),
@@ -2507,7 +2821,7 @@ mod tests {
 
     #[test]
     fn unknown_names_have_a_text() {
-        let unknown = ytdlp::Entry {
+        let unknown = Entry {
             id: "a".into(),
             title: Some(String::new()),
             artist: None,

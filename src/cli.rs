@@ -847,10 +847,13 @@ fn likely_browser(host: &Host, config: &Config) -> Result<String> {
 }
 
 fn play(host: &Host, config: &Config, terminal: &mut Terminal) -> Result<u8> {
-    let core = host.core(config, &likely_browser(host, config)?)?;
+    let browser = likely_browser(host, config)?;
+    let core = host.core(config, &browser)?;
     let _signals = SignalWatch::start(&core)?;
     core.update_tools();
-    player::serve(&core, terminal.input, terminal.output);
+    // Nobody has to choose the one that is used without a choice.
+    let is_current = || saved_browser(config).map_or(true, |saved| saved == browser);
+    player::serve(&core, &is_current, terminal.input, terminal.output);
     Ok(0)
 }
 
@@ -858,20 +861,20 @@ fn repair(host: &Host, config: &Config, terminal: &mut Terminal) -> Result<u8> {
     let core = host.core(config, &saved_browser(config)?)?;
     let result = SignalWatch::start(&core)
         .map_err(Into::into)
-        .and_then(|_signals| repair_with(&core, config, terminal));
+        .and_then(|_signals| repair_with(&core, terminal));
     core.stop();
     result
 }
 
-fn repair_with(core: &Core, config: &Config, terminal: &mut Terminal) -> Result<u8> {
+fn repair_with(core: &Core, terminal: &mut Terminal) -> Result<u8> {
+    core.check_browser()?;
     core.library.load_saved();
     // A mount can have changed the lists meanwhile, and must notice each change of ours.
     let current = || {
         core.library.reload();
         &core.repairer
     };
-    let trigger = config.cache_dir.join(Trigger::Repair.file_name());
-    let changed = || config::write_atomically(&trigger, b"");
+    let changed = || core.tell_mount();
     let mut plan = Plan::default();
     if !core.library.dead_likes().is_empty() {
         // Someone can have changed the likes since they were fetched.
@@ -1307,6 +1310,38 @@ mod tests {
         assert_eq!(code, Ok(0));
         let answer: Value = serde_json::from_str(&output).unwrap();
         assert_eq!(answer, json!({"id": 7, "error": "This song is not open"}));
+    }
+
+    /// Someone can choose another browser while the player runs.
+    #[test]
+    fn the_player_only_works_for_the_browser_that_is_chosen() {
+        let computer = Computer::new();
+        computer.write(".config/BraveSoftware/Brave-Browser/Local State", "{}");
+        let (input, mut requests) = io::pipe().unwrap();
+        let (answers, mut output) = io::pipe().unwrap();
+        let (host, config) = (computer.host.clone(), computer.config());
+        let player = std::thread::spawn(move || {
+            let mut terminal = Terminal {
+                input: &mut io::BufReader::new(input),
+                output: &mut output,
+                errors: &mut io::sink(),
+            };
+            play(&host, &config, &mut terminal)
+        });
+        let mut answers = io::BufReader::new(answers).lines();
+        let mut ask = || {
+            writeln!(requests, r#"{{"id": 1, "do": "browser"}}"#).unwrap();
+            let answer = answers.next().unwrap().unwrap();
+            serde_json::from_str::<Value>(&answer).unwrap()
+        };
+        assert_eq!(ask()["ok"], "brave");
+        // That is the one that is used without a choice.
+        computer.print("config set browser brave");
+        assert_eq!(ask()["ok"], "brave");
+        computer.print("config set browser firefox");
+        assert_eq!(ask()["error"], player::CHANGED);
+        drop(requests);
+        assert_eq!(player.join().unwrap().unwrap(), 0);
     }
 
     #[test]

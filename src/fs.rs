@@ -12,8 +12,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::api::Api;
-use crate::audio::AudioCache;
+use crate::audio::{AudioCache, note_cut_off};
 use crate::browsers::Guard;
+use crate::config::write_atomically;
 use crate::library::{
     ALBUMS, Folder, Kind, LIKED_SONGS, Library, Listing, PLAYLISTS, Track, parent_and_name,
 };
@@ -212,6 +213,7 @@ impl Core {
         let database = folder.join("cache.db");
         let store = Store::open(&database)
             .with_context(|| format!("Failed to open {}", database.display()))?;
+        store.use_browser(&settings.browser);
         let store = Arc::new(store);
         let cleared = Mutex::new(store.cleared());
         let tasks = Arc::new(Tasks::default());
@@ -288,6 +290,10 @@ impl Core {
             info!("Loaded {} saved folders", self.library.folders().len());
             return Ok(true);
         }
+        if self.store.is_mine() {
+            // From now on, everyone knows whose it is.
+            self.store.take();
+        }
         info!("Fetching your library for the first time");
         self.library.refresh_folders()?;
         Ok(false)
@@ -295,7 +301,11 @@ impl Core {
 
     /// Starts the background work of a mount.
     pub fn start(self: &Arc<Self>, refresh_folders: bool) {
-        self.spawn_refresh(refresh_folders);
+        // Not earlier: one that fails must not delete the library of the browser from before.
+        let is_unsaved = self.check_browser();
+        let is_unsaved = is_unsaved.inspect_err(|error| warn!("{error:#}"));
+        let is_unsaved = is_unsaved.unwrap_or_default();
+        self.spawn_refresh(refresh_folders || is_unsaved);
         let core = Arc::clone(self);
         self.tasks.spawn(Pool::Service, move || {
             while core.tasks.sleep(core.timing().trigger_poll) {
@@ -680,6 +690,41 @@ impl Core {
         is_asked(Trigger::Clear) || is_asked(Trigger::Refresh)
     }
 
+    /// Lets a mount read the database again, because this process changed it.
+    pub fn tell_mount(&self) -> std::io::Result<()> {
+        let trigger = self.settings.cache_dir.join(Trigger::Repair.file_name());
+        write_atomically(&trigger, b"")
+    }
+
+    /// Whether this process can use what is saved. See [`Self::check_browser`].
+    pub fn has_library(&self) -> bool {
+        self.store.is_mine()
+    }
+
+    /// Forgets the library if it comes from another browser than the last time. Returns whether
+    /// it did. A browser without a login does not get that far.
+    pub fn check_browser(&self) -> Result<bool> {
+        if !self.has_library() {
+            self.ytdlp.session()?;
+            // Later, nobody knows how large the songs on the disk should be.
+            let folder = &self.settings.cache_dir;
+            let store = Store::open(&folder.join("cache.db"))?;
+            note_cut_off(folder, &Arc::new(store));
+        }
+        let has_changed = self.store.take();
+        if has_changed {
+            let browser = &self.settings.browser;
+            info!("Forgot the library of another browser. This one is from {browser}");
+            self.notice_clear();
+        }
+        Ok(has_changed)
+    }
+
+    /// The browser with the account.
+    pub fn browser(&self) -> &str {
+        &self.settings.browser
+    }
+
     /// Forgets the library when a mount has deleted what was saved.
     pub fn notice_clear(&self) {
         let cleared = self.store.cleared();
@@ -698,11 +743,16 @@ impl Core {
             std::fs::remove_file(self.settings.cache_dir.join(trigger.file_name())).is_ok()
         };
         if !self.will_be_cleared() {
-            if asked(Trigger::Repair) {
-                info!("Applying repairs");
-                self.library.reload();
+            if !asked(Trigger::Repair) {
+                return false;
             }
-            return false;
+            info!("Applying repairs");
+            let has_likes = || self.library.peek(LIKED_SONGS).is_some();
+            let had_likes = has_likes();
+            self.library.reload();
+            // Another browser can have had the library meanwhile, and this like can be the first
+            // one. Only a refresh fetches them, and their folder would stay empty.
+            return !has_likes() && (had_likes || self.library.has_new_like());
         }
         // Whoever does not see the files anymore must not find anything.
         self.store.clear();
@@ -714,7 +764,7 @@ impl Core {
             self.store.mark_cleared();
         }
         self.audio.reload();
-        self.library.reload();
+        self.library.clear();
         info!(
             "Cleared the cache{}",
             if clear { "" } else { ", except audio" }
@@ -938,7 +988,7 @@ pub mod tests {
     use super::*;
     use crate::library::LIKED_SONGS;
     use crate::logging::tests::logged;
-    use crate::store::tests::{DAY, age};
+    use crate::store::tests::{DAY, age, forget_browser};
     use crate::tools;
     use fake_youtube::{Answer, YouTube, audio, eventually, search};
     use std::sync::mpsc::channel;
@@ -984,9 +1034,13 @@ pub mod tests {
     }
 
     fn open(youtube: &YouTube, folder: &TempDir, timing: Timing) -> Arc<Core> {
+        open_with("brave", youtube, folder, timing)
+    }
+
+    fn open_with(browser: &str, youtube: &YouTube, folder: &TempDir, timing: Timing) -> Arc<Core> {
         Core::new(Settings {
             cache_dir: folder.path().to_owned(),
-            browser: "brave".into(),
+            browser: browser.into(),
             guard: None,
             origin: youtube.origin.clone(),
             ytdlp: youtube.ytdlp(),
@@ -1058,6 +1112,12 @@ pub mod tests {
             std::fs::remove_dir_all(self.folder.path().join("audio")).unwrap();
         }
 
+        /// Starts again with the login of another browser.
+        pub fn restart_with(&mut self, browser: &str) {
+            self.core.stop();
+            self.core = open_with(browser, &self.youtube, &self.folder, quick());
+        }
+
         /// Starts again some time later, with what is on disk.
         pub fn restart_after(&mut self, seconds: f64) {
             self.core.stop();
@@ -1071,6 +1131,11 @@ pub mod tests {
         pub fn act(&self) {
             assert!(self.apply_triggers());
             self.stop();
+        }
+
+        /// Does what is left after another command changed the database.
+        pub fn read_again(&self) {
+            assert!(!self.apply_triggers());
         }
 
         pub fn closed_songs(&self) -> usize {
@@ -1739,6 +1804,165 @@ pub mod tests {
         window.notice_clear();
         assert_eq!(count().count(), 0);
         window.stop();
+    }
+
+    /// A player can use another browser than a mount that runs.
+    #[test]
+    fn a_mount_keeps_what_it_knows_when_the_library_is_that_of_another_browser() {
+        let setup = setup(quick());
+        let mount = &setup.core;
+        assert!(!mount.check_browser().unwrap());
+        mount.library.refresh(&Folder::liked_songs()).unwrap();
+        mount.library.mark_unavailable("a3", "/x", "gone");
+        let known = || {
+            let dead = mount.library.unavailable("a3").is_some();
+            (names(mount, "/liked_songs"), dead)
+        };
+        assert_eq!(known(), (vec!["Artist - One.m4a".to_owned()], true));
+        let player = open_with("firefox", &setup.youtube, &setup.folder, quick());
+        assert!(player.check_browser().unwrap());
+        player.tell_mount().unwrap();
+        mount.read_again();
+        assert_eq!(known(), (vec!["Artist - One.m4a".to_owned()], true));
+        // Someone who wants new songs gets them.
+        setup.trigger(Trigger::Refresh);
+        assert!(mount.apply_triggers());
+        assert_eq!(known(), (vec![], false));
+        player.stop();
+    }
+
+    /// Someone chooses another browser and then the one from before.
+    #[test]
+    fn a_mount_fetches_what_is_not_saved_anymore() {
+        let setup = setup(quick());
+        let mount = &setup.core;
+        mount.check_browser().unwrap();
+        mount.library.refresh(&Folder::liked_songs()).unwrap();
+        let players = ["firefox", "brave"].map(|browser| {
+            let player = open_with(browser, &setup.youtube, &setup.folder, quick());
+            assert!(player.check_browser().unwrap());
+            player
+        });
+        players[1].tell_mount().unwrap();
+        assert!(mount.apply_triggers());
+        assert_eq!(names(mount, "/liked_songs"), Vec::<String>::new());
+        // It is a new library, and nobody has to fetch it twice.
+        players[1].tell_mount().unwrap();
+        mount.read_again();
+        players.iter().for_each(|player| player.stop());
+    }
+
+    /// Someone can have changed it on another device since.
+    #[test]
+    fn a_saved_library_is_fetched_again_after_the_start() {
+        let setup = setup(quick());
+        let mount = &setup.core;
+        mount.check_browser().unwrap();
+        mount.library.refresh_folders().unwrap();
+        setup.youtube.set_library(&[("PL9", "Other")], &[]);
+        assert!(!mount.check_browser().unwrap());
+        mount.start(true);
+        eventually("the other folders", || {
+            names(mount, "/playlists") == ["Other"]
+        });
+        mount.stop();
+    }
+
+    /// A player is the first one that sees it.
+    #[test]
+    fn the_library_of_an_earlier_version_needs_no_network() {
+        let setup = setup(quick());
+        forget_browser(&setup.folder);
+        setup.core.check_browser().unwrap();
+        let playlists = "FEmusic_liked_playlists";
+        setup.youtube.set_answers(playlists, vec![Answer::Nothing]);
+        let mount = setup.mount();
+        assert!(mount.load().unwrap());
+        assert_eq!(names(&mount, "/playlists"), ["Mix"]);
+    }
+
+    fn new_like() -> crate::ytdlp::Entry {
+        crate::ytdlp::Entry {
+            id: "n1".into(),
+            title: Some("New".into()),
+            artist: Some("Artist".into()),
+            duration: None,
+        }
+    }
+
+    /// Until then, the account has none.
+    #[test]
+    fn the_first_like_shows_up_in_its_folder() {
+        let setup = setup(quick());
+        let mount = &setup.core;
+        setup.youtube.set_playlist("LM", &[]);
+        mount.start(false);
+        eventually("the refresh", || {
+            status(mount)["refresh"]["last_finished"].is_u64()
+        });
+        assert_eq!(names(mount, LIKED_SONGS), [""; 0]);
+        let player = setup.mount();
+        player.library.add_liked_song(&new_like());
+        player.tell_mount().unwrap();
+        eventually("the like", || {
+            names(mount, LIKED_SONGS) == ["Artist - New.m4a"]
+        });
+        mount.stop();
+    }
+
+    /// YouTube needs a moment for its list.
+    #[test]
+    fn a_new_like_outlives_a_clear() {
+        for trigger in [Trigger::Refresh, Trigger::Clear] {
+            let setup = setup(quick());
+            let library = &setup.core.library;
+            library.listing(&Folder::liked_songs()).unwrap();
+            setup.mount().library.add_liked_song(&new_like());
+            setup.trigger(trigger);
+            assert!(setup.core.apply_triggers());
+            library.refresh_folders().unwrap();
+            library.listing(&Folder::liked_songs()).unwrap();
+            let names = names(&setup.core, LIKED_SONGS);
+            assert_eq!(names, ["Artist - New.m4a", "Artist - One.m4a"]);
+        }
+    }
+
+    /// Until then, a player can use it.
+    #[test]
+    fn only_a_mount_that_works_replaces_the_library_of_another_browser() {
+        let setup = setup(quick());
+        let player = &setup.core;
+        player.check_browser().unwrap();
+        player.library.refresh_folders().unwrap();
+        setup.youtube.set_library(&[("PL9", "Other")], &[]);
+        let mount = open_with("firefox", &setup.youtube, &setup.folder, quick());
+        assert!(!mount.load().unwrap());
+        assert_eq!(names(&mount, "/playlists"), ["Other"]);
+        assert!(player.store.is_mine() && player.library.load_saved());
+        assert_eq!(names(player, "/playlists"), ["Mix"]);
+        mount.start(false);
+        assert!(!player.store.is_mine() && mount.store.is_mine());
+        // What it had to fetch before that is saved now.
+        eventually("the folders", || {
+            let later = open_with("firefox", &setup.youtube, &setup.folder, quick());
+            let is_saved = later.library.load_saved();
+            is_saved && names(&later, "/playlists") == ["Other"]
+        });
+        mount.stop();
+    }
+
+    /// The login can end after the mount has begun.
+    #[test]
+    fn a_mount_without_a_login_deletes_nothing() {
+        let setup = setup(quick());
+        let player = &setup.core;
+        player.check_browser().unwrap();
+        setup.youtube.set_cookies(None);
+        let mount = open_with("firefox", &setup.youtube, &setup.folder, quick());
+        mount.start(false);
+        assert!(player.has_library() && !mount.has_library());
+        assert_eq!(names(player, "/playlists"), ["Mix"]);
+        mount.stop();
     }
 
     #[test]

@@ -9,6 +9,7 @@ mod layout;
 pub mod list;
 pub mod menu;
 pub mod settings;
+pub mod similar;
 pub mod view;
 
 use std::fs::File;
@@ -39,6 +40,7 @@ use controls::{Act, Control, Key, Menu, PANES, Page, Pane, is_shown};
 use list::List;
 use menu::{Found, Known};
 use settings::{ORIGINAL, Picture, Settings, USUAL, next_size};
+use similar::{Similar, Which};
 use view::{Held, Shown};
 
 /// How often moving pictures change.
@@ -212,6 +214,7 @@ pub struct Player {
     /// This song has its own, and after it the earlier ones come back.
     has_own_sliders: bool,
     pub list: List,
+    similar: Similar,
     skin: Arc<Skin>,
     skins: Vec<Found>,
     /// The skins that are on their way.
@@ -219,7 +222,7 @@ pub struct Player {
     /// The one of them that is worn once it arrives.
     wanted: Option<&'static Original>,
     status: Status,
-    /// The last song that ended by itself, and how.
+    /// See [`Self::last_end`]. This one is counted already.
     ended: Option<(u64, End)>,
     /// The number of the next song in the deck, and its ID in the list.
     next: Option<(u64, u64)>,
@@ -238,6 +241,9 @@ pub struct Player {
     active: Pane,
     first_row: usize,
     held: Option<Held>,
+    /// The key that asked YouTube Music for something, while someone holds it. See
+    /// [`desktop::held_key`].
+    key: Option<String>,
     /// Whether the desktop moves the player by its title. Nobody tells when that ends, but then the
     /// pointer moves without a button.
     is_dragged: bool,
@@ -291,6 +297,10 @@ impl Player {
         let current = current.map(|entry| entry.id);
         list.set_current(current);
         list.shuffle(current);
+        let mut similar = Similar::default();
+        similar.other.swap(&mut list);
+        list.add(std::mem::take(&mut settings.other_songs));
+        similar.other.swap(&mut list);
         let skin = settings
             .skin
             .as_ref()
@@ -303,6 +313,8 @@ impl Player {
             } else {
                 this.wakes = Task::ready(Ok(()));
                 desktop::follow();
+                // Another window sees how it goes up.
+                this.key = None;
                 Self::leave(window.window_handle(), cx);
             }
             cx.notify();
@@ -340,6 +352,7 @@ impl Player {
             has_own_sliders: false,
             settings,
             list,
+            similar,
             skin: skin.unwrap_or_else(Skin::usual),
             skins: Vec::new(),
             coming: Vec::new(),
@@ -358,6 +371,7 @@ impl Player {
             active: Pane::Main,
             first_row: 0,
             held: None,
+            key: None,
             is_dragged: false,
             pressed: None,
             wheel: 0.,
@@ -433,6 +447,8 @@ impl Player {
     /// Looks what the deck does, and moves the pictures. Returns when to do it again.
     fn tick(&mut self, cx: &mut Context<Self>) -> Duration {
         self.follow();
+        self.follow_account(cx);
+        self.go_on(cx);
         let is_moving = self.status.state == State::Playing;
         // Without music, only the title moves.
         let steps = if is_moving { 1 } else { LETTER };
@@ -508,7 +524,7 @@ impl Player {
             self.failures = 0;
         }
         self.prepare();
-        let ended = self.status.end.clone().map(|end| (self.status.turn, end));
+        let ended = self.last_end();
         if ended == self.ended {
             return;
         }
@@ -517,9 +533,12 @@ impl Player {
             return;
         };
         let stops = std::mem::take(&mut self.settings.stops_after);
+        if stops {
+            self.similar.stopped = Some(self.status.turn);
+        }
         match end {
-            End::Finished if stops => {}
-            End::Finished => self.go(true),
+            End::Finished if !stops => self.go(true),
+            End::Finished => {}
             End::NoSound(reason) => self.say(reason),
             End::Failed(reason) => {
                 let name = self
@@ -537,11 +556,26 @@ impl Player {
         }
     }
 
+    /// The turn of the last song that ended by itself, and how.
+    fn last_end(&self) -> Option<(u64, End)> {
+        let end = self.status.end.clone();
+        end.map(|end| (self.status.turn, end))
+    }
+
     /// Shows a message instead of the title for some time.
     pub fn say(&mut self, message: impl Into<String>) {
+        self.say_until(self.ticks.wrapping_add(MESSAGE), message.into());
+    }
+
+    /// Like [`Self::say`], until there is something else to say.
+    fn say_for_long(&mut self, message: impl Into<String>) {
+        self.say_until(u32::MAX, message.into());
+    }
+
+    fn say_until(&mut self, until: u32, words: String) {
         self.message = Some(Message {
-            words: message.into(),
-            until: self.ticks.wrapping_add(MESSAGE),
+            words,
+            until,
             is_known: false,
         });
         self.letter = 0;
@@ -562,6 +596,8 @@ impl Player {
     /// Plays the song in the list that someone has chosen. A shuffled list goes on with all the
     /// others.
     pub fn play(&mut self, id: u64) {
+        // A mix that someone wanted before comes too late now.
+        self.wish();
         self.list.shuffle(Some(id));
         self.start(id);
     }
@@ -581,27 +617,31 @@ impl Player {
     /// The deck plays this song now.
     fn begin(&mut self, id: u64) {
         self.list.set_current(Some(id));
+        self.similar.plays = self.list.playing().map(|entry| entry.song.clone());
         self.letter = 0;
         self.show_current();
         self.plan();
         self.give_sliders_back();
         self.earlier = self.settings.sliders;
-        let song = self.list.playing().map(|entry| &entry.song.id);
-        let own = song.and_then(|song| self.settings.songs_presets.get(song));
+        let song = self.similar.plays.as_ref();
+        let own = song.and_then(|song| self.settings.songs_presets.get(&song.id));
         if let Some(own) = own.copied().filter(|_| self.settings.is_automatic) {
             self.set_sliders(own);
             self.has_own_sliders = true;
         }
     }
 
+    /// The song that comes after the current one, or before it.
+    fn neighbor(&self, forward: bool) -> Option<u64> {
+        let settings = &self.settings;
+        self.list
+            .neighbor(forward, settings.shuffles, settings.repeats)
+    }
+
     /// Tells the deck what comes next, so that there is no gap.
     fn plan(&mut self) {
-        let settings = &self.settings;
-        let next = self
-            .list
-            .neighbor(true, settings.shuffles, settings.repeats);
-        let next = next.and_then(|id| self.list.find(id));
-        let goes_on = self.status.state != State::Stopped && !settings.stops_after;
+        let next = self.neighbor(true).and_then(|id| self.list.find(id));
+        let goes_on = self.status.state != State::Stopped && !self.settings.stops_after;
         let next = next.filter(|_| goes_on);
         let song = next.map(|entry| entry.song.clone());
         // When the deck is already further, it says so soon, and what comes next is another song.
@@ -612,11 +652,7 @@ impl Player {
 
     /// Goes to the next song or back.
     fn go(&mut self, forward: bool) {
-        let settings = &self.settings;
-        let next = self
-            .list
-            .neighbor(forward, settings.shuffles, settings.repeats);
-        self.go_to(next);
+        self.go_to(self.neighbor(forward));
     }
 
     /// Goes to a song in the list. Without music, it is only chosen.
@@ -672,9 +708,16 @@ impl Player {
         self.set_equalizer();
     }
 
+    /// The song that plays, even when it is not in the playlist anymore, or that would play.
+    fn now(&self) -> Option<&Song> {
+        let plays = self.similar.plays.as_ref();
+        let plays = plays.filter(|_| self.status.state != State::Stopped);
+        plays.or_else(|| self.list.playing().map(|entry| &entry.song))
+    }
+
     /// How long the current song is.
     fn length(&self) -> Option<f64> {
-        let song = &self.list.playing()?.song;
+        let song = self.now()?;
         song.seconds
             .filter(|seconds| *seconds > 0)
             .map(|seconds| seconds as f64)
@@ -708,6 +751,7 @@ impl Player {
         let mut settings = self.settings.clone();
         settings.songs = self.list.songs().cloned().collect();
         settings.current = self.list.current();
+        settings.other_songs = self.similar.other.songs().cloned().collect();
         if self.has_own_sliders {
             settings.sliders = self.earlier;
         }
@@ -731,6 +775,7 @@ impl Player {
 
     /// Adds songs, and can play the first one.
     pub fn add(&mut self, songs: Vec<Song>, plays: bool, cx: &mut Context<Self>) {
+        self.forget_mix();
         let first = self.list.add(songs);
         self.plan();
         if let Some(id) = first.filter(|_| plays) {
@@ -739,10 +784,19 @@ impl Player {
         cx.notify();
     }
 
+    /// Adds songs that come after the current one.
+    pub fn add_next(&mut self, songs: Vec<Song>, cx: &mut Context<Self>) {
+        self.forget_mix();
+        self.list.put_next(songs);
+        self.plan();
+        cx.notify();
+    }
+
     /// The song that the user means: a selected one, or the current one.
-    fn meant(&self) -> Option<&Song> {
-        let entry = self.list.selected().next().or_else(|| self.list.playing());
-        entry.map(|entry| &entry.song)
+    fn meant(&self, which: Which) -> Option<&Song> {
+        let selected = self.list.selected().next();
+        let selected = selected.filter(|_| which == Which::Selected);
+        selected.map(|entry| &entry.song).or_else(|| self.now())
     }
 
     /// Does what the pointer means. Someone can click there again at once, so the player gets larger
@@ -765,11 +819,16 @@ impl Player {
         self.follow();
         self.learn_screen(window, cx);
         let mut before = self.settings.size().min(seen);
+        if act.chooses_music() {
+            // A mix that someone wanted before comes too late now.
+            self.wish();
+        }
         match act {
             Act::Previous => self.go(false),
             Act::Next => self.go(true),
             Act::Play if self.status.state == State::Paused => self.services.deck.resume(),
             Act::Play => {
+                self.wish();
                 let settings = &self.settings;
                 let first = || self.list.neighbor(true, settings.shuffles, false);
                 match self.list.playing().map(|entry| entry.id).or_else(first) {
@@ -785,13 +844,14 @@ impl Player {
             }
             Act::Pause if self.status.state == State::Paused => self.services.deck.resume(),
             Act::Pause => self.services.deck.pause(),
-            Act::Stop => {
+            Act::Stop | Act::FadeOut => {
                 self.settings.stops_after = false;
-                self.services.deck.stop();
-            }
-            Act::FadeOut => {
-                self.settings.stops_after = false;
-                self.services.deck.fade_out();
+                self.similar.stopped = Some(self.status.turn);
+                if act == Act::Stop {
+                    self.services.deck.stop();
+                } else {
+                    self.services.deck.fade_out();
+                }
             }
             Act::StopAfter => {
                 self.settings.stops_after = !self.settings.stops_after;
@@ -820,13 +880,28 @@ impl Player {
             Act::Scroll(rows) => self.scroll_to(self.first_row as i64 + i64::from(rows)),
             Act::Shuffle => {
                 self.settings.shuffles = !self.settings.shuffles;
-                self.list.shuffle(self.list.playing().map(|entry| entry.id));
+                for list in [&mut self.list, &mut self.similar.other] {
+                    list.shuffle(list.playing().map(|entry| entry.id));
+                }
                 self.plan();
             }
             Act::Repeat => {
                 self.settings.repeats = !self.settings.repeats;
                 self.plan();
             }
+            Act::GoOn => {
+                self.settings.goes_on = !self.settings.goes_on;
+                self.say(if self.settings.goes_on {
+                    "Goes on with similar songs after the playlist"
+                } else {
+                    "Stops after the playlist"
+                });
+            }
+            Act::Mix(which) => self.mix(which, cx),
+            Act::OtherList => self.change_list(),
+            Act::Like => self.change_like(cx),
+            Act::LikeSong(id, liked) => self.like_song(&id, liked, cx),
+            Act::LikeSelected(liked) => self.like_selected(liked, cx),
             Act::Find(page) => self.find(page, cx),
             Act::Preferences => self.show_panel(cx),
             Act::Show(Pane::Milkdrop) if act.is_on(&self.settings) == Some(false) => {
@@ -861,8 +936,8 @@ impl Player {
             }
             Act::About => cx.open_url(HOME),
             Act::MoreSkins => cx.open_url(SKINS),
-            Act::Information => {
-                if let Some(song) = self.meant() {
+            Act::Information(which) => {
+                if let Some(song) = self.meant(which) {
                     cx.open_url(&song.link());
                 }
             }
@@ -934,8 +1009,8 @@ impl Player {
                 settings.presets.remove(&name);
             }
             Act::KeepForSong | Act::ForgetForSong => {
-                if let Some(entry) = self.list.playing() {
-                    let song = entry.song.id.clone();
+                if let Some(song) = self.now().map(|song| song.id.clone()) {
+                    let settings = &mut self.settings;
                     settings.songs_presets.remove(&song);
                     if act == Act::KeepForSong {
                         settings.songs_presets.insert(song, settings.sliders);
@@ -1069,15 +1144,27 @@ impl Player {
         });
     }
 
+    /// Makes place for another playlist.
+    fn clear(&mut self) {
+        self.list.remove(|_| true);
+        self.forget_mix();
+    }
+
+    /// Without songs, nothing is left of a mix, and those that come now are a playlist.
+    fn forget_mix(&mut self) {
+        self.settings.is_mix &= !self.list.is_empty();
+    }
+
     /// Changes which songs are in the list, or their order.
     fn edit(&mut self, act: &Act) {
         match act {
-            Act::Clear => self.list.remove(|_| true),
+            Act::Clear => self.clear(),
             Act::RemoveSelected => self.list.remove(|entry| entry.is_selected),
             Act::Crop => self.list.remove(|entry| !entry.is_selected),
             Act::RemoveRepeated => self.list.remove_repeated(),
             Act::RemoveFailed => self.list.remove(|entry| entry.has_failed),
             Act::Sort(order) => self.list.sort(*order),
+            Act::PlayNext => self.list.move_next(),
             Act::Shift(down) => {
                 self.list.shift(*down);
                 self.show_row(self.list.row);
@@ -1162,7 +1249,7 @@ impl Player {
                     if songs.is_empty() {
                         self.say("This playlist has no songs from YouTube");
                     } else {
-                        self.list.remove(|_| true);
+                        self.clear();
                         self.first_row = 0;
                         self.add(songs, false, cx);
                     }
@@ -1414,11 +1501,19 @@ impl Player {
             settings: &self.settings,
             skins: &self.skins,
             folder: self.services.places.new_skins(),
-            song: self.list.playing().map(|entry| entry.song.id.as_str()),
+            song: self.now().map(|song| song.id.as_str()),
             is_whole: self.visual.is_some_and(|visual| {
                 // It can be closed already.
                 visual.read(cx).is_ok_and(|visual| visual.is_whole)
             }),
+            is_liked: self.now().is_some_and(|song| self.is_liked(&song.id)),
+            selected: self.list.selected().count(),
+            is_selected_liked: self
+                .list
+                .selected()
+                .next()
+                .is_some_and(|entry| self.is_liked(&entry.song.id)),
+            other: self.other_name(),
             preset: self.film.as_ref().map_or("", |film| film.read(cx).preset),
             parent: None,
         }
@@ -1575,23 +1670,22 @@ impl Player {
         if let Some(message) = &self.message {
             return message.words.clone();
         }
-        let Some(entry) = self.list.playing() else {
+        let Some(song) = self.now() else {
             return if self.list.is_empty() {
                 "YTMusicFS: press L to find music".into()
             } else {
                 format!("YTMusicFS {}", env!("CARGO_PKG_VERSION"))
             };
         };
-        let row = self.list.current().unwrap_or(0) + 1;
-        let time = entry
-            .song
-            .seconds
-            .map(|seconds| format!(" ({})", draw::clock(seconds)));
+        let row = self.list.current().map(|row| format!("{}. ", row + 1));
+        let time = song.seconds;
+        let time = time.map(|seconds| format!(" ({})", draw::clock(seconds)));
         let is_loading = self.status.waits && self.status.seconds == 0.;
         let state = if is_loading { "[Loading] " } else { "" };
         format!(
-            "{state}{row}. {}{}",
-            entry.song.name(),
+            "{state}{}{}{}",
+            row.unwrap_or_default(),
+            song.name(),
             time.unwrap_or_default()
         )
     }

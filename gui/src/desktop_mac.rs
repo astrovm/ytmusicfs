@@ -38,8 +38,9 @@ actions!(menu, [About, Settings, Hide, HideOthers, ShowAll]);
 struct Perform(Act);
 
 /// The menus in the menu bar, and those that they lead to.
-const MENUS: [Kind; 11] = [
+const MENUS: [Kind; 12] = [
     Kind::Main,
+    Kind::Now,
     Kind::Playback,
     Kind::Options,
     Kind::Size,
@@ -57,6 +58,12 @@ pub const fn held(mut modifiers: Modifiers) -> Modifiers {
     modifiers.control |= modifiers.platform;
     modifiers.platform = false;
     modifiers
+}
+
+/// A Mac tells that a key comes again because someone holds it. It does not tell that one goes up
+/// while Command is down, so nobody can wait for that.
+pub fn held_key(_: String) -> Option<String> {
+    None
 }
 
 pub fn edit(key: &Keystroke) -> (&str, Modifiers) {
@@ -259,13 +266,16 @@ impl Menus {
         let mut look = part(|act| matches!(act, Act::Show(_)));
         look.push(MenuItem::separator());
         look.extend(part(|act| match act {
-            // These two are in the bar.
-            Act::Menu(kind) => ![Kind::Playback, Kind::Options].contains(kind),
+            // These are somewhere else in the bar.
+            Act::Menu(kind) => ![Kind::Now, Kind::Playback, Kind::Options].contains(kind),
             _ => false,
         }));
         look.push(MenuItem::separator());
         look.extend(self.native(self.items(Kind::Options)));
         look.push(MenuItem::action("Minimize", Perform(Act::Minimize)));
+        let mut playback = self.native(self.items(Kind::Playback));
+        playback.push(MenuItem::separator());
+        playback.push(self.submenu(Kind::Now.name(), Kind::Now));
         let mut list = self.native(self.items(Kind::Misc));
         list.push(MenuItem::separator());
         list.extend([Kind::Sort, Kind::Remove].map(|kind| self.submenu(kind.name(), kind)));
@@ -286,7 +296,7 @@ impl Menus {
                 "Music",
                 part(|act| matches!(act, Act::Find(_) | Act::Paste)),
             ),
-            ("Playback", self.native(self.items(Kind::Playback))),
+            ("Playback", playback),
             ("Playlist", list),
             ("Equalizer", self.native(self.items(Kind::Presets))),
             ("View", look),
@@ -338,9 +348,9 @@ mod tests {
             names.collect::<Vec<_>>(),
             [
                 ("YTMusicFS", 9),
-                ("Music", 3),
-                ("Playback", 22),
-                ("Playlist", 7),
+                ("Music", 4),
+                ("Playback", 23),
+                ("Playlist", 8),
                 ("Equalizer", 20),
                 ("View", 12),
             ]
@@ -435,6 +445,8 @@ mod tests {
         assert!(stage.read(|player| player.settings.shuffles));
         let playback = names(&menu(&mut stage, "Playback").items);
         assert!(playback.contains(&"*Shuffle".into()), "{playback:?}");
+        // The title of the player has this menu too.
+        assert_eq!(playback.last().unwrap(), ">This song");
     }
 
     #[gpui::test]
@@ -497,6 +509,17 @@ mod tests {
             (rect(-900., 200., 1200., 900.), -1000., -120.),
         ] {
             assert_eq!(inside(window, screen), NSPoint::new(x, y), "{window:?}");
+        }
+    }
+
+    /// Nobody hears how it goes up while Command is down.
+    #[gpui::test]
+    fn each_press_asks_again(cx: &TestAppContext) {
+        let mut stage = Stage::new(&settings("tone"), cx);
+        stage.perform(Act::Play);
+        for (is_held, expected) in [(false, 1), (true, 0), (false, 1)] {
+            stage.hold("cmd-shift-m", is_held);
+            assert_eq!(stage.asked("mix"), expected);
         }
     }
 

@@ -255,6 +255,11 @@ impl Deck {
         }
     }
 
+    /// Whether the music gets quieter and stops then.
+    pub fn is_fading(&self) -> bool {
+        lock(&self.inner).fade.is_some()
+    }
+
     /// Goes to a time in the song.
     pub fn seek(self: &Arc<Self>, seconds: f64) {
         let inner = self.change();

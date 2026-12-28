@@ -79,6 +79,8 @@ pub struct Settings {
     pub balance: i32,
     pub shuffles: bool,
     pub repeats: bool,
+    /// Adds similar songs when the last one of the playlist plays.
+    pub goes_on: bool,
     /// Stops when the current song is over, once.
     #[serde(skip)]
     pub stops_after: bool,
@@ -137,6 +139,12 @@ pub struct Settings {
     pub songs: Vec<Song>,
     /// The row of the current song.
     pub current: Option<usize>,
+    /// Whether these are a mix. The playlist from before it is still there.
+    pub is_mix: bool,
+    /// Whether the other playlist is one.
+    pub is_other_mix: bool,
+    /// The songs from before the mix, or those of the mix after someone went back.
+    pub other_songs: Vec<Song>,
 }
 
 impl Default for Settings {
@@ -146,6 +154,7 @@ impl Default for Settings {
             balance: 0,
             shuffles: false,
             repeats: false,
+            goes_on: true,
             stops_after: false,
             counts_down: false,
             size: None,
@@ -178,6 +187,9 @@ impl Default for Settings {
             skin: None,
             songs: Vec::new(),
             current: None,
+            is_mix: false,
+            is_other_mix: false,
+            other_songs: Vec::new(),
         }
     }
 }

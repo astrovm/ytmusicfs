@@ -7,6 +7,7 @@ use gpui::{Bounds, Pixels, Role, point, px};
 use super::layout::{Layout, Steps};
 use super::list::Order;
 use super::settings::{BarStyle, ORIGINAL, Picture, Settings, WaveStyle};
+use super::similar::Which;
 use crate::desktop;
 use crate::skin::Original;
 use crate::skin::canvas::Rect;
@@ -42,6 +43,8 @@ pub enum Page {
     #[default]
     Search,
     Library,
+    /// The mixes that YouTube Music makes for the account.
+    Mixes,
     /// Songs in the playlist.
     Jump,
     /// A time in the song.
@@ -72,6 +75,10 @@ pub enum Menu {
     Misc,
     /// For the selected songs.
     Song,
+    /// For the song that plays.
+    Now,
+    /// The likes of several songs.
+    Likes,
     Milkdrop,
 }
 
@@ -89,6 +96,8 @@ impl Menu {
             Self::Sort => "Sort",
             Self::Misc => "More options",
             Self::Song => "Song",
+            Self::Now => "This song",
+            Self::Likes => "Likes",
             Self::Milkdrop => "MilkDrop",
         }
     }
@@ -120,6 +129,20 @@ pub enum Act {
     Scroll(i32),
     Shuffle,
     Repeat,
+    /// Goes on with similar songs after the playlist, or not.
+    GoOn,
+    /// Plays a song and similar ones, instead of the playlist.
+    Mix(Which),
+    /// Goes back to the playlist from before a mix, or to the mix.
+    OtherList,
+    /// Likes the song that plays, or not anymore.
+    Like,
+    /// Likes the song with this ID, or not anymore. A menu knows which song it is about, even if
+    /// another one plays when someone chooses this.
+    LikeSong(String, bool),
+    LikeSelected(bool),
+    /// Moves the selected songs after the current one.
+    PlayNext,
     CountDown,
     Show(Pane),
     Shade(Pane),
@@ -134,8 +157,8 @@ pub enum Act {
     /// Keeps the window above the others, or opens the menu of the desktop, which can.
     KeepAbove,
     About,
-    /// Opens the page of the chosen song, or of the one that plays.
-    Information,
+    /// Opens the page of a song. Without a selected one, it is the one that plays.
+    Information(Which),
     CopyLinks,
     /// Opens a link from the clipboard.
     Paste,
@@ -253,7 +276,7 @@ impl Drawer {
             Self::Select => &[Act::SelectOthers, Act::SelectNone, Act::SelectAll],
             Self::Misc => &[
                 Act::Menu(Menu::Sort),
-                Act::Information,
+                Act::Information(Which::Selected),
                 Act::Menu(Menu::Misc),
             ],
             Self::Files => &[Act::Clear, Act::SaveList, Act::OpenList],
@@ -547,7 +570,7 @@ fn main() -> Vec<Placed> {
     vec![
         button(Act::Menu(Menu::Options), 10, 24, 8, 9),
         button(Act::KeepAbove, 10, 33, 8, 7),
-        button(Act::Information, 10, 40, 8, 7),
+        button(Act::Information(Which::Playing), 10, 40, 8, 7),
         button(Act::Large, 10, 47, 8, 8),
         button(Act::Menu(Menu::Pictures), 10, 55, 8, 8),
         button(Act::CountDown, 36, 26, 63, 13),
@@ -764,10 +787,10 @@ pub const fn menu_of(control: &Control, pane: Pane) -> Menu {
         (_, Control::Button(Act::NextPicture)) => Menu::Pictures,
         (_, Control::Button(Act::Large)) => Menu::Size,
         (Pane::Equalizer, Control::Slider(_) | Control::Button(_)) => Menu::Presets,
+        (_, Control::Words) => Menu::Now,
         (
             _,
-            Control::Words
-            | Control::Slider(Slider::Position)
+            Control::Slider(Slider::Position)
             | Control::Button(
                 Act::Previous
                 | Act::Play
@@ -783,6 +806,28 @@ pub const fn menu_of(control: &Control, pane: Pane) -> Menu {
 }
 
 impl Act {
+    /// Whether someone who does this decides which music there is now.
+    #[must_use]
+    pub const fn chooses_music(&self) -> bool {
+        matches!(
+            self,
+            Self::Previous
+                | Self::Next
+                | Self::First
+                | Self::Songs(_)
+                | Self::Stop
+                | Self::FadeOut
+                | Self::OtherList
+        )
+    }
+
+    /// Whether this asks YouTube Music for something, which nobody wants again and again while
+    /// they hold a key.
+    #[must_use]
+    pub const fn asks(&self) -> bool {
+        matches!(self, Self::Like | Self::Mix(_))
+    }
+
     /// The keys that do this, for menus and tips.
     #[must_use]
     pub const fn keys(&self) -> &'static str {
@@ -801,9 +846,13 @@ impl Act {
             Self::Songs(_) => "3",
             Self::Shuffle => "S",
             Self::Repeat => "R",
+            Self::Mix(Which::Playing) => "Ctrl+Shift+M",
+            Self::Like | Self::LikeSong(..) => "Ctrl+Shift+L",
+            Self::PlayNext => "Shift+Enter",
             Self::CountDown => "Ctrl+T",
             Self::Find(Page::Search) => "L",
             Self::Find(Page::Library) => "Shift+L",
+            Self::Find(Page::Mixes) => "M",
             Self::Find(Page::Jump) => "J",
             Self::Find(Page::Time) => "Ctrl+J",
             Self::Find(Page::Preset) | Self::SaveList => "Ctrl+S",
@@ -826,7 +875,7 @@ impl Act {
             Self::About => "Ctrl+F1",
             Self::Quit => "Alt+F4",
             Self::Minimize => "Alt+M",
-            Self::Information => "Alt+3",
+            Self::Information(_) => "Alt+3",
             Self::CopyLinks => "Ctrl+C",
             Self::PlaySelected => "Enter",
             Self::RemoveSelected => "Delete",
@@ -867,6 +916,7 @@ impl Act {
         Some(match self {
             Self::Shuffle => settings.shuffles,
             Self::Repeat => settings.repeats,
+            Self::GoOn => settings.goes_on,
             Self::StopAfter => settings.stops_after,
             Self::CountDown => settings.counts_down,
             Self::Show(Pane::Milkdrop) => settings.has_milkdrop || settings.is_out,
@@ -920,7 +970,7 @@ impl Act {
             Self::Quit => "Close",
             Self::KeepAbove => desktop::ABOVE[1],
             Self::About => "About YTMusicFS",
-            Self::Information => "Open the page of the song",
+            Self::Information(_) => "Open the page of the song",
             Self::Paste => "Add a copied link",
             Self::Find(Page::Library) => "Add from the library",
             Self::Find(_) => match pane {
@@ -1355,7 +1405,12 @@ mod tests {
                 Control::Slider(Slider::Position),
                 Menu::Playback,
             ),
-            (Pane::Main, Control::Words, Menu::Playback),
+            (Pane::Main, Control::Words, Menu::Now),
+            (
+                Pane::Main,
+                Control::Slider(Slider::Position),
+                Menu::Playback,
+            ),
             (Pane::Main, button(Act::Previous), Menu::Playback),
             (Pane::Main, button(Act::Play), Menu::Playback),
             (Pane::Main, button(Act::Pause), Menu::Playback),
@@ -1389,11 +1444,13 @@ mod tests {
             bars: BarStyle::Line,
             wave: WaveStyle::Dots,
             skin: Some("/some.wsz".into()),
+            goes_on: false,
             ..single()
         };
         let on = Settings {
             shuffles: true,
             repeats: true,
+            goes_on: true,
             counts_down: true,
             is_automatic: true,
             has_thin_bars: true,
@@ -1404,6 +1461,7 @@ mod tests {
         for act in [
             Act::Shuffle,
             Act::Repeat,
+            Act::GoOn,
             Act::CountDown,
             Act::Show(Pane::Equalizer),
             Act::Show(Pane::List),

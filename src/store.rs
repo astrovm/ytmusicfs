@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use log::warn;
 use md5::{Digest, Md5};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -21,9 +21,25 @@ pub const MAX_AGE_SECONDS: f64 = 30.0 * 24.0 * 3600.0;
 const MAX_KEY_LENGTH: usize = 200;
 /// The time of this row is when all others were deleted.
 const CLEARED: &str = "cleared";
+/// Whose library this is.
+const BROWSER: &str = "browser";
 
-const SET: &str = "INSERT OR REPLACE INTO cache_entries (key, entry) VALUES (?1, ?2)";
-const DELETE: &str = "DELETE FROM cache_entries WHERE key = ?1";
+/// Whether the library is that of the browser `?1`, or nobody knows whose it is. A process with
+/// another one can still run, and its browser can have another account.
+const IS_MINE: &str = "NOT EXISTS (SELECT 1 FROM cache_entries WHERE key = 'browser'
+    AND CASE WHEN json_valid(entry) THEN json_extract(entry, '$.data') END != ?1)";
+
+/// Earlier versions did not save whose library it is. Then the lists and the folders count as very
+/// old, so that everyone fetches them again before they are used for long.
+const DOUBT: [&str; 2] = [
+    "UPDATE cache_entries SET entry = json_set(entry, '$.source.fetched', 0)
+        WHERE NOT EXISTS (SELECT 1 FROM cache_entries WHERE key = 'browser')
+        AND key NOT GLOB 'filesize:*'
+        AND CASE WHEN json_valid(entry) THEN json_type(entry, '$.source') END = 'object'",
+    "UPDATE cache_entries SET entry = json_set(entry, '$.time', 0)
+        WHERE NOT EXISTS (SELECT 1 FROM cache_entries WHERE key = 'browser')
+        AND key = 'playlist_registry_entries' AND json_valid(entry)",
+];
 
 /// Rows the Python version derived from others. It rebuilds them when they are missing, but
 /// would trust them after this version changed what they describe. It also saved sizes by file
@@ -39,6 +55,8 @@ const REMOVE_DERIVED_ROWS: &str = "
 
 pub struct Store {
     connection: Mutex<Connection>,
+    /// The browser of this process, if it uses the library of one.
+    browser: Mutex<Option<String>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -93,6 +111,7 @@ impl Store {
         connection.execute_batch(REMOVE_DERIVED_ROWS)?;
         Ok(Self {
             connection: Mutex::new(connection),
+            browser: Mutex::default(),
         })
     }
 
@@ -101,28 +120,41 @@ impl Store {
         self.get_old(key).filter(|saved| !saved.is_old())
     }
 
+    /// Uses the library only while it is that of this browser, or nobody knows whose it is.
+    pub fn use_browser(&self, browser: &str) {
+        *lock(&self.browser) = Some(browser.to_owned());
+    }
+
+    fn browser(&self) -> Option<String> {
+        lock(&self.browser).clone()
+    }
+
+    /// Whether this process can use the library. Without that, it neither reads nor writes
+    /// anything here.
+    pub fn is_mine(&self) -> bool {
+        let query = format!("SELECT {IS_MINE}");
+        let is_mine = lock(&self.connection).query_row(&query, [self.browser()], |row| row.get(0));
+        or_warn(is_mine, "read")
+    }
+
     /// Reads a value whatever its age.
     pub fn get_old(&self, key: &str) -> Option<Saved> {
-        let entry = lock(&self.connection)
-            .prepare_cached("SELECT entry FROM cache_entries WHERE key = ?1")
-            .and_then(|mut query| query.query_row([short_key(key)], text).optional());
-        read(or_warn(entry, "read")?)
-            .filter(|(path, _)| path.as_ref().is_none_or(|path| path == key))
-            .map(|(_, saved)| saved)
+        or_warn(get(&lock(&self.connection), self.browser(), key), "read")
     }
 
     /// Reads every value whose key starts with `prefix`, with the rest of that key and whatever
     /// its age.
     /// Rows of the Python version give no key.
     pub fn scan(&self, prefix: &str) -> Vec<(Option<String>, Saved)> {
+        let query =
+            format!("SELECT entry FROM cache_entries WHERE substr(key, 1, ?3) = ?2 AND {IS_MINE}");
+        let wanted = (self.browser(), prefix, prefix.chars().count() as i64);
         let connection = lock(&self.connection);
-        let entries = connection
-            .prepare_cached("SELECT entry FROM cache_entries WHERE substr(key, 1, ?2) = ?1")
-            .and_then(|mut query| {
-                query
-                    .query_map((prefix, prefix.chars().count() as i64), text)?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            });
+        let entries = connection.prepare_cached(&query).and_then(|mut query| {
+            query
+                .query_map(wanted, text)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        });
         or_warn(entries, "read")
             .into_iter()
             .filter_map(read)
@@ -138,58 +170,73 @@ impl Store {
     }
 
     pub fn set_from(&self, key: &str, value: impl Serialize, source: Option<Source>) {
+        let browser = self.browser();
         let written = entry(key, value, source)
-            .and_then(|entry| lock(&self.connection).execute(SET, [short_key(key), entry]));
+            .and_then(|entry| set(&lock(&self.connection), browser, key, entry));
         or_warn(written, "write");
     }
 
     /// Saves a value and deletes others at the same time, and returns whether that worked.
     pub fn replace(&self, key: &str, value: impl Serialize, others: &[String]) -> bool {
+        let browser = self.browser();
         let mut connection = lock(&self.connection);
         let written = entry(key, value, None).and_then(|entry| {
             let change = connection.transaction()?;
-            for other in others {
-                change.execute(DELETE, [short_key(other)])?;
+            let is_mine = set(&change, browser.clone(), key, entry)?;
+            if is_mine {
+                for other in others {
+                    delete(&change, browser.clone(), other)?;
+                }
             }
-            change.execute(SET, [short_key(key), entry])?;
-            change.commit()
+            change.commit()?;
+            Ok(is_mine)
         });
-        let is_written = written.is_ok();
-        or_warn(written, "write");
-        is_written
+        or_warn(written, "write")
     }
 
-    /// Changes a value, unless someone has deleted it or saved one from another playlist.
-    pub fn update(&self, key: &str, value: impl Serialize, source: Option<Source>) {
-        let id = source.as_ref().map(|source| source.id.clone());
-        let written = entry(key, value, source).and_then(|entry| {
-            lock(&self.connection).execute(
-                "UPDATE cache_entries SET entry = ?2
-                    WHERE key = ?1 AND json_extract(entry, '$.source.id') IS ?3",
-                (short_key(key), entry, id),
-            )
+    /// Changes a value, unless someone has changed or deleted it since it was read. Returns
+    /// whether someone has.
+    pub fn update(
+        &self,
+        key: &str,
+        before: &Saved,
+        value: impl Serialize,
+        source: Option<Source>,
+    ) -> bool {
+        let mut connection = lock(&self.connection);
+        let is_late = entry(key, value, source).and_then(|entry| {
+            let change = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if get(&change, self.browser(), key)?.as_ref() != Some(before) {
+                return Ok(true);
+            }
+            let row = (short_key(key), entry);
+            change.execute("UPDATE cache_entries SET entry = ?2 WHERE key = ?1", row)?;
+            change.commit()?;
+            Ok(false)
         });
-        or_warn(written, "write");
+        or_warn(is_late, "write")
     }
 
     pub fn delete(&self, key: &str) {
-        let deleted = lock(&self.connection).execute(DELETE, [short_key(key)]);
+        let deleted = delete(&lock(&self.connection), self.browser(), key);
         or_warn(deleted, "write");
     }
 
     /// Deletes a number, unless someone has saved another one.
     pub fn delete_number(&self, key: &str, number: u64) {
-        let deleted = lock(&self.connection).execute(
-            &format!("{DELETE} AND json_extract(entry, '$.data') = ?2"),
-            (short_key(key), number.cast_signed()),
+        let change = format!(
+            "DELETE FROM cache_entries
+                WHERE key = ?2 AND json_extract(entry, '$.data') = ?3 AND {IS_MINE}"
         );
-        or_warn(deleted, "write");
+        let row = (self.browser(), short_key(key), number.cast_signed());
+        or_warn(lock(&self.connection).execute(&change, row), "write");
     }
 
-    /// Deletes everything, and returns whether that worked. Whoever has the database open
-    /// notices it.
+    /// Deletes everything except new likes, which YouTube may not have in its list yet. Returns
+    /// whether that worked. Whoever has the database open notices it.
     pub fn clear(&self) -> bool {
-        let deleted = lock(&self.connection).execute("DELETE FROM cache_entries", []);
+        let others = "DELETE FROM cache_entries WHERE key != ?1 AND key NOT GLOB 'like:*'";
+        let deleted = lock(&self.connection).execute(others, [BROWSER]);
         let is_empty = deleted.is_ok();
         or_warn(deleted, "clear");
         self.mark_cleared();
@@ -197,6 +244,35 @@ impl Store {
         let _smaller =
             lock(&self.connection).execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
         is_empty
+    }
+
+    /// Makes the library that of the browser of this process. Another one can have another account,
+    /// so everything is deleted then. Returns whether that happened.
+    pub fn take(&self) -> bool {
+        let browser = self.browser();
+        // At once, because a process with the other browser can write at any time.
+        let mut connection = lock(&self.connection);
+        let changed = entry(BROWSER, &browser, None).and_then(|entry| {
+            let change = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let is_mine: bool =
+                change.query_row(&format!("SELECT {IS_MINE}"), [&browser], |row| row.get(0))?;
+            if !is_mine {
+                change.execute("DELETE FROM cache_entries", [])?;
+            }
+            for doubt in DOUBT {
+                change.execute(doubt, [])?;
+            }
+            set(&change, browser, BROWSER, entry)?;
+            change.commit()?;
+            Ok(!is_mine)
+        });
+        drop(connection);
+        let is_cleared = or_warn(changed, "write");
+        if is_cleared {
+            // Others have to notice it.
+            self.clear();
+        }
+        is_cleared
     }
 
     /// Lets whoever has the database open look at the cache again.
@@ -230,6 +306,41 @@ pub fn table_sizes(path: &Path) -> rusqlite::Result<Vec<(String, i64)>> {
         }
     }
     Ok(sizes)
+}
+
+/// Reads a row, unless it is another key's or the library is not that of this browser.
+fn get(
+    connection: &Connection,
+    browser: Option<String>,
+    key: &str,
+) -> rusqlite::Result<Option<Saved>> {
+    let query = format!("SELECT entry FROM cache_entries WHERE key = ?2 AND {IS_MINE}");
+    let mut query = connection.prepare_cached(&query)?;
+    let row = query
+        .query_row((browser, short_key(key)), text)
+        .optional()?;
+    let row = row.and_then(read);
+    let row = row.filter(|(path, _)| path.as_ref().is_none_or(|path| path == key));
+    Ok(row.map(|(_, saved)| saved))
+}
+
+/// Writes a row, unless the library is not that of this browser. Returns whether it did.
+fn set(
+    connection: &Connection,
+    browser: Option<String>,
+    key: &str,
+    entry: String,
+) -> rusqlite::Result<bool> {
+    let query =
+        format!("INSERT OR REPLACE INTO cache_entries (key, entry) SELECT ?2, ?3 WHERE {IS_MINE}");
+    let rows = connection.execute(&query, (browser, short_key(key), entry))?;
+    Ok(rows > 0)
+}
+
+/// Deletes a row, unless the library is not that of this browser.
+fn delete(connection: &Connection, browser: Option<String>, key: &str) -> rusqlite::Result<usize> {
+    let query = format!("DELETE FROM cache_entries WHERE key = ?2 AND {IS_MINE}");
+    connection.execute(&query, (browser, short_key(key)))
 }
 
 /// The cache only saves time, so a failing disk is logged and otherwise ignored.
@@ -281,6 +392,7 @@ fn short_key(key: &str) -> String {
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub mod tests {
     use super::*;
+    use crate::library::REGISTRY_KEY;
     use proptest::prelude::*;
     use serde_json::json;
 
@@ -294,10 +406,22 @@ pub mod tests {
         assert!(database.execute(change, [unix_now() - seconds]).unwrap() > 0);
     }
 
+    /// Nobody knows from which browser the library is, as in earlier versions.
+    pub fn forget_browser(folder: &tempfile::TempDir) {
+        let database = Connection::open(folder.path().join("cache.db")).unwrap();
+        let change = "DELETE FROM cache_entries WHERE key = 'browser'";
+        database.execute(change, []).unwrap();
+    }
+
     fn open() -> (tempfile::TempDir, Store) {
         let folder = tempfile::tempdir().unwrap();
         let store = Store::open(&folder.path().join("cache.db")).unwrap();
         (folder, store)
+    }
+
+    fn take(store: &Store, browser: &str) -> bool {
+        store.use_browser(browser);
+        store.take()
     }
 
     fn insert(store: &Store, key: &str, entry: &str, kind: Option<&str>) {
@@ -346,6 +470,132 @@ pub mod tests {
     }
 
     #[test]
+    fn a_library_belongs_to_one_browser() {
+        let (_folder, store) = open();
+        store.set("/a", 1);
+        let has = |store: &Store| store.get("/a").is_some();
+        // Earlier versions did not save whose it is.
+        for browser in ["brave", "brave"] {
+            assert!(!take(&store, browser) && has(&store));
+        }
+        assert!(take(&store, "firefox") && !has(&store));
+        store.set("/a", 2);
+        assert!(!take(&store, "firefox") && has(&store));
+        // Someone can delete everything before the browser changes.
+        assert!(store.clear());
+        store.set("/a", 3);
+        assert!(take(&store, "brave") && !has(&store));
+        // New likes are not saved anywhere else. They belong to an account too.
+        store.set("like:a1", 4);
+        assert!(store.clear());
+        assert_eq!(store.scan("like:").len(), 1);
+        assert!(take(&store, "firefox"));
+        assert_eq!(store.scan("like:").len(), 0);
+    }
+
+    /// So it can be that of another account, and has to be fetched again soon.
+    #[test]
+    fn a_library_of_an_earlier_version_is_old() {
+        let (_folder, store) = open();
+        let source = |id: &str| {
+            let id = id.into();
+            Some(Source { id, fetched: 9. })
+        };
+        store.set_from("/a", [1], source("LM"));
+        store.set_from("filesize:a1", 5, source("141"));
+        store.set("/b", [2]);
+        let fetched = |key: &str| {
+            let saved = store.get(key).unwrap();
+            (saved.value, saved.source.map(|source| source.fetched))
+        };
+        store.set(REGISTRY_KEY, [3]);
+        let expected = [
+            ("/a", (json!([1]), Some(0.))),
+            ("filesize:a1", (json!(5), Some(9.))),
+            ("/b", (json!([2]), None)),
+        ];
+        assert!(!take(&store, "brave"));
+        for (key, expected) in &expected {
+            assert_eq!(fetched(key), *expected, "{key}");
+        }
+        // The folders are better than none until then.
+        let folders = store.get_old(REGISTRY_KEY).unwrap();
+        assert!(folders.value == json!([3]) && folders.is_old());
+        // From now on, everyone knows whose it is.
+        store.set_from("/a", [1], source("LM"));
+        store.set(REGISTRY_KEY, [3]);
+        assert!(!take(&store, "brave"));
+        assert_eq!(fetched("/a"), (json!([1]), Some(9.)));
+        assert_eq!(fetched(REGISTRY_KEY), (json!([3]), None));
+    }
+
+    /// A process with the browser from before can still run, for example a mount.
+    #[test]
+    fn a_process_never_sees_the_library_of_another_browser() {
+        let (folder, old) = open();
+        assert!(!take(&old, "brave"));
+        old.set("/a", 1);
+        let new = Store::open(&folder.path().join("cache.db")).unwrap();
+        let source = |id: &str| {
+            Some(Source {
+                id: id.into(),
+                fetched: 1.,
+            })
+        };
+        assert!(take(&new, "firefox"));
+        new.set_from("/a", 2, source("LM"));
+        new.set("/b", 2);
+        assert!(new.is_mine() && !old.is_mine());
+        assert_eq!((old.get("/a"), old.scan("_").len()), (None, 0));
+        old.set("/a", 1);
+        old.set("/c", 1);
+        let seen = new.get("/a").unwrap();
+        assert!(old.update("/a", &seen, 1, source("LM")));
+        assert!(!old.replace("/a", 1, &["/b".to_owned()]));
+        old.delete("/a");
+        old.delete_number("/b", 2);
+        let value = |store: &Store, key| store.get(key).map(|saved| saved.value);
+        assert_eq!(value(&new, "/a"), Some(json!(2)));
+        assert_eq!(value(&new, "/b"), Some(json!(2)));
+        assert_eq!(value(&new, "/c"), None);
+        assert_eq!(new.scan("_").len(), 2);
+        // It looks at the library once more, and then there is nothing new.
+        assert_eq!(old.cleared(), old.cleared());
+        assert!(new.replace("/a", 3, &["/b".to_owned()]));
+        assert_eq!(
+            (value(&new, "/a"), value(&new, "/b")),
+            (Some(json!(3)), None)
+        );
+        // A row that nobody can read belongs to nobody.
+        lock(&new.connection)
+            .execute(
+                "UPDATE cache_entries SET entry = 'x' WHERE key = 'browser'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(value(&old, "/a"), Some(json!(3)));
+    }
+
+    #[test]
+    fn a_library_that_cannot_be_deleted_is_not_used() {
+        let (folder, old) = open();
+        take(&old, "brave");
+        old.set("/a", 1);
+        let new = Store::open(&folder.path().join("cache.db")).unwrap();
+        let refuse = "CREATE TRIGGER refuse BEFORE DELETE ON cache_entries
+            BEGIN SELECT RAISE(FAIL, 'full'); END";
+        lock(&new.connection).execute_batch(refuse).unwrap();
+        assert!(!take(&new, "firefox"));
+        assert_eq!(new.get("/a"), None);
+        assert!(old.get("/a").is_some());
+        lock(&new.connection)
+            .execute_batch("DROP TRIGGER refuse")
+            .unwrap();
+        assert!(take(&new, "firefox"));
+        assert_eq!((new.get("/a"), old.get("/a")), (None, None));
+    }
+
+    #[test]
     fn nothing_is_left_in_the_file_of_a_cleared_database() {
         let (folder, store) = open();
         let _other = Store::open(&folder.path().join("cache.db")).unwrap();
@@ -361,32 +611,34 @@ pub mod tests {
     }
 
     #[test]
-    fn only_a_saved_value_can_change() {
+    fn only_the_value_that_was_read_can_change() {
         let (_folder, store) = open();
-        let value = || {
-            let saved = store.get("/a b").unwrap();
-            (saved.value, saved.source)
-        };
-        let source = |id: &str, fetched| {
-            let id = id.to_owned();
+        let source = |id: &str| {
+            let (id, fetched) = (id.to_owned(), 1.);
             Some(Source { id, fetched })
         };
-        let (me, you) = (source("me", 1.), source("you", 1.));
-        store.update("/a b", 1, None);
-        assert_eq!(store.get("/a b"), None);
-        store.set("/a b", 1);
-        store.update("/a b", 2, me.clone());
-        assert_eq!(value(), (json!(1), None));
-        store.update("/a b", 2, None);
-        assert_eq!(value(), (json!(2), None));
-        store.set_from("/a b", 3, me.clone());
-        for other in [you, None] {
-            store.update("/a b", 4, other);
-            assert_eq!(value(), (json!(3), me.clone()));
+        let read = || store.get("/a b").unwrap();
+        let mut before = Vec::new();
+        for (value, source) in [(1, None), (1, source("me")), (1, source("you")), (2, None)] {
+            store.set_from("/a b", value, source);
+            before.push(read());
         }
-        let later = source("me", 2.);
-        store.update("/a b", 5, later.clone());
-        assert_eq!(value(), (json!(5), later));
+        let last = before.pop().unwrap();
+        for before in before {
+            assert!(store.update("/a b", &before, 3, None));
+            assert_eq!(read(), last);
+        }
+        assert!(!store.update("/a b", &last, 3, source("me")));
+        let now = read();
+        assert_eq!((&now.value, &now.source), (&json!(3), &source("me")));
+        store.delete("/a b");
+        assert!(store.update("/a b", &now, 4, None));
+        assert_eq!(store.get("/a b"), None);
+        // Another try would not work either.
+        lock(&store.connection)
+            .execute_batch("DROP TABLE cache_entries")
+            .unwrap();
+        assert!(!store.update("/a b", &now, 4, None));
     }
 
     #[test]
