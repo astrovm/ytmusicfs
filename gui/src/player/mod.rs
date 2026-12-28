@@ -1513,7 +1513,7 @@ impl Player {
                 .selected()
                 .next()
                 .is_some_and(|entry| self.is_liked(&entry.song.id)),
-            has_other: !self.similar.other.is_empty(),
+            other: self.other_name(),
             preset: self.film.as_ref().map_or("", |film| film.read(cx).preset),
             parent: None,
         }

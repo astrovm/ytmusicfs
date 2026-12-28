@@ -103,8 +103,8 @@ pub struct Known<'a> {
     /// How many songs are selected, and whether the account likes the first one.
     pub selected: usize,
     pub is_selected_liked: bool,
-    /// Whether there is a playlist from before a mix, or the mix itself.
-    pub has_other: bool,
+    /// The way to the playlist from before a mix, or to the mix.
+    pub other: Option<&'static str>,
     /// The preset that MilkDrop shows, if there is one.
     pub preset: &'static str,
     /// The menu that opened this one.
@@ -480,13 +480,7 @@ fn like(is_liked: bool, act: impl Fn(bool) -> Act) -> Item {
 
 /// The way back from a mix.
 fn other_list(known: &Known) -> Vec<Item> {
-    let name = match (known.settings.is_mix, known.settings.is_other_mix) {
-        (true, false) => "Go back to your playlist",
-        (false, false) => "Go to your other playlist",
-        (false, true) => "Go back to the mix",
-        (true, true) => "Go to the other mix",
-    };
-    let items = known.has_other.then(|| Item::new(name, Act::OtherList));
+    let items = known.other.map(|name| Item::new(name, Act::OtherList));
     items.into_iter().collect()
 }
 
@@ -884,7 +878,7 @@ mod tests {
             is_liked: false,
             selected: 1,
             is_selected_liked: false,
-            has_other: false,
+            other: None,
             preset: "",
             parent: None,
         }
@@ -941,7 +935,7 @@ mod tests {
 
     #[test]
     fn menus_know_what_the_account_likes() {
-        let mut settings = Settings::default();
+        let settings = Settings::default();
         let has = |menu, known: &Known, name: &str, act: &Act| {
             let items = items(menu, known);
             items
@@ -974,25 +968,20 @@ mod tests {
             "Likes of 2 songs",
             &Act::Menu(Menu::Likes)
         ));
-        for (is_mix, is_other_mix, name) in [
-            (true, false, "Go back to your playlist"),
-            (false, false, "Go to your other playlist"),
-            (false, true, "Go back to the mix"),
-            (true, true, "Go to the other mix"),
-        ] {
-            (settings.is_mix, settings.is_other_mix) = (is_mix, is_other_mix);
-            let mut known = known(&settings, &[]);
-            for menu in [Menu::Now, Menu::Playback] {
-                known.has_other = false;
-                assert!(
-                    items(menu, &known)
-                        .iter()
-                        .all(|item| item.act != Act::OtherList)
-                );
-                known.has_other = true;
-                let items = items(menu, &known);
-                assert_eq!(items.last().unwrap().name, name);
-            }
+        for menu in [Menu::Now, Menu::Playback] {
+            now.other = None;
+            assert!(
+                items(menu, &now)
+                    .iter()
+                    .all(|item| item.act != Act::OtherList)
+            );
+            now.other = Some("Go back to the mix");
+            let items = items(menu, &now);
+            let last = items.last().unwrap();
+            assert_eq!(
+                (&*last.name, &last.act),
+                ("Go back to the mix", &Act::OtherList)
+            );
         }
     }
 

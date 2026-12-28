@@ -67,6 +67,19 @@ struct Wanted {
     account: u64,
 }
 
+/// The way to a playlist or mix, and what someone hears there. It can be one of two.
+const fn words(is_mix: bool, has_two: bool) -> [&'static str; 2] {
+    match (is_mix, has_two) {
+        (true, false) => ["Go back to the mix", "The mix is there again"],
+        (true, true) => ["Go to the other mix", "The other mix is there now"],
+        (false, false) => ["Go back to your playlist", "Your playlist is there again"],
+        (false, true) => [
+            "Go to your other playlist",
+            "Your other playlist is there now",
+        ],
+    }
+}
+
 impl Player {
     /// Copies of these songs.
     fn chosen_songs(&self, which: Which) -> Vec<Song> {
@@ -369,8 +382,10 @@ impl Player {
         let settings = &mut self.settings;
         std::mem::swap(&mut settings.is_mix, &mut settings.is_other_mix);
         if self.status.state == State::Stopped {
-            // This one does not start the music when the last song of the other one has failed.
+            // This one does not start the music when the last song of the other one has failed, also
+            // when nobody has counted that.
             self.similar.over = Some(self.status.turn);
+            self.ended = self.last_end();
         } else if let Some(song) = self.similar.plays.clone() {
             // The list does not have to have it.
             self.list.hold(song);
@@ -378,12 +393,20 @@ impl Player {
         self.plan();
         self.scroll_to(0);
         self.show_current();
-        self.say(match (self.settings.is_mix, self.settings.is_other_mix) {
-            (true, false) => "The mix is there again",
-            (true, true) => "The other mix is there now",
-            (false, true) => "Your playlist is there again",
-            (false, false) => "Your other playlist is there now",
-        });
+        let [_, words] = words(self.settings.is_mix, self.has_two());
+        self.say(words);
+    }
+
+    /// What the menu calls the way to the other playlist or mix, if there is one.
+    pub(super) fn other_name(&self) -> Option<&'static str> {
+        let [name, _] = words(self.settings.is_other_mix, self.has_two());
+        (!self.similar.other.is_empty()).then_some(name)
+    }
+
+    /// Whether there are two playlists or two mixes. An empty one does not count.
+    fn has_two(&self) -> bool {
+        let is_same = self.settings.is_mix == self.settings.is_other_mix;
+        is_same && !self.list.is_empty() && !self.similar.other.is_empty()
     }
 
     /// Looks for similar songs once the last one of the playlist plays, or does not work, if

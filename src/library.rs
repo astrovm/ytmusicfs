@@ -238,9 +238,8 @@ impl Library {
 
     /// Like [`Self::load_saved`], for whoever is changing something.
     fn adopt_saved(&self) -> bool {
-        let unsaved = lock(&self.state).unsaved;
         let (folders, time) = self.saved_folders();
-        if unsaved.is_some_and(|unsaved| time <= unsaved) {
+        if self.is_unsaved(time) {
             return !folders.is_empty();
         }
         if folders.iter().all(|folder| folder.kind == Kind::LikedSongs) {
@@ -248,6 +247,12 @@ impl Library {
         }
         self.set_folders(folders);
         true
+    }
+
+    /// Whether the folders here are newer than those that were saved at this time.
+    fn is_unsaved(&self, time: f64) -> bool {
+        let unsaved = lock(&self.state).unsaved;
+        unsaved.is_some_and(|unsaved| time <= unsaved)
     }
 
     /// The folders on disk, and when they were saved. Every mount fetches them again, so old ones
@@ -300,21 +305,17 @@ impl Library {
             );
             folders.clone_from(&known);
         }
-        let is_saved = {
-            let mut state = lock(&self.state);
-            // Whoever asks for the folders again also wants the songs that failed a moment ago.
-            state.paused.clear();
-            state.unsaved.is_none()
-        };
+        // Whoever asks for the folders again also wants the songs that failed a moment ago.
+        lock(&self.state).paused.clear();
         info!("The library has {} folders", folders.len());
-        if is_unclear && is_saved && self.store.get_old(REGISTRY_KEY).is_some() {
-            // They do not get newer, so the next one who needs them can ask again.
-            return Ok(());
-        }
         // Whoever saves songs now would save them for the wrong folder.
         let _changing = lock(&self.changing);
         // Another process can have changed them since.
-        let (saved, _) = self.saved_folders();
+        let (saved, time) = self.saved_folders();
+        if is_unclear && !saved.is_empty() && !self.is_unsaved(time) {
+            // They do not get newer, so the next one who needs them can ask again.
+            return Ok(());
+        }
         // Tracks are saved by path, and another folder can have had this one until now.
         let is_new = |folder: &&Folder| folder.kind != Kind::LikedSongs && !is_only(folder, &saved);
         // Someone can have saved its tracks after everything was deleted, also the folders.
@@ -1912,6 +1913,15 @@ mod tests {
         repair_database(&database);
         assert_eq!(refresh(vec![page(1), page(4)]), (5, 2));
         assert_eq!(library.saved_folders().0.len(), 6);
+        // The next one did not fit either, and then another process has saved a newer one.
+        let database = break_database(&setup, "INSERT ON cache_entries");
+        assert_eq!(refresh(vec![page(4)]), (4, 1));
+        repair_database(&database);
+        let other = open(youtube, &setup.folder, PAUSE);
+        youtube.set_answers("FEmusic_liked_playlists", vec![page(6)]);
+        other.refresh_folders().unwrap();
+        assert_eq!(refresh(vec![page(1), page(5)]), (4, 2));
+        assert_eq!(library.saved_folders().0.len(), 7);
     }
 
     #[test]

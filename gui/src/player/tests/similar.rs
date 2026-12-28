@@ -178,6 +178,11 @@ fn a_playlist_is_not_lost_after_a_mix(cx: &TestAppContext) {
     stage.perform(Act::OtherList);
     assert_eq!(now(&stage).1, (false, false));
     assert_eq!(stage.words(), "Your other playlist is there now");
+    // An empty one does not count.
+    stage.perform(Act::Clear);
+    assert!(names(&mut stage, Menu::Now).contains(&"Go back to your playlist".into()));
+    stage.perform(Act::OtherList);
+    assert_eq!(stage.words(), "Your playlist is there again");
 }
 
 /// The song goes on, wherever it was in the playlist from before.
@@ -489,9 +494,11 @@ fn mix_without_music(cx: &TestAppContext) -> Stage {
     stage.perform(Act::GoOn);
     set_mix(&stage, "x y");
     stage.update(|player, _, cx| drop(player.mix_of(song("x"), cx)));
+    let mut asked = Vec::new();
     eventually("the end of the mix", || {
         stage.tick(1);
-        mixes(&stage) == ["y"]
+        asked.extend(mixes(&stage));
+        asked == ["x", "y"]
     });
     assert_eq!(stage.list(), "x! >y!");
     stage
@@ -512,6 +519,25 @@ fn similar_songs_stay_in_their_playlist(cx: &TestAppContext) {
     // Someone can be back before it comes.
     let playing = ("x! y! >tone".into(), State::Playing);
     assert_eq!(come(&mut stage), playing);
+}
+
+/// This happens when a song fails right after another one.
+#[gpui::test]
+fn another_playlist_does_not_get_a_failure(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a tone"), cx);
+    set_mix(&stage, "x y");
+    stage.update(|player, _, cx| drop(player.mix_of(song("x"), cx)));
+    assert_eq!(stage.list(), ">x y");
+    eventually("the failure", || stage.deck.status().end.is_some());
+    stage.update(|player, _, _| {
+        player.ask_deck();
+        player.change_list();
+    });
+    stage.tick(3);
+    assert_eq!(
+        (stage.list(), stage.state()),
+        ("a tone".into(), State::Stopped)
+    );
 }
 
 /// The song that plays is the last one of the mix, and of the playlist from before it.
