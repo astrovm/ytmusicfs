@@ -483,7 +483,7 @@ fn other_list(known: &Known) -> Vec<Item> {
     let name = if known.settings.is_other_mix {
         "Go back to the mix"
     } else {
-        "Go back to the playlist from before"
+        "Go back to your playlist"
     };
     let items = known.has_other.then(|| Item::new(name, Act::OtherList));
     items.into_iter().collect()
@@ -974,7 +974,7 @@ mod tests {
             &Act::Menu(Menu::Likes)
         ));
         for (is_other_mix, name) in [
-            (false, "Go back to the playlist from before"),
+            (false, "Go back to your playlist"),
             (true, "Go back to the mix"),
         ] {
             settings.is_other_mix = is_other_mix;

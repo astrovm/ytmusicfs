@@ -259,19 +259,30 @@ impl Repairer {
 
     /// Likes the replacement and removes the like of the dead track.
     pub fn apply_to_account(&self, repair: &Repair) -> Result<()> {
-        self.api.like(&repair.song.id)?;
-        self.api.remove_like(&repair.old_id)?;
+        let new = &repair.song.id;
+        self.api.like(new).with_context(|| unchanged(new))?;
+        self.take_like_back(&repair.old_id)?;
         self.apply_locally(repair);
         self.library.remove_like(&repair.old_id);
         Ok(())
     }
 
     pub fn remove_from_account(&self, id: &str, path: &str) -> Result<()> {
-        self.api.remove_like(id)?;
+        self.take_like_back(id)?;
         self.library.remove_liked_song(id);
         info!("Removed the dead track {path}");
         Ok(())
     }
+
+    fn take_like_back(&self, id: &str) -> Result<()> {
+        let result = self.api.remove_like(id);
+        result.with_context(|| unchanged(id))
+    }
+}
+
+/// What to say when the account does not change.
+fn unchanged(id: &str) -> String {
+    format!("Failed to update the like of {id}")
 }
 
 /// From the saved track, or from a file name such as "Artist - Title.m4a".
@@ -894,11 +905,16 @@ mod tests {
             song: song("One", &["Artist"]),
             dead_song: None,
         };
-        assert!(setup.repairer.apply_to_account(&repair).is_err());
+        let failed = |result: Result<()>, id: &str| {
+            let error = format!("{:#}", result.unwrap_err());
+            let expected = format!("Failed to update the like of {id}: HTTP 400");
+            assert!(error.starts_with(&expected), "{error}");
+        };
+        failed(setup.repairer.apply_to_account(&repair), &repair.song.id);
         // The old like stays as long as there is no new one.
         assert!(setup.youtube.requests("like/removelike").is_empty());
         setup.youtube.set_answers("like/removelike", refused);
-        assert!(setup.repairer.remove_from_account(DEAD, PATH).is_err());
+        failed(setup.repairer.remove_from_account(DEAD, PATH), DEAD);
         assert_eq!(ids(&setup.library), [DEAD]);
     }
 

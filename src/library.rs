@@ -291,7 +291,8 @@ impl Library {
         let known = self.folders();
         let mut folders = self.fetch_folders()?;
         // YouTube sometimes sends a part of the library, so a big loss must show up twice.
-        if lost_too_many(&known, &folders) && self.fetch_folders()? != folders {
+        let is_unclear = lost_too_many(&known, &folders) && self.fetch_folders()? != folders;
+        if is_unclear {
             warn!(
                 "YouTube Music returned {} folders and {} are saved; keeping the saved ones",
                 folders.len(),
@@ -302,6 +303,10 @@ impl Library {
         // Whoever asks for the folders again also wants the songs that failed a moment ago.
         lock(&self.state).paused.clear();
         info!("The library has {} folders", folders.len());
+        if is_unclear && self.store.get_old(REGISTRY_KEY).is_some() {
+            // They do not get newer, so the next one who needs them can ask again.
+            return Ok(());
+        }
         // Whoever saves songs now would save them for the wrong folder.
         let _changing = lock(&self.changing);
         // Another process can have changed them since.
@@ -1884,7 +1889,17 @@ mod tests {
             )
         };
         assert_eq!(refresh(vec![page(3), page(5)]), (5, 2));
+        // Nobody can say whether these are right, so they do not get newer.
+        let library = &setup.library;
+        age(&setup.folder, 31. * DAY);
+        assert_eq!(refresh(vec![page(3), page(5)]), (5, 2));
+        assert!(library.has_old_folders());
         assert_eq!(refresh(vec![page(4)]), (4, 1));
+        assert!(!library.has_old_folders());
+        // Another command has deleted them meanwhile.
+        library.store.clear();
+        assert_eq!(refresh(vec![page(1), page(4)]), (4, 2));
+        assert_eq!(library.saved_folders().0.len(), 5);
         assert_eq!(refresh(vec![page(2), page(2)]), (2, 2));
     }
 

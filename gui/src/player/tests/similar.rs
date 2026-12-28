@@ -26,6 +26,12 @@ fn turn(stage: &Stage) -> u64 {
     stage.deck.status().turn
 }
 
+/// Similar songs come, which the player has asked for in this turn.
+fn similar_come(player: &mut Player, turn: u64, songs: Vec<Song>) {
+    player.similar.continued = Some(turn);
+    player.add_similar(turn, songs);
+}
+
 /// The names in the menu of the song that plays.
 fn names(stage: &mut Stage, menu: Menu) -> Vec<String> {
     let player = stage.player.clone();
@@ -61,14 +67,14 @@ fn a_mix_goes_on_with_the_song_that_plays(cx: &TestAppContext) {
     assert!(turn(&stage) > before);
     // The songs from before are still there, and the music goes on.
     let before = turn(&stage);
-    let back = "Go back to the playlist from before";
+    let back = "Go back to your playlist";
     assert!(names(&mut stage, Menu::Now).contains(&back.into()));
     stage.perform(Act::OtherList);
     assert_eq!(
         (stage.list(), turn(&stage)),
         ("a tone >mono b".into(), before)
     );
-    assert_eq!(stage.words(), "The playlist from before is there again");
+    assert_eq!(stage.words(), "Your playlist is there again");
     assert!(names(&mut stage, Menu::Now).contains(&"Go back to the mix".into()));
     stage.perform(Act::OtherList);
     assert_eq!((stage.list(), turn(&stage)), (">mono y".into(), before));
@@ -250,7 +256,7 @@ fn a_song_that_left_the_playlist_has_no_similar_ones(cx: &TestAppContext) {
     settle_in(&mut stage);
     // It left while they were on their way.
     let turn = turn(&stage);
-    stage.update(|player, _, _| player.add_similar(turn, tunes("x")));
+    stage.update(|player, _, _| similar_come(player, turn, tunes("x")));
     assert_eq!((stage.list(), stage.state()), ("".into(), State::Playing));
 }
 
@@ -347,7 +353,7 @@ fn similar_songs_can_come_late(cx: &TestAppContext) {
     stage.update(|player, _, _| player.play(2));
     let now = turn(&stage);
     let add = |stage: &mut Stage, turn, songs| {
-        stage.update(|player, _, _| player.add_similar(turn, tunes(songs)));
+        stage.update(|player, _, _| similar_come(player, turn, tunes(songs)));
         stage.list()
     };
     // Nobody wants them anymore.
@@ -383,7 +389,7 @@ fn silence_after_a_song_stays(cx: &TestAppContext) {
     stage.until("the end", |player| player.status.end == Some(End::Finished));
     set_mix(&stage, "tone x");
     stage.perform(Act::GoOn);
-    stage.update(|player, _, _| player.add_similar(turn, tunes("x")));
+    stage.update(|player, _, _| similar_come(player, turn, tunes("x")));
     stage.tick(3);
     assert_eq!(
         (stage.list(), stage.state()),
@@ -464,6 +470,34 @@ fn a_failure_is_counted_before_the_music_goes_on(cx: &TestAppContext) {
     assert!(mixes(&stage).is_empty());
 }
 
+/// They were for the other playlist, and someone only wanted to see this one.
+#[gpui::test]
+fn similar_songs_for_the_other_playlist_come_too_late(cx: &TestAppContext) {
+    let mut stage = Stage::new(&settings("a"), cx);
+    stage.perform(Act::Play);
+    stage.until("the failure", |player| player.failures == 1);
+    stage.perform(Act::GoOn);
+    set_mix(&stage, "x y");
+    stage.update(|player, _, cx| drop(player.mix_of(song("x"), cx)));
+    assert_eq!(stage.list(), ">x y");
+    // The answer for the last one is on its way.
+    let wait = stage.fake.path("mix.wait");
+    std::fs::write(&wait, "").unwrap();
+    stage.fake.requests();
+    eventually("the request", || {
+        stage.tick(1);
+        mixes(&stage) == ["y"]
+    });
+    let turn = turn(&stage);
+    stage.perform(Act::OtherList);
+    stage.update(|player, _, _| player.add_similar(turn, tunes("tone")));
+    assert_eq!(
+        (stage.list(), stage.state()),
+        (">a!".into(), State::Stopped)
+    );
+    std::fs::remove_file(wait).unwrap();
+}
+
 /// Someone stops the music while the player looks for similar songs.
 #[gpui::test]
 fn stopped_music_does_not_go_on(cx: &TestAppContext) {
@@ -475,7 +509,7 @@ fn stopped_music_does_not_go_on(cx: &TestAppContext) {
         listen(&stage.deck, 3.5);
         stage.until("the end", |player| player.status.end == Some(End::Finished));
         stage.perform(act);
-        stage.update(|player, _, _| player.add_similar(turn, tunes("x")));
+        stage.update(|player, _, _| similar_come(player, turn, tunes("x")));
         let now = (stage.list(), stage.state());
         assert_eq!(now, (">tone".into(), State::Stopped));
     }
@@ -760,7 +794,7 @@ fn no_similar_song_is_left_out(cx: &TestAppContext) {
     stage.perform(Act::GoOn);
     let more: Vec<_> = (0..20).map(|_| "mono").collect();
     let more = tunes(&more.join(" "));
-    stage.update(|player, _, _| player.add_similar(turn, more));
+    stage.update(|player, _, _| similar_come(player, turn, more));
     assert_eq!(stage.state(), State::Playing);
     assert_eq!(stage.update(|player, _, _| left(player)), 19);
 }
@@ -799,7 +833,7 @@ fn similar_songs_get_another_chance(cx: &TestAppContext) {
     assert_eq!(asked(&stage), 0);
     stage.update(|player, _, _| {
         player.settings.repeats = true;
-        player.add_similar(turn, tunes("y"));
+        similar_come(player, turn, tunes("y"));
         player.settings.repeats = false;
     });
     stage.tick(3);

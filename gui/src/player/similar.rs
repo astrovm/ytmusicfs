@@ -51,7 +51,7 @@ pub struct Similar {
     /// The number of the last wish for music. A mix for an earlier one comes too late.
     pub wish: u64,
     /// The turn of the deck for which similar songs were looked for. Once is enough.
-    continued: Option<u64>,
+    pub continued: Option<u64>,
     /// The turn after which the music was over. What someone changes later does not start it.
     over: Option<u64>,
     /// The turn in which someone wanted silence after it.
@@ -365,6 +365,8 @@ impl Player {
             return;
         }
         self.list.swap(&mut self.similar.other);
+        // Similar songs that are on their way belong to the other one.
+        self.similar.continued = None;
         let settings = &mut self.settings;
         std::mem::swap(&mut settings.is_mix, &mut settings.is_other_mix);
         // The list does not have to have it.
@@ -378,7 +380,7 @@ impl Player {
         self.say(if self.settings.is_mix {
             "The mix is there again"
         } else {
-            "The playlist from before is there again"
+            "Your playlist is there again"
         });
     }
 
@@ -452,7 +454,8 @@ impl Player {
     pub(super) fn add_similar(&mut self, turn: u64, mut songs: Vec<Song>) {
         self.follow();
         // Someone can have changed everything meanwhile.
-        let is_last = self.status.turn == turn
+        let is_last = self.similar.continued == Some(turn)
+            && self.status.turn == turn
             && self.similar.stopped != Some(turn)
             && self.list.playing().is_some()
             && self.neighbor(true).is_none();

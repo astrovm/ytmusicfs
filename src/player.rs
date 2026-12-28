@@ -209,13 +209,14 @@ impl Player<'_> {
                 seconds,
                 liked,
             } => {
+                let failed = format!("Failed to update the like of {title}");
                 let song = Entry {
                     id: valid(&song)?,
                     title: Some(title),
                     artist,
                     duration: seconds,
                 };
-                self.like(&song, liked)?;
+                self.like(&song, liked).context(failed)?;
                 Value::Null
             }
             Task::Link { link } => self.follow(&link)?,
@@ -1095,7 +1096,8 @@ mod tests {
         }
         for (song, liked) in [("n2", true), ("a1", false)] {
             let error = window.error(like(song, liked));
-            assert!(error.starts_with("Failed to update the like of"), "{error}");
+            let expected = "Failed to update the like of New: HTTP 403 Forbidden: no";
+            assert!(error.starts_with(expected), "{error}");
         }
         assert_eq!(likes(&mut window), json!(["a1"]));
         assert_eq!(window.error(like("../x", true)), "This is not a song");

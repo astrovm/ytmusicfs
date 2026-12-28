@@ -178,8 +178,7 @@ impl Api {
     }
 
     fn rate(&self, endpoint: &str, id: &str) -> Result<()> {
-        self.call(endpoint, &json!({"target": {"videoId": id}}))
-            .with_context(|| format!("Failed to update the like of {id}"))?;
+        self.call(endpoint, &json!({"target": {"videoId": id}}))?;
         Ok(())
     }
 
@@ -552,29 +551,15 @@ mod tests {
         assert_eq!(ask(vec![unavailable(), html(), good()]), (None, 3));
         assert_eq!(ask(vec![Answer::Nothing, good()]), (None, 2));
         let (error, count) = ask(vec![unavailable()]);
-        let prefix = "Failed to update the like of a: ";
-        assert_eq!(
-            error.unwrap(),
-            format!("{prefix}HTTP 503 Service Unavailable")
-        );
+        assert_eq!(error.unwrap(), "HTTP 503 Service Unavailable");
         assert_eq!(count, ATTEMPTS);
         let (error, _) = ask(vec![html()]);
-        assert!(
-            error
-                .unwrap()
-                .starts_with(&format!("{prefix}The response is not JSON"))
-        );
+        assert!(error.unwrap().starts_with("The response is not JSON"));
         let (error, count) = ask(vec![refused(r#"{"error": {"message": "No such video"}}"#)]);
-        assert_eq!(
-            error.unwrap(),
-            format!("{prefix}HTTP 400 Bad Request: No such video")
-        );
+        assert_eq!(error.unwrap(), "HTTP 400 Bad Request: No such video");
         assert_eq!(count, 1);
         let (error, _) = ask(vec![refused("")]);
-        assert_eq!(
-            error.unwrap(),
-            format!("{prefix}HTTP 400 Bad Request: no reason given")
-        );
+        assert_eq!(error.unwrap(), "HTTP 400 Bad Request: no reason given");
     }
 
     #[test]
