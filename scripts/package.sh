@@ -87,6 +87,9 @@ case "${1:-}" in
         ;;
     --inside)
         target=$arch-unknown-linux-musl
+        # The mounted rust-toolchain.toml selects the compiler that needs this target.
+        rustup toolchain install --no-self-update
+        rustup target add "$target"
         cargo build --release --locked --target "$target" --package ytmusicfs
         # The window finds the libraries next to it by itself. An environment variable for them
         # would also reach yt-dlp and the file manager.

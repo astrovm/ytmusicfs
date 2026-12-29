@@ -13,5 +13,4 @@ RUN multiarch=$(uname -m)-linux-gnu musl=/usr/include/$(uname -m)-linux-musl \
 COPY --from=rust /usr/local/rustup /opt/rustup
 COPY --from=rust /usr/local/cargo/bin/ /usr/local/bin/
 ENV RUSTUP_HOME=/opt/rustup
-RUN rustup target add "$(uname -m)-unknown-linux-musl"
 WORKDIR /app
