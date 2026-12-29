@@ -704,6 +704,9 @@ impl SessionUnmounter {
     /// where unmounting is eager, as on macOS and the BSDs. The filesystem is then still
     /// mounted and served, and this can be called again. On macOS, what is still mounted
     /// when the session ends or is dropped is unmounted by force.
+    ///
+    /// With the experimental NFS backend for macOS, this waits up to ten seconds for someone
+    /// else who is unmounting the filesystem, and fails with `EBUSY` if they still are then.
     pub fn unmount(&mut self) -> io::Result<()> {
         try_umount(&self.mount)
     }
@@ -793,7 +796,9 @@ impl<FS: Filesystem> SessionEventLoop<FS> {
 /// On macOS a filesystem cannot be unmounted lazily. One that is still in use
 /// when this is dropped is unmounted by force, which fails whatever its users
 /// do from then on. Not on one of the session's own threads, which a forced
-/// unmount could wait for: dropped there, a filesystem in use stays mounted.
+/// unmount could wait for: dropped there, a filesystem in use stays mounted. So does one that
+/// someone else is unmounting, after a wait of ten seconds with the experimental NFS backend: it
+/// is served until they are done.
 #[derive(Debug)]
 pub struct BackgroundSession {
     /// Which spawned session this is, as recorded in `CURRENT_SESSION`

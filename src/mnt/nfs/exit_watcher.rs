@@ -249,7 +249,8 @@ pub(super) struct ExitWatcher {
 
 impl ExitWatcher {
     /// Forks the watcher, which once this process has gone unmounts the filesystem as `table`
-    /// lists it, reading it again every `interval` until it lists the filesystem nowhere
+    /// lists it, reading it again every `interval` until it lists the filesystem nowhere, twice in
+    /// a row
     pub(super) fn spawn(mut table: impl Table, interval: Duration) -> io::Result<Self> {
         // With no pipe2 on macOS, a program that another thread starts meanwhile may hold an end
         let (output, input) = nix::unistd::pipe()?;
@@ -576,8 +577,8 @@ mod test {
     }
 
     /// A table that lists the filesystem as `listings` say in turn, the last of them from then
-    /// on, and notes what it was asked. Its last listing is to end the watcher, as one that a
-    /// killed test leaves behind must
+    /// on, and notes what it was asked. Its last listing, read twice, is to end the watcher, as
+    /// one that a killed test leaves behind must
     struct StandIn {
         listings: &'static [Option<Listed>],
         asked: NonNull<Asked>,

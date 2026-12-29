@@ -420,7 +420,8 @@ impl PendingMount {
                 let is_it = volume
                     .as_ref()
                     .map(|volume| move |mounted: &Mounted| mounted == volume);
-                mount_table::unmount_filesystem(mountpoint, is_it, how)?
+                let mounts = mount_table::mounts();
+                mount_table::unmount_filesystem(mounts.as_deref(), mountpoint, is_it, how)?
             }
             // unmount(2) finds nothing mounted yet. The mount fails once the session has ended
             Progress::Mounting | Progress::Ended => Unmounted::Before,

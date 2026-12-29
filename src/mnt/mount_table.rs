@@ -110,8 +110,9 @@ pub(crate) enum Unmounted {
     Before,
 }
 
-/// Unmounts the filesystem that was mounted on `mountpoint`, which `is_it` tells from every
-/// other. One that nothing tells from another is taken to be what the path names.
+/// Unmounts the filesystem that is mounted on `mountpoint` in `mounts`, the table as it was just
+/// read, if it could be. `is_it` tells it from every other. One that nothing tells from another is
+/// taken to be what the path names.
 ///
 /// unmount(2) takes the path alone, and unmounts whatever that names: so the table is asked
 /// first whether it still names the filesystem.
@@ -121,6 +122,7 @@ pub(crate) enum Unmounted {
 /// which fails what its users are doing. Only where the table tells that the path names it,
 /// though: force is not for a filesystem that may be someone else's
 pub(crate) fn unmount_filesystem(
+    mounts: Option<&[Mounted]>,
     mountpoint: &CStr,
     is_it: Option<impl Fn(&Mounted) -> bool>,
     how: Unmount,
@@ -128,8 +130,8 @@ pub(crate) fn unmount_filesystem(
     use nix::mount::MntFlags;
 
     let presence = is_it
-        .zip(mounts())
-        .map(|(is_it, mounts)| presence(&mounts, mountpoint, is_it));
+        .zip(mounts)
+        .map(|(is_it, mounts)| presence(mounts, mountpoint, is_it));
     match presence {
         Some(Presence::Gone) => return Ok(Unmounted::Before),
         Some(Presence::Covered) => {

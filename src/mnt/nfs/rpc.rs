@@ -1036,7 +1036,15 @@ mod test {
         let mut second = UnixStream::connect(socket_dir.socket()).unwrap();
         call_over(&mut second, 0).unwrap();
         drop(first);
-        std::thread::sleep(Duration::from_millis(100));
+        let connections = || stop_handle.connections.open.lock().len();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while connections() > 1 {
+            assert!(
+                Instant::now() < deadline,
+                "a client that has gone is served"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(stop_handle.has_client());
         // Gone at once, though its last call goes on
         write_record(&mut second, &call(9, 400_000, 7, 4, None)).unwrap();
@@ -1046,7 +1054,7 @@ mod test {
             assert!(Instant::now() < deadline, "a client that has gone is there");
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(stop_handle.connections.open.lock().len(), 1);
+        assert_eq!(connections(), 1);
         echo.let_go();
         stop_handle.stop();
         running.join().unwrap();

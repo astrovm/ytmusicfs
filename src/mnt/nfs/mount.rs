@@ -106,12 +106,6 @@ impl Shared {
         ours.map_or(&self.mountpoint, |mounted| &mounted.on)
     }
 
-    /// The path to unmount it by now
-    fn current_mountpoint(&self) -> CString {
-        let mounts = mount_table::mounts().unwrap_or_default();
-        self.mounted_on(&mounts).to_owned()
-    }
-
     /// What the mount table says of this mount, where it can be read. Asks nothing of the
     /// mount itself, which could block on the server
     fn presence(&self) -> Option<Presence> {
@@ -294,8 +288,14 @@ impl MountImpl {
                 let ours = |mounted: &Mounted| shared.is_mounted_as(mounted);
                 let deadline = Instant::now() + UNMOUNT_WAIT;
                 let unmounted = loop {
-                    let mountpoint = shared.current_mountpoint();
-                    let unmounted = mount_table::unmount_filesystem(&mountpoint, Some(ours), how);
+                    let mounts = mount_table::mounts();
+                    let mountpoint = shared.mounted_on(mounts.as_deref().unwrap_or_default());
+                    let unmounted = mount_table::unmount_filesystem(
+                        mounts.as_deref(),
+                        mountpoint,
+                        Some(ours),
+                        how,
+                    );
                     // Someone else's unmount may not be over: see `Shared::is_unmounted`. Once it
                     // is, the client has gone, or the table lists the filesystem again
                     if unmounted != Ok(Unmounted::Before) || !shared.service.has_client() {
@@ -391,11 +391,10 @@ fn watch(shared: &Shared) {
 fn unmount_unserved(shared: &Shared) {
     // By force, as an orderly unmount would wait for a server that has stopped: so only
     // where the mount table tells that the path names this mount
-    if shared.presence() == Some(Presence::Mounted) {
-        let _ = nix::mount::unmount(
-            shared.current_mountpoint().as_c_str(),
-            nix::mount::MntFlags::MNT_FORCE,
-        );
+    let mounts = mount_table::mounts().unwrap_or_default();
+    if shared.presence_in(&mounts) == Presence::Mounted {
+        let force = nix::mount::MntFlags::MNT_FORCE;
+        let _ = nix::mount::unmount(shared.mounted_on(&mounts), force);
     }
 }
 
