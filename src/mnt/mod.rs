@@ -138,8 +138,8 @@ pub(crate) enum Unmount {
     Orderly,
     /// The mount is given up with this unmount, and nothing is left to try another with: a
     /// filesystem that it fails for, as one in use, is unmounted by force, which fails what
-    /// its users are doing. Not one that someone else goes on unmounting: that is left to them,
-    /// and served meanwhile
+    /// its users are doing. With the experimental NFS backend, one that someone else goes on
+    /// unmounting is left to them, and served meanwhile
     Final,
 }
 

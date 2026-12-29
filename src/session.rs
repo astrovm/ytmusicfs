@@ -796,9 +796,9 @@ impl<FS: Filesystem> SessionEventLoop<FS> {
 /// On macOS a filesystem cannot be unmounted lazily. One that is still in use
 /// when this is dropped is unmounted by force, which fails whatever its users
 /// do from then on. Not on one of the session's own threads, which a forced
-/// unmount could wait for: dropped there, a filesystem in use stays mounted. So does one that
-/// someone else is unmounting, after a wait of ten seconds with the experimental NFS backend: it
-/// is served until they are done.
+/// unmount could wait for: dropped there, a filesystem in use stays mounted. With the experimental
+/// NFS backend, one that someone else is still unmounting after ten seconds is
+/// left to them, and served until they are done.
 #[derive(Debug)]
 pub struct BackgroundSession {
     /// Which spawned session this is, as recorded in `CURRENT_SESSION`
