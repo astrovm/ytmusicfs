@@ -30,10 +30,13 @@ use crate::mnt::Unmount;
 use crate::mnt::mount_table;
 use crate::mnt::mount_table::Mounted;
 use crate::mnt::mount_table::Presence;
+use crate::mnt::mount_table::Unmounted;
 
 const MOUNT_NFS: &str = "/sbin/mount_nfs";
 /// How often the mount table is checked for an unmount by someone else
 const WATCH_INTERVAL: Duration = Duration::from_millis(100);
+/// How often `umount_impl` checks whether an unmount by someone else is over
+const UNMOUNT_INTERVAL: Duration = Duration::from_millis(1);
 /// How long `Mount::new` waits to see whether `mount_nfs` fails before the session could
 /// answer it
 const EARLY_FAILURE_WAIT: Duration = Duration::from_secs(10);
@@ -104,6 +107,16 @@ impl Shared {
     /// mount is harmless, ending a live one not
     fn is_mounted(&self) -> bool {
         self.presence() != Some(Presence::Gone)
+    }
+
+    /// Whether the filesystem has been unmounted, and nothing asks anything of the server any more.
+    ///
+    /// The mount table leaves a mount out from the moment someone starts to unmount it. But the
+    /// client goes on: it closes its session with the server, and an unmount that fails, as of a
+    /// filesystem in use, leaves it mounted. Were the server to stop meanwhile, macOS would wait
+    /// for it until its dead timeout. It is done with the server once it closes its connection
+    fn is_unmounted(&self) -> bool {
+        !self.is_mounted() && !self.service.has_client()
     }
 }
 
@@ -259,8 +272,16 @@ impl MountImpl {
                 // One that someone else unmounted since the watcher last looked is left
                 // alone, with whatever is mounted there by now
                 let ours = |mounted: &Mounted| shared.is_mounted_as(mounted);
-                let unmounted =
-                    mount_table::unmount_filesystem(&shared.mountpoint, Some(ours), how);
+                let unmounted = loop {
+                    let unmounted =
+                        mount_table::unmount_filesystem(&shared.mountpoint, Some(ours), how);
+                    // Someone else's unmount may not be over: see `Shared::is_unmounted`. Once it
+                    // is, the filesystem is either gone or listed again
+                    if unmounted != Ok(Unmounted::Before) || !shared.service.has_client() {
+                        break unmounted;
+                    }
+                    std::thread::sleep(UNMOUNT_INTERVAL);
+                };
                 if let Err(err) = unmounted {
                     // Still mounted, and still served: the watcher ends the session once
                     // whoever holds it busy lets go and it is unmounted
@@ -314,12 +335,18 @@ fn mount_and_watch(shared: &Shared, mut command: Command) {
     }
     info!("Mounted {:?}", shared.mountpoint);
     state.phase = Phase::Mounted;
+    drop(state);
     shared.changed.notify_all();
+    watch(shared);
+}
 
+/// Waits for the filesystem to be unmounted, and ends the session if that was by someone else
+fn watch(shared: &Shared) {
+    let mut state = shared.state.lock();
     loop {
         match state.phase {
             Phase::Mounted => {
-                if !shared.is_mounted() {
+                if shared.is_unmounted() {
                     state.phase = Phase::Unmounted;
                     drop(state);
                     shared.changed.notify_all();
@@ -364,5 +391,87 @@ fn run_mount_nfs(shared: &Shared, command: &mut Command) -> Result<(), String> {
         // whether the filesystem is mounted is what there is to go by
         Err(_) if shared.is_mounted() => Ok(()),
         Err(err) => Err(format!("waiting for {MOUNT_NFS}: {err}")),
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use std::os::unix::net::UnixStream;
+
+    use super::*;
+
+    /// Far longer than anything here takes
+    const FINISHED_WITHIN: Duration = Duration::from_secs(10);
+
+    /// A mount that the mount table does not list, as one that someone else is unmounting, and
+    /// its client, which is connected to the server still
+    fn being_unmounted() -> (Arc<Shared>, UnixStream) {
+        let options = [MountOption::FSName("fs".to_string())];
+        let (_, service) = Service::start(&options, SessionACL::Owner).unwrap();
+        let client = UnixStream::connect(service.socket()).unwrap();
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                phase: Phase::Mounted,
+                error: None,
+            }),
+            changed: Condvar::new(),
+            source: format!("<{}>:{}", service.socket().display(), service.export_path()),
+            service,
+            mountpoint: c"/nothing/is/mounted/here".to_owned(),
+            _exit_watcher: None,
+        });
+        let deadline = Instant::now() + FINISHED_WITHIN;
+        while !shared.service.has_client() {
+            assert!(Instant::now() < deadline, "the server took no client");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!shared.is_mounted());
+        (shared, client)
+    }
+
+    /// Checks that `work` waits for the client to go, and is served until then
+    fn ends_with_the_client(
+        shared: &Arc<Shared>,
+        client: UnixStream,
+        work: impl FnOnce() + Send + 'static,
+    ) {
+        let running = std::thread::spawn(work);
+        std::thread::sleep(3 * WATCH_INTERVAL);
+        assert!(!running.is_finished());
+        assert!(shared.service.has_client(), "the server has stopped");
+        assert_ne!(shared.phase(), Phase::Unmounted);
+        drop(client);
+        let deadline = Instant::now() + FINISHED_WITHIN;
+        while !running.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "waits, though the client has gone"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        running.join().unwrap();
+        assert_eq!(shared.phase(), Phase::Unmounted);
+        // Stopped: it takes no other client
+        shared.service.join();
+        assert!(UnixStream::connect(shared.service.socket()).is_err());
+    }
+
+    #[test]
+    fn a_mount_is_served_until_someone_elses_unmount_is_over() {
+        let (shared, client) = being_unmounted();
+        let watched = shared.clone();
+        ends_with_the_client(&shared, client, move || watch(&watched));
+    }
+
+    #[test]
+    fn unmounting_waits_until_someone_elses_unmount_is_over() {
+        for how in [Unmount::Orderly, Unmount::Final] {
+            let (shared, client) = being_unmounted();
+            let mut mount = MountImpl {
+                shared: shared.clone(),
+                watcher: None,
+            };
+            ends_with_the_client(&shared, client, move || mount.umount_impl(how).unwrap());
+        }
     }
 }

@@ -122,6 +122,12 @@ impl Service {
         self.transport.submitted()
     }
 
+    /// Whether an NFS client is connected, as macOS's is from before the filesystem is mounted
+    /// until it has been unmounted
+    pub(crate) fn has_client(&self) -> bool {
+        self.stop_handle.has_client()
+    }
+
     /// Ends the session as `stop` does, but so that it reports an error
     pub(crate) fn fail(&self) {
         self.transport.fail();
@@ -187,6 +193,7 @@ mod test {
         assert!(service.submitted() >= 1);
         service.stop();
         service.join();
+        assert!(!service.has_client());
         session.join().unwrap();
         assert!(null_call(service.socket()).is_err());
     }

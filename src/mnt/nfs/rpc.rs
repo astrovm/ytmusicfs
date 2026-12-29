@@ -294,6 +294,9 @@ struct Connection {
     stream: UnixStream,
     /// Held while a reply is written, so that replies do not mix
     writing: Mutex<()>,
+    /// The client may send more calls: not once it has closed the connection, though the calls it
+    /// sent before may still be being answered
+    reading: AtomicBool,
 }
 
 /// A call, when it was read, and what the program said of it then: see `Program::arrived`
@@ -408,6 +411,7 @@ impl Connection {
         Self {
             stream,
             writing: Mutex::new(()),
+            reading: AtomicBool::new(true),
         }
     }
 
@@ -449,6 +453,7 @@ impl Connection {
                 }
             }
         }
+        self.reading.store(false, Ordering::SeqCst);
         // The workers end once they have answered what was read
         for Workers { calls, threads } in [workers, priority_workers] {
             drop(calls);
@@ -546,6 +551,13 @@ impl Connections {
             .retain(|open| !Arc::ptr_eq(open, connection));
     }
 
+    /// Whether any client may send more calls
+    fn has_client(&self) -> bool {
+        let open = self.open.lock();
+        open.iter()
+            .any(|connection| connection.reading.load(Ordering::SeqCst))
+    }
+
     /// Ends every connection and takes no more. False if already stopped
     fn stop(&self) -> bool {
         if self.stopped.swap(true, Ordering::SeqCst) {
@@ -558,7 +570,7 @@ impl Connections {
     }
 }
 
-/// Stops a running `Server`
+/// Stops a running `Server`, and tells whether anyone needs it still
 #[derive(Debug, Clone)]
 pub(crate) struct StopHandle {
     connections: Arc<Connections>,
@@ -567,6 +579,12 @@ pub(crate) struct StopHandle {
 }
 
 impl StopHandle {
+    /// Whether a client is connected. One that has closed its connection is not, even while calls
+    /// that it sent before are being answered: it does not wait for them
+    pub(crate) fn has_client(&self) -> bool {
+        self.connections.has_client()
+    }
+
     /// Stops taking connections and ends those open. A call being answered is finished,
     /// though its reply has nowhere to go
     pub(crate) fn stop(&self) {
@@ -1003,6 +1021,33 @@ mod test {
         for _ in 0..TOGETHER {
             assert!(read_record(&mut stream).unwrap().ends_with(&[1]));
         }
+        stop_handle.stop();
+        running.join().unwrap();
+    }
+
+    #[test]
+    fn a_client_is_there_until_it_closes_its_connection() {
+        let (socket_dir, stop_handle, running, echo) = serve_echo();
+        assert!(!stop_handle.has_client());
+        let mut first = UnixStream::connect(socket_dir.socket()).unwrap();
+        call_over(&mut first, 0).unwrap();
+        assert!(stop_handle.has_client());
+        // One of two
+        let mut second = UnixStream::connect(socket_dir.socket()).unwrap();
+        call_over(&mut second, 0).unwrap();
+        drop(first);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(stop_handle.has_client());
+        // Gone at once, though its last call goes on
+        write_record(&mut second, &call(9, 400_000, 7, 4, None)).unwrap();
+        drop(second);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while stop_handle.has_client() {
+            assert!(Instant::now() < deadline, "a client that has gone is there");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!*echo.let_go.lock());
+        echo.let_go();
         stop_handle.stop();
         running.join().unwrap();
     }
