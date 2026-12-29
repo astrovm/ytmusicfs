@@ -244,16 +244,24 @@ gone() {
     fail "$2"
 }
 # The first failed test of a mutant ends the program, and nobody waits for the others.
-mkdir -p "$work/changed/gui/src" "$work/changed/milkdrop"
-echo 'fn a() { /* ~ changed by cargo-mutants ~ */ }' >"$work/changed/gui/src/a.rs"
-for folder in . gui milkdrop; do
+mkdir -p "$work/changed"/{,gui/,milkdrop/}src
+while read -r source folder; do
+    rm -f "$work/changed"/{,gui/,milkdrop/}src/a.rs
+    echo 'fn a() { /* ~ changed by cargo-mutants ~ */ }' >"$work/changed/$source/a.rs"
     # shellcheck disable=SC2016
     expect_code 101 timeout 30 env --chdir="$work/changed/$folder" "$work/runner" bash -c 'echo $$ >"$1"
         echo "test a ... ok"; echo "test b ... FAILED"; exec sleep 60' _ "$work/started"
     [[ $(grep '^test ' "$work/output") == $'test a ... ok\ntest b ... FAILED' ]] || fail "wrong results: $(cat "$work/output")"
     gone "$(cat "$work/started")" 'a program goes on after a failed test'
     rm "$work/started"
-done
+done <<'FOLDERS'
+src .
+src gui
+gui/src .
+gui/src milkdrop
+milkdrop/src .
+milkdrop/src gui
+FOLDERS
 # Unchanged code goes on, and says at the end why a test failed.
 expect_code 9 "$work/runner" bash -c 'echo "test b ... FAILED"; sleep 0.2; echo why; exit 9'
 grep -Fxq why "$work/output" || fail 'nobody knows why the unchanged code fails'
@@ -273,11 +281,22 @@ expect_code 0 timeout 10 "$work/runner" bash -c 'setsid bash -c "echo \$\$ >\"\$
     until [[ -s $1 ]]; do sleep 0.05; done' _ "$work/started"
 gone "$(cat "$work/started")" 'a process that left the group goes on'
 rm "$work/started"
+# Neither does one with another environment, as every program has while it starts.
+# shellcheck disable=SC2016
+expect_code 0 "$work/runner" bash -c 'env -u TMPDIR sleep 20 </dev/null >/dev/null 2>&1 &
+    echo $! >"$1"' _ "$work/started"
+gone "$(cat "$work/started")" 'a process of the group goes on'
+rm "$work/started"
 # A test that ignores SIGTERM ends too, with everything it mounted, and nothing else.
 cat >"$work/bin/findmnt" <<'FINDMNT'
 #!/bin/bash
 [[ -z ${INTERRUPT:-} ]] || kill -TERM "$PPID"
-printf '%s\n' /home/me/music "$TMPDIR/a" "$TMPDIR/b"
+if [[ -n ${LATE:-} && $(wc -l <"$LATE") -lt ${LATE_COUNT:-1} ]]; then
+    sleep 20 </dev/null >/dev/null 2>&1 &
+    echo $! >>"$LATE"
+fi
+echo /home/me/music
+for folder in "$TMPDIR"/{a,b}; do grep -Fq " $folder" "$CALLS" || echo "$folder"; done
 FINDMNT
 cat >"$work/bin/umount" <<'UMOUNT'
 #!/bin/bash
@@ -291,7 +310,7 @@ FUSERMOUNT
 chmod +x "$work"/bin/{findmnt,umount,fusermount3}
 : >"$work/calls"
 # shellcheck disable=SC2016
-"$work/runner" bash -c 'trap "" TERM; echo "test d ... ok"; sleep 0.2; echo "$TMPDIR $$" >"$1"
+"$work/runner" bash -c 'trap "" TERM; echo "test d ... ok"; setsid sleep 20 & sleep 0.2; echo "$TMPDIR $$" >"$1"
     while :; do sleep 0.1; done' _ "$work/started" >"$work/output" 2>&1 &
 running=$!
 until [[ -s $work/started ]]; do sleep 0.05; done
@@ -308,6 +327,16 @@ fusermount3 -uz $folder/b" ]] || fail "wrong mounts removed: $(cat "$work/calls"
 # The limit can end while the runner cleans up.
 expect_code 101 env --chdir="$work/changed" INTERRUPT=1 "$work/runner" bash -c 'echo "test b ... FAILED"; sleep 60'
 [[ -z $(ls -A "$work/tmp") ]] || fail 'something is left after a signal'
+# So can something that left the group start another program.
+late() {
+    : >"$work/late"
+    expect_code 101 timeout 30 env --chdir="$work/changed" LATE="$work/late" LATE_COUNT="$1" "$work/runner" \
+        bash -c 'setsid sleep 20 </dev/null >/dev/null 2>&1 & sleep 0.1; echo "test b ... FAILED"; sleep 60'
+}
+late 1
+gone "$(cat "$work/late")" 'something that started during the cleaning goes on'
+late 1000
+[[ $(wc -l <"$work/late") -lt 1000 ]] || fail 'the cleaning goes on without end'
 # Each test program has its own mount table where that is possible.
 cat >"$work/bin/unshare" <<'UNSHARE'
 #!/bin/bash

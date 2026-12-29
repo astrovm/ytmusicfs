@@ -13,12 +13,18 @@ finish() {
     trap - EXIT
     # The limit can end while this cleans up.
     trap '' TERM
-    # Whatever the test started has its folder in the environment, also after leaving its group.
-    mapfile -t left < <(grep -lzs "^TMPDIR=$TMPDIR" /proc/[0-9]*/environ | grep -o '[0-9]\+')
-    kill -KILL "${left[@]}" 2>/dev/null
-    # A test that is killed while it reads its own mount waits for that mount forever.
-    findmnt --raw --noheadings --output TARGET | grep -F "$TMPDIR/" | while read -r folder; do
-        umount --force --lazy "$folder" 2>/dev/null || fusermount3 -uz "$folder"
+    [[ -z ${program:-} ]] || kill -KILL -- "-$program" 2>/dev/null
+    # What left the group of the test has its folder in the environment. Something can start
+    # while this looks, so it looks until nothing is left.
+    for _ in {1..20}; do
+        mapfile -t left < <(export -n TMPDIR; grep -lzs "^TMPDIR=$TMPDIR" /proc/[0-9]*/environ)
+        kill -KILL "${left[@]//[!0-9]/}" 2>/dev/null
+        found=$?
+        # A test that is killed while it reads its own mount waits for that mount forever.
+        findmnt --raw --noheadings --output TARGET | grep -F "$TMPDIR/" | while read -r folder; do
+            umount --force --lazy "$folder" 2>/dev/null || fusermount3 -uz "$folder"
+        done
+        [[ $found == 0 ]] || break
     done
     rm -rf --one-file-system "$TMPDIR"
     exit "$1"
@@ -47,7 +53,8 @@ reader=$!
 # the runner down, which loses every mutant in the part. With one, the test aborts and the
 # mutant counts as caught. The tests of the window reserve 9 GiB, and a hosted runner has 16.
 prlimit --as=$((12 << 30)) "$@" </dev/null >"$TMPDIR/results" &
-wait $!
+program=$!
+wait "$program"
 status=$?
 # The last lines. Something that the test left behind can hold the output open for longer.
 for _ in {1..20}; do
