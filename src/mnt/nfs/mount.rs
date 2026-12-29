@@ -420,8 +420,17 @@ fn run_mount_nfs(shared: &Shared, command: &mut Command) -> Result<(), String> {
 #[cfg(test)]
 mod test {
     use std::os::unix::net::UnixStream;
+    use std::time::UNIX_EPOCH;
 
     use super::*;
+    use crate::Config;
+    use crate::FileAttr;
+    use crate::FileHandle;
+    use crate::FileType;
+    use crate::Filesystem;
+    use crate::INodeNo;
+    use crate::ReplyAttr;
+    use crate::Request;
 
     /// Far longer than anything here takes
     const FINISHED_WITHIN: Duration = Duration::from_secs(10);
@@ -507,6 +516,60 @@ mod test {
         let others = [other, kind];
         assert_eq!(shared.mounted_on(&others), &*shared.mountpoint);
         assert_eq!(shared.presence_in(&others), Presence::Gone);
+    }
+
+    /// An empty root
+    struct RootFs;
+
+    impl Filesystem for RootFs {
+        fn getattr(
+            &self,
+            _req: &Request,
+            _ino: INodeNo,
+            _fh: Option<FileHandle>,
+            reply: ReplyAttr,
+        ) {
+            let attr = FileAttr {
+                ino: INodeNo::ROOT,
+                size: 0,
+                blocks: 0,
+                atime: UNIX_EPOCH,
+                mtime: UNIX_EPOCH,
+                ctime: UNIX_EPOCH,
+                crtime: UNIX_EPOCH,
+                kind: FileType::Directory,
+                perm: 0o755,
+                nlink: 1,
+                uid: nix::unistd::geteuid().as_raw(),
+                gid: nix::unistd::getegid().as_raw(),
+                rdev: 0,
+                flags: 0,
+                blksize: 512,
+            };
+            reply.attr(&Duration::from_secs(1), &attr);
+        }
+    }
+
+    /// Where a rename has moved it, and no other mount
+    #[test]
+    fn a_mount_that_nothing_is_going_to_serve_is_unmounted() {
+        let dir = tempfile::tempdir().unwrap();
+        let on = dir.path().canonicalize().unwrap();
+        let on = CString::new(on.as_os_str().as_bytes()).unwrap();
+        let _session = crate::spawn_mount(RootFs, dir.path(), &Config::default()).unwrap();
+        let listed = || Mounted::on(&mount_table::mounts().unwrap(), &on).cloned();
+        let mounted = listed().unwrap();
+
+        let (mut shared, _client) = being_unmounted();
+        let unserved = Arc::get_mut(&mut shared).unwrap();
+        let elsewhere = std::mem::replace(&mut unserved.mountpoint, on.clone());
+        unmount_unserved(unserved);
+        assert_eq!(listed(), Some(mounted.clone()), "another mount");
+
+        unserved.mountpoint = elsewhere;
+        unserved.source = mounted.from.into_string().unwrap();
+        unmount_unserved(unserved);
+        assert_eq!(listed(), None);
     }
 
     /// Someone else's unmount can wait for whoever unmounts here, as for a callback of the

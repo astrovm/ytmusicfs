@@ -458,7 +458,11 @@ mod auto_unmount {
         let _ = std::io::stdin().read_line(&mut String::new());
         // SAFETY: no more than a signal sent
         unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
-        unreachable!("killed");
+        // This thread may run on for a moment. Were it to close the file then, it would wait for
+        // the session's threads, which have ended, and the process with it: see `exit_watcher`
+        loop {
+            std::thread::park();
+        }
     }
 
     /// A child process that has mounted on `mountpoint`, and is ready to be killed
