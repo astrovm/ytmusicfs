@@ -867,6 +867,11 @@ fn a_video_can_have_its_own_window(cx: &TestAppContext) {
     press(&mut stage, "Show the video");
     stage.see_video();
     assert_eq!(title(&stage), Some("Video".into()));
+    // The desktop hears a name once, and not with each picture.
+    let rename = |window: &mut Window, _: &mut App| window.set_window_title("Heard");
+    stage.other().update(rename);
+    stage.pictures(3);
+    assert_eq!(title(&stage), Some("Heard".into()));
     for (name, expected) in [
         ("Previous", false),
         ("Next", false),

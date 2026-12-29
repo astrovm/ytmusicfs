@@ -594,10 +594,15 @@ pub mod tests {
         assert_eq!((picture.width, picture.height), (35, 19));
         assert_eq!(picture.pixels.len(), 35 * 19 * 4);
         let (pixels, _) = picture.pixels.as_chunks::<4>();
-        for row in pixels.chunks(35) {
-            for (column, expected) in [(0, [0, 0, 255]), (15, [0, 0, 255]), (34, [255, 0, 0])] {
-                for (found, expected) in row[column].iter().zip(expected) {
-                    assert!(found.abs_diff(expected) < 12, "{column} {:?}", row[column]);
+        // The file has a mix of them between both.
+        let [red, blue, green, white] = [[0, 0, 255], [255, 0, 0], [0, 255, 0], [255; 3]];
+        for (rows, left, right) in [(0..9, red, blue), (12..19, green, white)] {
+            for row in rows {
+                for (column, expected) in [(0, left), (15, left), (34, right)] {
+                    let found = pixels[row * 35 + column];
+                    let mut parts = found.iter().zip(expected);
+                    let is_right = parts.all(|(found, expected)| found.abs_diff(expected) < 12);
+                    assert!(is_right, "{row} {column} {found:?}");
                 }
             }
         }
