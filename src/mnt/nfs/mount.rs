@@ -1,5 +1,6 @@
 //! Mounting and unmounting through `mount_nfs`.
 
+use std::ffi::CStr;
 use std::ffi::CString;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -14,6 +15,7 @@ use std::time::Instant;
 use log::debug;
 use log::error;
 use log::info;
+use nix::errno::Errno;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
@@ -37,6 +39,9 @@ const MOUNT_NFS: &str = "/sbin/mount_nfs";
 const WATCH_INTERVAL: Duration = Duration::from_millis(100);
 /// How often `umount_impl` checks whether an unmount by someone else is over
 const UNMOUNT_INTERVAL: Duration = Duration::from_millis(1);
+/// How long `umount_impl` waits for that, which usually takes some milliseconds. Not for good, as
+/// that unmount may itself wait for whoever called `umount_impl`
+const UNMOUNT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 10 });
 /// How long `Mount::new` waits to see whether `mount_nfs` fails before the session could
 /// answer it
 const EARLY_FAILURE_WAIT: Duration = Duration::from_secs(10);
@@ -69,6 +74,7 @@ struct Shared {
     state: Mutex<State>,
     changed: Condvar,
     service: Service,
+    /// Where it was mounted. See `mounted_on` for where it is
     mountpoint: CString,
     /// What is mounted, as the mount table names it: the server and its export
     source: String,
@@ -88,19 +94,33 @@ impl Shared {
         self.state.lock().phase
     }
 
-    /// Whether `mounted` is this mount, which its server and export tell from every other
+    /// Whether `mounted` is this mount, which its server and export tell from every other. Not its
+    /// mount point: who renames a directory above that moves the mount along
     fn is_mounted_as(&self, mounted: &Mounted) -> bool {
-        mounted.fstype.as_c_str() == c"nfs"
-            && mounted.on == self.mountpoint
-            && mounted.from.to_bytes() == self.source.as_bytes()
+        mounted.fstype.as_c_str() == c"nfs" && mounted.from.to_bytes() == self.source.as_bytes()
+    }
+
+    /// The path that this mount is on in `mounts`, or was mounted on if they do not list it
+    fn mounted_on<'a>(&'a self, mounts: &'a [Mounted]) -> &'a CStr {
+        let ours = mounts.iter().find(|mounted| self.is_mounted_as(mounted));
+        ours.map_or(&self.mountpoint, |mounted| &mounted.on)
+    }
+
+    /// The path to unmount it by now
+    fn current_mountpoint(&self) -> CString {
+        let mounts = mount_table::mounts().unwrap_or_default();
+        self.mounted_on(&mounts).to_owned()
     }
 
     /// What the mount table says of this mount, where it can be read. Asks nothing of the
     /// mount itself, which could block on the server
     fn presence(&self) -> Option<Presence> {
-        let mounts = mount_table::mounts()?;
+        Some(self.presence_in(&mount_table::mounts()?))
+    }
+
+    fn presence_in(&self, mounts: &[Mounted]) -> Presence {
         let ours = |mounted: &Mounted| self.is_mounted_as(mounted);
-        Some(mount_table::presence(&mounts, &self.mountpoint, ours))
+        mount_table::presence(mounts, self.mounted_on(mounts), ours)
     }
 
     /// Taken to be mounted where the mount table does not tell: a session that outlives its
@@ -149,7 +169,7 @@ impl MountImpl {
         let exit_watcher = options
             .contains(&MountOption::AutoUnmount)
             .then(|| {
-                let table = KernelTable::new(&source, &mountpoint)?;
+                let table = KernelTable::new(&source)?;
                 ExitWatcher::spawn(table, exit_watcher::INTERVAL)
             })
             .transpose()
@@ -272,13 +292,17 @@ impl MountImpl {
                 // One that someone else unmounted since the watcher last looked is left
                 // alone, with whatever is mounted there by now
                 let ours = |mounted: &Mounted| shared.is_mounted_as(mounted);
+                let deadline = Instant::now() + UNMOUNT_WAIT;
                 let unmounted = loop {
-                    let unmounted =
-                        mount_table::unmount_filesystem(&shared.mountpoint, Some(ours), how);
+                    let mountpoint = shared.current_mountpoint();
+                    let unmounted = mount_table::unmount_filesystem(&mountpoint, Some(ours), how);
                     // Someone else's unmount may not be over: see `Shared::is_unmounted`. Once it
-                    // is, the filesystem is either gone or listed again
+                    // is, the client has gone, or the table lists the filesystem again
                     if unmounted != Ok(Unmounted::Before) || !shared.service.has_client() {
                         break unmounted;
+                    }
+                    if Instant::now() >= deadline {
+                        break Err(Errno::EBUSY);
                     }
                     std::thread::sleep(UNMOUNT_INTERVAL);
                 };
@@ -369,7 +393,7 @@ fn unmount_unserved(shared: &Shared) {
     // where the mount table tells that the path names this mount
     if shared.presence() == Some(Presence::Mounted) {
         let _ = nix::mount::unmount(
-            shared.mountpoint.as_c_str(),
+            shared.current_mountpoint().as_c_str(),
             nix::mount::MntFlags::MNT_FORCE,
         );
     }
@@ -461,6 +485,48 @@ mod test {
         let (shared, client) = being_unmounted();
         let watched = shared.clone();
         ends_with_the_client(&shared, client, move || watch(&watched));
+    }
+
+    #[test]
+    fn a_mount_is_found_where_a_rename_has_moved_it() {
+        let (shared, _client) = being_unmounted();
+        let mounted = |fstype: &CStr, on: &CStr, from: &str| Mounted {
+            fsid: [0, 0],
+            fstype: fstype.to_owned(),
+            on: on.to_owned(),
+            from: CString::new(from).unwrap(),
+        };
+        let ours = mounted(c"nfs", c"/moved/here", &shared.source);
+        // On the path that it was mounted on, another one by now
+        let other = mounted(c"nfs", &shared.mountpoint, "<another>:/fs");
+        let kind = mounted(c"apfs", c"/a/disk", &shared.source);
+        let mut mounts = vec![other.clone(), kind.clone(), ours];
+        assert_eq!(shared.mounted_on(&mounts), c"/moved/here");
+        assert_eq!(shared.presence_in(&mounts), Presence::Mounted);
+        mounts.push(mounted(c"nfs", c"/moved/here", "<another>:/fs"));
+        assert_eq!(shared.presence_in(&mounts), Presence::Covered);
+        let others = [other, kind];
+        assert_eq!(shared.mounted_on(&others), &*shared.mountpoint);
+        assert_eq!(shared.presence_in(&others), Presence::Gone);
+    }
+
+    /// Someone else's unmount can wait for whoever unmounts here, as for a callback of the
+    /// filesystem
+    #[test]
+    fn unmounting_does_not_wait_for_good() {
+        let (shared, client) = being_unmounted();
+        let mut mount = MountImpl {
+            shared: shared.clone(),
+            watcher: None,
+        };
+        let error = mount.umount_impl(Unmount::Final).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ResourceBusy);
+        // It can be tried again, and is served until then
+        assert_eq!(shared.phase(), Phase::Mounted);
+        assert!(shared.service.has_client());
+        drop(client);
+        mount.umount_impl(Unmount::Final).unwrap();
+        assert_eq!(shared.phase(), Phase::Unmounted);
     }
 
     #[test]

@@ -359,6 +359,34 @@ fn dropping_the_session_unmounts_a_filesystem_in_use() {
     drop(in_use);
 }
 
+/// Renaming a directory above it moves a mount along. It is served there, and unmounted there
+#[test]
+#[cfg(feature = "experimental-macos-nfs")]
+fn a_mount_is_served_and_unmounted_where_a_rename_moves_it() {
+    let _alone = one_at_a_time();
+    let (_dir, mountpoint, moved) = movable_mountpoint();
+    let path = mountpoint.clone();
+    let session = within(move || fuser::spawn_mount(OneFileFs, &path, &Config::default()).unwrap());
+    std::fs::rename(mountpoint.parent().unwrap(), moved.parent().unwrap()).unwrap();
+    assert!(is_mounted(&moved));
+    // Longer than it takes to notice that a mount has gone
+    std::thread::sleep(Duration::from_millis(500));
+    open_file(&moved);
+    within(move || drop(session));
+    assert!(!is_mounted(&moved));
+}
+
+/// A directory to mount on, in another one, and its path once that other one is renamed. What a
+/// test that failed left mounted there is unmounted by force
+#[cfg(feature = "experimental-macos-nfs")]
+fn movable_mountpoint() -> (MountDir, PathBuf, PathBuf) {
+    let (mut dir, path) = mountpoint();
+    let (before, after) = (path.join("before/mount"), path.join("after/mount"));
+    std::fs::create_dir_all(&before).unwrap();
+    dir.path = after.clone();
+    (dir, before, after)
+}
+
 /// A session that ends with its filesystem still mounted, as when the filesystem panics,
 /// serves it no longer: what is asked of it fails, and it does not stay mounted, in use or not
 #[test]
@@ -486,5 +514,18 @@ mod auto_unmount {
         let deadline = Instant::now() + UNMOUNTED_WITHIN;
         kill(child, deadline);
         wait_until_unmounted(&mountpoint, deadline);
+    }
+
+    /// The process that unmounts it finds it where it is by then
+    #[test]
+    fn the_mount_of_a_process_killed_goes_where_a_rename_moved_it() {
+        let _alone = one_at_a_time();
+        let (_dir, mountpoint, moved) = movable_mountpoint();
+        let child = child(&mountpoint);
+        std::fs::rename(mountpoint.parent().unwrap(), moved.parent().unwrap()).unwrap();
+        assert!(is_mounted(&moved));
+        let deadline = Instant::now() + UNMOUNTED_WITHIN;
+        kill(child, deadline);
+        wait_until_unmounted(&moved, deadline);
     }
 }

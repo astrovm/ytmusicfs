@@ -25,7 +25,10 @@
 //! the filesystem only while the mount table lists it last on its mount point, as getfsstat(2)
 //! reads the table without asking anything of a filesystem, which for this one would wait on a
 //! server that has gone. It leaves a filesystem mounted over it alone, reading the table again
-//! every two seconds until that has gone, and ends once the table lists the filesystem nowhere.
+//! every two seconds until that has gone, and ends once the table lists the filesystem nowhere,
+//! twice: the table leaves it out for a moment too while someone tries in vain to unmount it. It
+//! tells the filesystem by its source, and unmounts it where the table lists it, which is another
+//! path than before once a directory above that was renamed.
 //! One mounted over it between the reading and the unmount is unmounted in its place: only root
 //! may unmount a filesystem by its id.
 
@@ -81,19 +84,19 @@ pub(super) enum Listed {
 }
 
 /// What `mounts`, each a mount point and what is mounted there in the order they were mounted,
-/// say of the mount of `source` on `mountpoint`
-fn listed<'a, M>(mounts: M, source: &[u8], mountpoint: &[u8]) -> Listed
+/// say of the mount of `source`, and its mount point
+fn listed<'a, M>(mounts: M, source: &[u8]) -> (Listed, &'a [u8])
 where
     M: DoubleEndedIterator<Item = (&'a [u8], &'a [u8])> + Clone,
 {
-    let ours = |(on, from): (&[u8], &[u8])| on == mountpoint && from == source;
-    let mut on_mountpoint = mounts.filter(|&(on, _)| on == mountpoint);
-    if on_mountpoint.clone().next_back().is_some_and(ours) {
-        Listed::Last
-    } else if on_mountpoint.any(ours) {
-        Listed::Covered
+    let Some((mountpoint, _)) = mounts.clone().find(|&(_, from)| from == source) else {
+        return (Listed::Gone, b"");
+    };
+    let last = mounts.rev().find(|&(on, _)| on == mountpoint);
+    if last.is_some_and(|(_, from)| from == source) {
+        (Listed::Last, mountpoint)
     } else {
-        Listed::Gone
+        (Listed::Covered, mountpoint)
     }
 }
 
@@ -107,24 +110,29 @@ pub(super) trait Table {
     fn unmount(&mut self);
 }
 
+/// Room for a mount point as the kernel's table names it, and a NUL after it
+#[cfg(fuser_mount_impl = "nfs")]
+const MOUNTPOINT_ROOM: usize = libc::PATH_MAX as usize + 1;
+
 /// The kernel's mount table, read with getfsstat(2)
 #[cfg(fuser_mount_impl = "nfs")]
 #[derive(Debug)]
 pub(super) struct KernelTable {
     source: CString,
-    mountpoint: CString,
+    /// Where the filesystem was mounted when the table was last read, ended by a NUL
+    mountpoint: [u8; MOUNTPOINT_ROOM],
     room: Room,
 }
 
 #[cfg(fuser_mount_impl = "nfs")]
 impl KernelTable {
-    /// For the mount of `source` on `mountpoint`, as the table names them
-    pub(super) fn new(source: &str, mountpoint: &CStr) -> io::Result<Self> {
+    /// For the mount of `source`, as the table names it
+    pub(super) fn new(source: &str) -> io::Result<Self> {
         let source =
             CString::new(source).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         Ok(Self {
             source,
-            mountpoint: mountpoint.to_owned(),
+            mountpoint: [0; MOUNTPOINT_ROOM],
             room: Room::new().ok_or_else(io::Error::last_os_error)?,
         })
     }
@@ -148,13 +156,17 @@ impl Table for KernelTable {
         }
         let mounts = self.room.mounts(count).iter();
         let mounts = mounts.map(|fs| (name(&fs.f_mntonname[..]), name(&fs.f_mntfromname[..])));
-        let (source, mountpoint) = (self.source.to_bytes(), self.mountpoint.to_bytes());
-        Some(listed(mounts, source, mountpoint))
+        let (listed, mountpoint) = listed(mounts, self.source.to_bytes());
+        self.mountpoint.fill(0);
+        self.mountpoint[..mountpoint.len()].copy_from_slice(mountpoint);
+        Some(listed)
     }
 
     fn unmount(&mut self) {
         let force = nix::mount::MntFlags::MNT_FORCE;
-        let _ = nix::mount::unmount(self.mountpoint.as_c_str(), force);
+        if let Ok(mountpoint) = CStr::from_bytes_until_nul(&self.mountpoint) {
+            let _ = nix::mount::unmount(mountpoint, force);
+        }
     }
 }
 
@@ -325,13 +337,16 @@ fn watch(
             _ => unsafe { libc::_exit(0) },
         }
     }
+    let mut was_gone = false;
     loop {
-        match table.listed() {
+        let listed = table.listed();
+        match listed {
             // SAFETY: ends this process alone
-            Some(Listed::Gone) => unsafe { libc::_exit(0) },
+            Some(Listed::Gone) if was_gone => unsafe { libc::_exit(0) },
             Some(Listed::Last) => table.unmount(),
-            Some(Listed::Covered) | None => {}
+            Some(Listed::Gone | Listed::Covered) | None => {}
         }
+        was_gone = listed == Some(Listed::Gone);
         // SAFETY: reads no more than the time it is given
         unsafe { libc::nanosleep(interval, std::ptr::null_mut()) };
     }
@@ -480,24 +495,34 @@ mod test {
 
     #[test]
     fn the_filesystem_is_listed_last_while_its_mount_point_names_it() {
-        let root: (&[u8], &[u8]) = (b"/", b"/dev/disk1s1");
-        let ours = (MOUNTPOINT, SOURCE);
-        let cover: (&[u8], &[u8]) = (MOUNTPOINT, b"/dev/disk2s1");
-        let inside: (&[u8], &[u8]) = (b"/private/tmp/mount/inside", b"/dev/disk3s1");
+        type Row = (&'static [u8], &'static [u8]);
+        let root: Row = (b"/", b"/dev/disk1s1");
+        let ours: Row = (MOUNTPOINT, SOURCE);
+        let cover: Row = (MOUNTPOINT, b"/dev/disk2s1");
+        let inside: Row = (b"/private/tmp/mount/inside", b"/dev/disk3s1");
         // A mount point that only starts as the filesystem's does, and another's source that
         // only starts as its source does
-        let beside: (&[u8], &[u8]) = (b"/private/tmp/mount (2)", SOURCE);
-        let longer: (&[u8], &[u8]) = (MOUNTPOINT, b"</private/tmp/fuser-nfs.a1b2/socket>:/exports");
-        let of = |mounts: &[(&[u8], &[u8])]| listed(mounts.iter().copied(), SOURCE, MOUNTPOINT);
-        assert_eq!(of(&[root, ours, inside]), Listed::Last);
-        assert_eq!(of(&[root, ours, cover]), Listed::Covered);
-        assert_eq!(of(&[root, ours, cover, inside, beside]), Listed::Covered);
-        assert_eq!(of(&[root, ours, beside]), Listed::Last);
-        assert_eq!(of(&[root, ours, longer]), Listed::Covered);
-        assert_eq!(of(&[root, longer]), Listed::Gone);
-        assert_eq!(of(&[root, beside, inside]), Listed::Gone);
+        let beside: Row = (b"/private/tmp/mount (2)", b"/dev/disk4s1");
+        let longer: Row = (MOUNTPOINT, b"</private/tmp/fuser-nfs.a1b2/socket>:/exports");
+        let of = |mounts: &[Row]| listed(mounts.iter().copied(), SOURCE);
+        assert_eq!(of(&[root, ours, inside]), (Listed::Last, MOUNTPOINT));
+        assert_eq!(of(&[root, ours, cover]), (Listed::Covered, MOUNTPOINT));
+        assert_eq!(
+            of(&[root, ours, cover, inside, beside]),
+            (Listed::Covered, MOUNTPOINT)
+        );
+        assert_eq!(of(&[root, ours, beside]), (Listed::Last, MOUNTPOINT));
+        assert_eq!(of(&[root, ours, longer]), (Listed::Covered, MOUNTPOINT));
+        assert_eq!(of(&[root, longer]), (Listed::Gone, &b""[..]));
+        assert_eq!(of(&[root, beside, inside]), (Listed::Gone, &b""[..]));
         // Mounted again over another
-        assert_eq!(of(&[root, cover, ours]), Listed::Last);
+        assert_eq!(of(&[root, cover, ours]), (Listed::Last, MOUNTPOINT));
+        // Moved, as a directory above it was renamed, with another on the path that it was on
+        let moved: Row = (b"/private/var/mount", SOURCE);
+        assert_eq!(
+            of(&[root, moved, cover]),
+            (Listed::Last, &b"/private/var/mount"[..])
+        );
     }
 
     /// How many times the stand-in table was read, and asked to unmount, in memory that the
@@ -628,7 +653,7 @@ mod test {
         assert_eq!(unsafe { libc::kill(watcher.pid, libc::SIGTERM) }, 0);
         drop(watcher.input.take());
         assert!(ended(&watcher).success());
-        assert_eq!((shared.listings(), shared.unmounts()), (2, 1));
+        assert_eq!((shared.listings(), shared.unmounts()), (3, 1));
     }
 
     #[test]
@@ -639,25 +664,38 @@ mod test {
             Some(Listed::Last),
             Some(Listed::Gone),
         ];
-        assert_eq!(watched(LISTINGS), (4, 1));
+        assert_eq!(watched(LISTINGS), (5, 1));
     }
 
     #[test]
     fn a_filesystem_unmounted_already_is_left_alone() {
-        assert_eq!(watched(&[Some(Listed::Gone)]), (1, 0));
+        assert_eq!(watched(&[Some(Listed::Gone)]), (2, 0));
+    }
+
+    /// As one is while someone else tries to unmount it, though it is in use
+    #[test]
+    fn a_filesystem_left_out_of_the_table_once_is_unmounted() {
+        const LISTINGS: &[Option<Listed>] = &[
+            Some(Listed::Gone),
+            None,
+            Some(Listed::Gone),
+            Some(Listed::Last),
+            Some(Listed::Gone),
+        ];
+        assert_eq!(watched(LISTINGS), (6, 1));
     }
 
     #[test]
     fn a_table_that_cannot_be_read_is_read_again() {
         const LISTINGS: &[Option<Listed>] = &[None, None, Some(Listed::Last), Some(Listed::Gone)];
-        assert_eq!(watched(LISTINGS), (4, 1));
+        assert_eq!(watched(LISTINGS), (5, 1));
     }
 
     #[test]
     fn a_filesystem_still_listed_once_unmounted_is_unmounted_again() {
         const LISTINGS: &[Option<Listed>] =
             &[Some(Listed::Last), Some(Listed::Last), Some(Listed::Gone)];
-        assert_eq!(watched(LISTINGS), (3, 2));
+        assert_eq!(watched(LISTINGS), (4, 2));
     }
 
     #[test]
@@ -817,13 +855,17 @@ mod test {
         let mounts = crate::mnt::mount_table::mounts().unwrap();
         let root = crate::mnt::mount_table::Mounted::on(&mounts, c"/").unwrap();
         let root_source = root.from.to_str().unwrap();
-        let mut table = KernelTable::new(root_source, c"/").unwrap();
+        let mut table = KernelTable::new(root_source).unwrap();
         assert_eq!(table.listed(), Some(Listed::Last));
-        // And so it does with no room for them all at first, for which more is made
+        assert_eq!(table.mountpoint[..2], *b"/\0");
+        // And so it does with no room for them all at first, for which more is made. Nothing is
+        // left of a longer mount point that it was on before
+        table.mountpoint.fill(b'x');
         table.room = Room::of(1).unwrap();
         assert_eq!(table.listed(), Some(Listed::Last));
+        assert_eq!(table.mountpoint[..2], *b"/\0");
         assert!(table.room.len > 1);
-        let mut table = KernelTable::new(std::str::from_utf8(SOURCE).unwrap(), c"/").unwrap();
+        let mut table = KernelTable::new(std::str::from_utf8(SOURCE).unwrap()).unwrap();
         assert_eq!(table.listed(), Some(Listed::Gone));
     }
 }

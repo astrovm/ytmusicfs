@@ -1046,7 +1046,7 @@ mod test {
             assert!(Instant::now() < deadline, "a client that has gone is there");
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(!*echo.let_go.lock());
+        assert_eq!(stop_handle.connections.open.lock().len(), 1);
         echo.let_go();
         stop_handle.stop();
         running.join().unwrap();
