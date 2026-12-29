@@ -9,7 +9,7 @@ use crate::backend::tests::Fake;
 use crate::skin::canvas::tests::{RED, encoded};
 use crate::skin::canvas::{Canvas, Rect};
 use crate::skin::{ORIGINALS, Skin};
-use crate::sound::deck::tests::{Shelf, hear, listen, song};
+use crate::sound::deck::tests::{Shelf, hear, listen, song, take_at};
 use crate::visual::show::tests::Easel;
 use fake_youtube::eventually;
 use futures::FutureExt as _;
@@ -25,6 +25,7 @@ use std::sync::atomic::Ordering;
 
 mod milkdrop;
 mod similar;
+mod video;
 
 /// What the player says while nothing plays.
 const TITLE: &str = concat!("YTMusicFS ", env!("CARGO_PKG_VERSION"));
@@ -187,8 +188,14 @@ impl Stage {
 
     /// Someone listens for this many seconds, and then the player looks at the deck.
     pub fn listen(&mut self, seconds: f64) {
-        listen(&self.deck, seconds);
+        self.hear(seconds);
         self.tick(1);
+    }
+
+    /// Listens without a look of the player at the deck.
+    fn hear(&self, seconds: f64) {
+        listen(&self.deck, seconds);
+        take_at(&self.deck, self.cx.executor().now());
     }
 
     /// The middle of this pixel of a skin in the real window.
@@ -1081,12 +1088,12 @@ fn a_jump_after_the_end_of_a_song_is_in_the_next_one(cx: &TestAppContext) {
     stage.press(Pane::Main, Act::Play);
     stage.listen(2.9);
     // The window has not seen yet that this is the next song.
-    listen(&stage.deck, 0.3);
+    stage.hear(0.3);
     stage.perform(Act::Skip(1));
     assert_eq!(stage.list(), "tone >tone mono");
     assert!((1. ..1.4).contains(&stage.seconds()), "{}", stage.seconds());
     stage.listen(1.6);
-    listen(&stage.deck, 0.5);
+    stage.hear(0.5);
     // That one is over as well.
     stage.click(Pane::List, stage.row(2));
     stage.keys("delete");
@@ -1117,7 +1124,7 @@ fn the_position_is_about_the_song_that_is_heard(cx: &TestAppContext) {
         stage.listen(2.9);
         assert_eq!(stage.list(), ">tone tone");
         // The next song begins, and the window has not looked since.
-        listen(&stage.deck, 0.4);
+        stage.hear(0.4);
         stage.update(|player, _, _| change(player));
         assert_eq!(stage.list(), "tone >tone");
         let seconds = stage.seconds();
@@ -1574,7 +1581,7 @@ fn a_change_does_not_stop_a_song_that_has_just_started(cx: &TestAppContext) {
     stage.press(Pane::Main, Act::Play);
     stage.listen(2.);
     // The window has not seen yet that this is the next song.
-    listen(&stage.deck, 1.5);
+    stage.hear(1.5);
     stage.update(|player, _, cx| player.add(tunes("tone"), false, cx));
     assert_eq!(stage.list(), ">tone mono tone");
     stage.listen(0.1);
@@ -1979,7 +1986,7 @@ fn menus_open_below_their_button(cx: &TestAppContext) {
     let menu = stage.other();
     let bounds = menu.update(|window, _| window.bounds());
     // Between its groups are three lines.
-    let height = 16. * 48. + 3. * 9. + 16.;
+    let height = 17. * 48. + 3. * 9. + 16.;
     assert_eq!(bounds.size, size(px(340.), px(height)));
     let last = menu.debug_bounds("Close").unwrap();
     assert_eq!(last.bottom(), px(height - 8.));
@@ -2015,22 +2022,22 @@ fn menus_follow_the_pointer_and_the_keyboard(cx: &TestAppContext) {
     stage.keys("enter");
     assert_eq!(stage.others().len(), 1);
     stage.keys("up");
-    assert_eq!(row(&stage), Some(15));
+    assert_eq!(row(&stage), Some(16));
     stage.keys("down down");
     assert_eq!(row(&stage), Some(1));
     stage.keys("up");
     assert_eq!(row(&stage), Some(0));
     stage.keys("up");
-    assert_eq!(row(&stage), Some(15));
+    assert_eq!(row(&stage), Some(16));
     let menu = stage.other();
     let item = menu.debug_bounds("Playback").unwrap();
     for place in [item.origin, item.center()] {
         menu.simulate_mouse_move(place, None, Modifiers::none());
     }
-    assert_eq!(row(&stage), Some(8));
+    assert_eq!(row(&stage), Some(9));
     menu.simulate_mouse_move(point(px(-5.), px(-5.)), None, Modifiers::none());
     assert_eq!(row(&stage), None);
-    stage.keys("down down down down down down down down down enter");
+    stage.keys("down down down down down down down down down down enter");
     let kind = stage.read(|player| player.menu.as_ref().map(|menu| menu.kind));
     assert_eq!(kind, Some(Menu::Playback));
     // Other keys work as always.
@@ -2152,16 +2159,16 @@ fn menus_have_a_way_back(cx: &TestAppContext) {
     assert_eq!(open(&stage), Some((Menu::Options, None, trail.clone())));
     // Someone who comes back is where they were.
     stage.pick("Back");
-    assert_eq!(open(&stage), Some((Menu::Main, Some(12), vec![])));
+    assert_eq!(open(&stage), Some((Menu::Main, Some(13), vec![])));
     // The keyboard begins after the way back.
     stage.keys("right");
     assert_eq!(open(&stage), Some((Menu::Options, Some(1), trail.clone())));
     stage.keys("left");
-    assert_eq!(open(&stage), Some((Menu::Main, Some(12), vec![])));
+    assert_eq!(open(&stage), Some((Menu::Main, Some(13), vec![])));
     stage.keys("up space");
     assert_eq!(open(&stage), Some((Menu::Size, Some(1), trail)));
     stage.keys("escape");
-    assert_eq!(open(&stage), Some((Menu::Main, Some(11), vec![])));
+    assert_eq!(open(&stage), Some((Menu::Main, Some(12), vec![])));
     stage.keys("escape");
     assert_eq!((open(&stage), stage.others().len()), (None, 0));
 }
@@ -2207,7 +2214,7 @@ fn lines(stage: &Stage) -> Vec<usize> {
 fn lines_are_between_the_groups_of_a_menu(cx: &TestAppContext) {
     let mut stage = Stage::new(&settings("a"), cx);
     stage.keys("alt-f");
-    assert_eq!(lines(&stage), [4, 7, 13]);
+    assert_eq!(lines(&stage), [4, 8, 14]);
     // The way back is a group too.
     stage.pick("Options");
     assert_eq!(lines(&stage)[0], 1);

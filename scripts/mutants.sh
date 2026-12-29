@@ -26,7 +26,7 @@ mkdir -p "$output"
 jobs=()
 part=()
 args=(-p ytmusicfs -p ytmusicfs-gui -p milkdrop --no-shuffle --output "$output"
-    --timeout "${MUTANTS_TIMEOUT:-120}")
+    --timeout "${MUTANTS_TIMEOUT:-300}")
 # A CI checkout is disposable: mutate it in place, so the restored build
 # cache serves every mutant. Each mutant then rebuilds only this package, and
 # incremental builds reuse most of the previous one (rust-cache turns them

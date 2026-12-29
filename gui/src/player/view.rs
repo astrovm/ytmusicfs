@@ -26,6 +26,7 @@ use crate::sound::deck::State;
 use crate::sound::equalizer::{BANDS, LIMIT};
 use crate::theme::Theme;
 use crate::visual::show::Step;
+use crate::visual::view::VIDEO;
 use crate::widgets::announced;
 
 /// How many pixels GPUI makes of one step of a wheel, and how many can be lost on the way.
@@ -837,7 +838,13 @@ impl Player {
     }
 
     /// Draws a window, unless it still looks the same.
-    fn draw(&mut self, pane: Pane, space: Size<Pixels>, window: &mut Window) -> Arc<RenderImage> {
+    fn draw(
+        &mut self,
+        pane: Pane,
+        space: Size<Pixels>,
+        window: &mut Window,
+        cx: &App,
+    ) -> Arc<RenderImage> {
         let words = self.words();
         let is_blinking = self.status.state == State::Paused && self.ticks / BLINK % 2 == 1;
         let held = self.held.as_ref().filter(|held| {
@@ -860,6 +867,7 @@ impl Player {
             bars: &self.bars,
             wave: &self.wave,
             first_row: self.first_row,
+            is_video: self.is_video(cx),
         };
         let canvas = draw::draw(pane, &scene);
         self.shown[pane as usize].update(canvas, space, window)
@@ -886,7 +894,7 @@ impl Player {
         let film = self.film(cx);
         film.update(cx, |film, cx| film.draw(space, stay, hidden, cx));
         let film = film.read(cx);
-        let trouble = film.trouble.clone().map(|trouble| {
+        let trouble = film.trouble().map(|trouble| {
             div()
                 .id("trouble")
                 .debug_selector(|| "Trouble".into())
@@ -903,8 +911,9 @@ impl Player {
                 .text_color(hsla(self.skin.list.usual))
                 .child(trouble)
         });
-        let image = self.seen.update(Some(film), window);
-        (image.map(|image| (image, place)), trouble)
+        let shot = self.seen.update(Some(film), window);
+        let picture = shot.map(|shot| (Arc::clone(&shot.image), shot.place(place)));
+        (picture, trouble)
     }
 
     /// The songs in the playlist, and the title when the skin has no letters for it.
@@ -1046,6 +1055,7 @@ impl Player {
             Control::Picture => {
                 let film = self.film.as_ref();
                 element
+                    .when(self.is_video(cx), |element| element.aria_label(VIDEO))
                     .aria_description(film.map_or("", |film| film.read(cx).preset))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.perform(Act::FillScreen, window, cx);
@@ -1247,6 +1257,7 @@ pub fn act(name: &str, active: Pane) -> Option<Act> {
         "ctrl-w" => Act::Shade(active),
         "ctrl-t" => Act::CountDown,
         "ctrl-shift-k" => Act::Show(Pane::Milkdrop),
+        "alt-v" => Act::Video,
         "ctrl-p" => Act::Preferences,
         "ctrl-f1" => Act::About,
         "ctrl-v" => Act::Paste,
@@ -1280,7 +1291,7 @@ impl Render for Player {
         self.follow_focus(&controls, window, cx);
         let images: Vec<_> = places
             .iter()
-            .map(|(pane, place)| (self.draw(*pane, place.size, window), *place))
+            .map(|(pane, place)| (self.draw(*pane, place.size, window, cx), *place))
             .collect();
         let above = self.above(&places, &images);
         let (picture, trouble) = self.picture(window, cx);

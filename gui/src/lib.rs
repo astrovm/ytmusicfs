@@ -14,6 +14,7 @@ pub mod player;
 pub mod skin;
 pub mod sound;
 mod theme;
+pub mod video;
 pub mod visual;
 mod widgets;
 pub mod window;

@@ -32,7 +32,7 @@ use crate::sound::deck::{Deck, End, State, Status};
 use crate::sound::equalizer::{self, Sliders};
 use crate::sound::music::{Music, Song};
 use crate::sound::spectrum::{self, Bar, Spectrum};
-use crate::visual::film::{Film, Seen};
+use crate::visual::film::{Film, Search, Seen};
 use crate::visual::show::{Start, Step};
 use crate::visual::view::Visual;
 use crate::window::open_finder;
@@ -51,6 +51,7 @@ const LETTER: u32 = 7;
 const BLINK: u32 = 30;
 /// How long a message replaces the title.
 const MESSAGE: u32 = 120;
+const LOOKING: &str = "Looking for the video…";
 /// How often the settings are saved.
 const SAVE: u32 = 150;
 /// After this many seconds, a song is probably played to its end.
@@ -270,6 +271,8 @@ pub struct Player {
     visual: Option<WindowHandle<Visual>>,
     /// MilkDrop, as long as someone sees it here or in its own window.
     film: Option<Entity<Film>>,
+    /// The videos that are looked for, also for a panel that is gone.
+    searches: Vec<Search>,
     seen: Seen,
     /// Waits until the desktop has moved the player to another screen.
     move_ends: Task<anyhow::Result<()>>,
@@ -388,6 +391,7 @@ impl Player {
             panel: Side::default(),
             visual: None,
             film: None,
+            searches: Vec::new(),
             seen: Seen::default(),
             move_ends: Task::ready(Ok(())),
             wakes: Task::ready(Ok(())),
@@ -449,6 +453,7 @@ impl Player {
         self.follow();
         self.follow_account(cx);
         self.go_on(cx);
+        self.watch(cx);
         let is_moving = self.status.state == State::Playing;
         // Without music, only the title moves.
         let steps = if is_moving { 1 } else { LETTER };
@@ -912,6 +917,21 @@ impl Player {
                 // A window that is still opening closes then.
                 self.settings.is_out = false;
                 self.close_visual(cx);
+            }
+            Act::Video if self.settings.shows_video => self.settings.shows_video = false,
+            Act::Video => {
+                if !self.settings.is_out {
+                    self.settings.show_milkdrop();
+                }
+                self.settings.shows_video = true;
+                if let Some(film) = &self.film {
+                    film.update(cx, |film, _| film.ask());
+                }
+                if self.status.state == State::Stopped {
+                    self.say("Play a song to see its video");
+                } else {
+                    self.say_for_long(LOOKING);
+                }
             }
             Act::OwnWindow if self.settings.is_out => {
                 self.settings.show_milkdrop();
@@ -1406,8 +1426,13 @@ impl Player {
         if let Some(film) = &self.film {
             return film.clone();
         }
-        let Services { artist, deck, .. } = self.services.clone();
-        let film = cx.new(|cx| Film::new(artist, deck, cx));
+        let Services {
+            artist,
+            music,
+            deck,
+            ..
+        } = self.services.clone();
+        let film = cx.new(|cx| Film::new(artist, music, deck, cx));
         cx.observe(&film, |this, _, cx| {
             if is_shown(Pane::Milkdrop, &this.settings) {
                 cx.notify();
@@ -1422,6 +1447,52 @@ impl Player {
     fn forget_film(&mut self) {
         if !self.settings.is_out && !is_shown(Pane::Milkdrop, &self.settings) {
             self.film = None;
+            self.settings.shows_video = false;
+        }
+    }
+
+    /// Whether a video is there now, and not MilkDrop.
+    fn is_video(&self, cx: &App) -> bool {
+        self.film
+            .as_ref()
+            .is_some_and(|film| film.read(cx).is_video())
+    }
+
+    /// Lets the videos come that someone wants to see.
+    fn watch(&mut self, cx: &mut Context<Self>) {
+        self.look_for_videos(cx);
+        let is_stopped = self.status.state == State::Stopped;
+        let film = self.film.as_ref();
+        let is_looking = film.is_none_or(|film| film.read(cx).is_looking());
+        if !is_looking || !self.settings.shows_video || is_stopped {
+            // Nobody waits for it anymore.
+            self.message.take_if(|message| message.words == LOOKING);
+        }
+    }
+
+    /// Looks for the videos of this song and the next one.
+    fn look_for_videos(&mut self, cx: &mut Context<Self>) {
+        let Some(film) = &self.film else {
+            // Nobody wants them anymore.
+            self.searches.retain(|search| !search.is_over());
+            return;
+        };
+        let next = self.next.and_then(|(_, id)| self.list.find(id));
+        // The one that plays does not have to be in the playlist anymore.
+        let songs = self.now().into_iter().chain(next.map(|entry| &entry.song));
+        let songs = songs.filter(|_| self.settings.shows_video);
+        let songs: Vec<_> = songs.map(|song| song.id.clone()).collect();
+        let turn = self.status.turn;
+        // Another message is more important, such as why a song was left out.
+        let message = self.message.as_ref();
+        let can_say = message.is_none_or(|message| message.words == LOOKING);
+        let searches = &mut self.searches;
+        let reason = film.update(cx, |film, _| {
+            film.watch(turn, &songs, searches);
+            if can_say { film.reason() } else { None }
+        });
+        if let Some(reason) = reason {
+            self.say(reason);
         }
     }
 
