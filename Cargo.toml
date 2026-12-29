@@ -96,4 +96,4 @@ strip = "symbols"
 # renamed a folder above it. Until a release has this, see the last commits of the branch
 # `fuser-0.23.0`. The tag `fuser-0.23.0-4` keeps this one for the builds of old versions.
 [patch.crates-io]
-fuser = { git = "https://github.com/astrovm/ytmusicfs", rev = "0ec3ceec1e3b8c63d1b192f866f69ed527cbad42" }
+fuser = { git = "https://github.com/astrovm/ytmusicfs", rev = "ac40dfcf19e870f532314312bdff795b79f3b7d0" }
