@@ -842,7 +842,11 @@ mod tests {
             assert_eq!(spent.as_f64() > Some(0.0), name != "readdir", "{name}");
         }
         names(&mounted.path("playlists/Mix"));
-        assert!(status()["stats"]["readdir_total_ms"].as_f64() > Some(0.0));
+        // A Mac shows the text of a moment ago while another process of this user has the file open.
+        // The mount of another test can have it open for an instant.
+        eventually("the time of the folder", || {
+            status()["stats"]["readdir_total_ms"].as_f64() > Some(0.0)
+        });
     }
 
     #[test]
