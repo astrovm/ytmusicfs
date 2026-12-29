@@ -10,7 +10,9 @@ fi
 TMPDIR=$(mktemp -d) || exit
 export TMPDIR
 finish() {
-    trap - EXIT TERM
+    trap - EXIT
+    # The limit can end while this cleans up.
+    trap '' TERM
     # Whatever the test started has its folder in the environment, also after leaving its group.
     mapfile -t left < <(grep -lzs "^TMPDIR=$TMPDIR" /proc/[0-9]*/environ | grep -o '[0-9]\+')
     kill -KILL "${left[@]}" 2>/dev/null
@@ -29,10 +31,15 @@ trap 'finish 143' TERM
 # The first failed test is enough. After some changes many tests fail, each only after it has
 # waited for something, and all of them together would take longer than the limit.
 trap 'finish 101' USR1
+stop='/ \.\.\. FAILED$/q1'
+# The tests only say at their end why they failed. Nobody asks that about a mutant, but when the
+# unchanged code fails, its log is all there is.
+folders=(src gui/src milkdrop/src)
+grep -rqsF '~ changed by cargo-mutants ~' "${folders[@]}" "${folders[@]/#/../}" || stop=
 mkfifo "$TMPDIR/results"
 set -m
 {
-    sed --unbuffered '/ \.\.\. FAILED$/q1' "$TMPDIR/results"
+    sed --unbuffered "$stop" "$TMPDIR/results"
     [[ $? != 1 ]] || kill -USR1 $$
 } 2>/dev/null &
 reader=$!

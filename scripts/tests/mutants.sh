@@ -243,31 +243,40 @@ gone() {
     done
     fail "$2"
 }
-# The first failed test ends the program, and nobody waits for the others.
-# shellcheck disable=SC2016
-expect_code 101 timeout 30 "$work/runner" bash -c 'echo $$ >"$1"; echo "test a ... ok"
-    echo "test b ... FAILED"; exec sleep 60' _ "$work/started"
-[[ $(grep '^test ' "$work/output") == $'test a ... ok\ntest b ... FAILED' ]] || fail "wrong results: $(cat "$work/output")"
-gone "$(cat "$work/started")" 'a program goes on after a failed test'
-rm "$work/started"
+# The first failed test of a mutant ends the program, and nobody waits for the others.
+mkdir -p "$work/changed/gui/src" "$work/changed/milkdrop"
+echo 'fn a() { /* ~ changed by cargo-mutants ~ */ }' >"$work/changed/gui/src/a.rs"
+for folder in . gui milkdrop; do
+    # shellcheck disable=SC2016
+    expect_code 101 timeout 30 env --chdir="$work/changed/$folder" "$work/runner" bash -c 'echo $$ >"$1"
+        echo "test a ... ok"; echo "test b ... FAILED"; exec sleep 60' _ "$work/started"
+    [[ $(grep '^test ' "$work/output") == $'test a ... ok\ntest b ... FAILED' ]] || fail "wrong results: $(cat "$work/output")"
+    gone "$(cat "$work/started")" 'a program goes on after a failed test'
+    rm "$work/started"
+done
+# Unchanged code goes on, and says at the end why a test failed.
+expect_code 9 "$work/runner" bash -c 'echo "test b ... FAILED"; sleep 0.2; echo why; exit 9'
+grep -Fxq why "$work/output" || fail 'nobody knows why the unchanged code fails'
 # These words mean nothing elsewhere, and the last ones are not lost on a busy computer.
 cat >"$work/bin/sed" <<SED
 #!/bin/bash
 $(command -v sed) "\$@" | { sleep 0.3; cat; }
 SED
 chmod +x "$work/bin/sed"
-printf 'no test ... FAILED yet\ntest c ... ok\nthe end' >"$work/lines"
-expect_code 0 "$work/runner" cat "$work/lines"
+printf 'no test ... FAILED yet\nit FAILED\ntest c ... ok\nthe end' >"$work/lines"
+expect_code 0 env --chdir="$work/changed" "$work/runner" cat "$work/lines"
 cmp "$work/lines" "$work/output" || fail 'the results of a test are not complete'
 rm "$work/bin/sed"
+# Something that goes on can hold the output open.
 # shellcheck disable=SC2016
-expect_code 0 "$work/runner" bash -c 'setsid bash -c "echo \$\$ >\"\$1\"; exec sleep 60" _ "$1" &
+expect_code 0 timeout 10 "$work/runner" bash -c 'setsid bash -c "echo \$\$ >\"\$1\"; exec sleep 60" _ "$1" &
     until [[ -s $1 ]]; do sleep 0.05; done' _ "$work/started"
 gone "$(cat "$work/started")" 'a process that left the group goes on'
 rm "$work/started"
 # A test that ignores SIGTERM ends too, with everything it mounted, and nothing else.
 cat >"$work/bin/findmnt" <<'FINDMNT'
 #!/bin/bash
+[[ -z ${INTERRUPT:-} ]] || kill -TERM "$PPID"
 printf '%s\n' /home/me/music "$TMPDIR/a" "$TMPDIR/b"
 FINDMNT
 cat >"$work/bin/umount" <<'UMOUNT'
@@ -282,7 +291,8 @@ FUSERMOUNT
 chmod +x "$work"/bin/{findmnt,umount,fusermount3}
 : >"$work/calls"
 # shellcheck disable=SC2016
-"$work/runner" bash -c 'trap "" TERM; echo "$TMPDIR $$" >"$1"; while :; do sleep 0.1; done' _ "$work/started" &
+"$work/runner" bash -c 'trap "" TERM; echo "test d ... ok"; sleep 0.2; echo "$TMPDIR $$" >"$1"
+    while :; do sleep 0.1; done' _ "$work/started" >"$work/output" 2>&1 &
 running=$!
 until [[ -s $work/started ]]; do sleep 0.05; done
 read -r folder process <"$work/started"
@@ -291,9 +301,13 @@ status=0
 wait "$running" || status=$?
 [[ $status == 143 ]] || fail "a test that was ended says $status"
 gone "$process" 'a test that ignores SIGTERM goes on'
+grep -Fxq 'test d ... ok' "$work/output" || fail 'the results before the limit are lost'
 [[ $(cat "$work/calls") == "umount --force --lazy $folder/a
 umount --force --lazy $folder/b
 fusermount3 -uz $folder/b" ]] || fail "wrong mounts removed: $(cat "$work/calls")"
+# The limit can end while the runner cleans up.
+expect_code 101 env --chdir="$work/changed" INTERRUPT=1 "$work/runner" bash -c 'echo "test b ... FAILED"; sleep 60'
+[[ -z $(ls -A "$work/tmp") ]] || fail 'something is left after a signal'
 # Each test program has its own mount table where that is possible.
 cat >"$work/bin/unshare" <<'UNSHARE'
 #!/bin/bash
