@@ -291,9 +291,12 @@ rm "$work/started"
 cat >"$work/bin/findmnt" <<'FINDMNT'
 #!/bin/bash
 [[ -z ${INTERRUPT:-} ]] || kill -TERM "$PPID"
-if [[ -n ${LATE:-} && $(wc -l <"$LATE") -lt ${LATE_COUNT:-1} ]]; then
-    sleep 20 </dev/null >/dev/null 2>&1 &
-    echo $! >>"$LATE"
+if [[ -n ${LATE:-} ]]; then
+    echo >>"$LATE.looks"
+    if [[ $WHEN == always || " $WHEN " == *" $(wc -l <"$LATE.looks") "* ]]; then
+        sleep 20 </dev/null >/dev/null 2>&1 &
+        echo $! >>"$LATE"
+    fi
 fi
 echo /home/me/music
 for folder in "$TMPDIR"/{a,b}; do grep -Fq " $folder" "$CALLS" || echo "$folder"; done
@@ -327,16 +330,19 @@ fusermount3 -uz $folder/b" ]] || fail "wrong mounts removed: $(cat "$work/calls"
 # The limit can end while the runner cleans up.
 expect_code 101 env --chdir="$work/changed" INTERRUPT=1 "$work/runner" bash -c 'echo "test b ... FAILED"; sleep 60'
 [[ -z $(ls -A "$work/tmp") ]] || fail 'something is left after a signal'
-# So can something that left the group start another program.
+# So can a program start that left the group. This runner looks for such programs more than once.
 late() {
-    : >"$work/late"
-    expect_code 101 timeout 30 env --chdir="$work/changed" LATE="$work/late" LATE_COUNT="$1" "$work/runner" \
-        bash -c 'setsid sleep 20 </dev/null >/dev/null 2>&1 & sleep 0.1; echo "test b ... FAILED"; sleep 60'
+    rm -f "$work/late"*
+    expect_code 101 timeout --kill-after 1 20 env --chdir="$work/changed" LATE="$work/late" WHEN="$1" "$work/runner" \
+        bash -c 'echo "test b ... FAILED"; sleep 60'
 }
-late 1
-gone "$(cat "$work/late")" 'something that started during the cleaning goes on'
-late 1000
-[[ $(wc -l <"$work/late") -lt 1000 ]] || fail 'the cleaning goes on without end'
+late '1 3'
+[[ $(wc -l <"$work/late") == 2 ]] || fail 'the cleaning ended too early'
+while read -r process; do gone "$process" 'something that started during the cleaning goes on'; done <"$work/late"
+late always
+# It does not look longer than it has to.
+late never
+[[ $(wc -l <"$work/late.looks") -lt 10 ]] || fail 'the cleaning takes too long'
 # Each test program has its own mount table where that is possible.
 cat >"$work/bin/unshare" <<'UNSHARE'
 #!/bin/bash
