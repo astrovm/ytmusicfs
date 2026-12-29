@@ -1867,7 +1867,7 @@ dependencies = [
 [[package]]
 name = "fuser"
 version = "0.23.0"
-source = "git+https://github.com/astrovm/ytmusicfs?rev=f139ef3bfd136e006dca02e3a19dd343f6dc278d#f139ef3bfd136e006dca02e3a19dd343f6dc278d"
+source = "git+https://github.com/astrovm/ytmusicfs?rev=0ec3ceec1e3b8c63d1b192f866f69ed527cbad42#0ec3ceec1e3b8c63d1b192f866f69ed527cbad42"
 dependencies = [
  "bitflags",
  "libc",

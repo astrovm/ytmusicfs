@@ -842,12 +842,14 @@ mod tests {
             assert_eq!(spent.as_f64() > Some(0.0), name != "readdir", "{name}");
         }
         names(&mounted.path("playlists/Mix"));
-        // A Mac shows the text of a moment ago while another process of this user has the file open.
-        // A mount that another test starts has a process of its own, which is a copy of this one and
-        // needs an instant to close its files.
-        eventually("the time of the folder", || {
-            status()["stats"]["readdir_total_ms"].as_f64() > Some(0.0)
-        });
+        let has_time = || status()["stats"]["readdir_total_ms"].as_f64() > Some(0.0);
+        if Platform::HERE == Platform::Mac {
+            // It shows the text of a moment ago while another process of this user has the file
+            // open. A mount that another test starts has a process of its own, which is a copy of
+            // this one and needs an instant to close its files.
+            eventually("the time of the folder", has_time);
+        }
+        assert!(has_time());
     }
 
     #[test]
