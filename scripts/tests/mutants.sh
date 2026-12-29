@@ -231,7 +231,7 @@ RUNNER
 chmod +x "$work/runner"
 mkdir "$work/tmp"
 expect_code 7 "$work/runner" bash -c 'ulimit -v; exit 7'
-grep -Fxq 8388608 "$work/output" || fail 'tests run without a memory limit'
+grep -Fxq 12582912 "$work/output" || fail 'tests run without a memory limit'
 [[ -z $(ls -A "$work/tmp") ]] || fail 'the folder of the test was kept'
 # The tests send signals to programs, which must not ignore more of them than usual.
 expect_code 0 "$work/runner" grep SigIgn /proc/self/status
@@ -243,6 +243,23 @@ gone() {
     done
     fail "$2"
 }
+# The first failed test ends the program, and nobody waits for the others.
+# shellcheck disable=SC2016
+expect_code 101 timeout 30 "$work/runner" bash -c 'echo $$ >"$1"; echo "test a ... ok"
+    echo "test b ... FAILED"; exec sleep 60' _ "$work/started"
+[[ $(grep '^test ' "$work/output") == $'test a ... ok\ntest b ... FAILED' ]] || fail "wrong results: $(cat "$work/output")"
+gone "$(cat "$work/started")" 'a program goes on after a failed test'
+rm "$work/started"
+# These words mean nothing elsewhere, and the last ones are not lost on a busy computer.
+cat >"$work/bin/sed" <<SED
+#!/bin/bash
+$(command -v sed) "\$@" | { sleep 0.3; cat; }
+SED
+chmod +x "$work/bin/sed"
+printf 'no test ... FAILED yet\ntest c ... ok\nthe end' >"$work/lines"
+expect_code 0 "$work/runner" cat "$work/lines"
+cmp "$work/lines" "$work/output" || fail 'the results of a test are not complete'
+rm "$work/bin/sed"
 # shellcheck disable=SC2016
 expect_code 0 "$work/runner" bash -c 'setsid bash -c "echo \$\$ >\"\$1\"; exec sleep 60" _ "$1" &
     until [[ -s $1 ]]; do sleep 0.05; done' _ "$work/started"

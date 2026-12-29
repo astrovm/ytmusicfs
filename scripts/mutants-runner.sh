@@ -26,9 +26,25 @@ trap 'finish $?' EXIT
 # could ignore it: with job control they are in another process group and don't get it. They
 # also don't start with SIGINT ignored, as other background commands do.
 trap 'finish 143' TERM
+# The first failed test is enough. After some changes many tests fail, each only after it has
+# waited for something, and all of them together would take longer than the limit.
+trap 'finish 101' USR1
+mkfifo "$TMPDIR/results"
 set -m
+{
+    sed --unbuffered '/ \.\.\. FAILED$/q1' "$TMPDIR/results"
+    [[ $? != 1 ]] || kill -USR1 $$
+} 2>/dev/null &
+reader=$!
 # A mutant can allocate forever. Without a limit it fills the runner's memory and GitHub shuts
 # the runner down, which loses every mutant in the part. With one, the test aborts and the
-# mutant counts as caught. 8 GiB is half of a hosted runner.
-prlimit --as=$((8 << 30)) "$@" </dev/null &
+# mutant counts as caught. The tests of the window reserve 9 GiB, and a hosted runner has 16.
+prlimit --as=$((12 << 30)) "$@" </dev/null >"$TMPDIR/results" &
 wait $!
+status=$?
+# The last lines. Something that the test left behind can hold the output open for longer.
+for _ in {1..20}; do
+    kill -0 "$reader" 2>/dev/null || break
+    sleep 0.05
+done
+finish "$status"
