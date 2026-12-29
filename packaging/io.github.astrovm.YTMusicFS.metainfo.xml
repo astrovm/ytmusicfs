@@ -20,7 +20,7 @@
   <releases>
     <release version="0.5.1" date="2026-12-28">
       <description>
-        <p>A Mac unmounts the folder without a wait of five minutes now and then.</p>
+        <p>On a Mac, unmounting the folder no longer hangs for five minutes now and then, and the folder still works after you rename a folder above it.</p>
       </description>
     </release>
     <release version="0.5.0" date="2026-12-28">

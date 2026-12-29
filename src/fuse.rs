@@ -843,7 +843,8 @@ mod tests {
         }
         names(&mounted.path("playlists/Mix"));
         // A Mac shows the text of a moment ago while another process of this user has the file open.
-        // The mount of another test can have it open for an instant.
+        // A mount that another test starts has a process of its own, which is a copy of this one and
+        // needs an instant to close its files.
         eventually("the time of the folder", || {
             status()["stats"]["readdir_total_ms"].as_f64() > Some(0.0)
         });
