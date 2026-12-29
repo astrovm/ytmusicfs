@@ -545,6 +545,10 @@ fn a_signal_does_not_wait_for_a_paused_player() {
     let open = fs::File::open(user.path("music/.ytmusicfs/status.json")).unwrap();
     kill(Pid::from_raw(child.id().cast_signed()), Signal::SIGTERM).unwrap();
     assert!(child.wait().unwrap().success());
+    if Platform::HERE == Platform::Mac {
+        // It keeps a folder that someone uses until the program has gone, and unmounts it then.
+        eventually("the end of the mount", || !user.is_mounted());
+    }
     assert!(!user.is_mounted());
     assert_eq!(user.cookie_folders(), 0);
     drop(open);

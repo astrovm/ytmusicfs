@@ -24,6 +24,7 @@
         <ul>
           <li>The video of a song, in time with it, in the player, in its own window or on the whole screen</li>
           <li>MilkDrop goes on for a song without a video, and while the video is not there yet</li>
+          <li>On a Mac, unmounting the folder no longer hangs for five minutes now and then, and the folder still works after you rename a folder above it</li>
         </ul>
       </description>
     </release>
