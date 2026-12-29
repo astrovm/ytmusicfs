@@ -5,7 +5,7 @@ default-members = ["."]
 
 [package]
 name = "ytmusicfs"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 rust-version = "1.100"
 description = "Mount your YouTube Music library as a folder"
@@ -87,7 +87,7 @@ lto = "thin"
 strip = "symbols"
 
 # On a Mac, it says when a question about a file is a part of opening or closing it, and more calls
-# can wait at once. Until a release has this, see the last commits of the branch `fuser-0.23.0`.
-# The tag `fuser-0.23.0-2` keeps this one for the builds of old versions.
+# can wait at once. And it answers until macOS has finished unmounting the folder. Until a release has
+# this, see the last commits of the branch `fuser-0.23.0`. The tag `fuser-0.23.0-3` keeps this one for the builds of old versions.
 [patch.crates-io]
-fuser = { git = "https://github.com/astrovm/ytmusicfs", rev = "f23c2a99d936333bbb4df6c748b91998b9229788" }
+fuser = { git = "https://github.com/astrovm/ytmusicfs", rev = "8c1d59f087c5c99c1d0adb74431d139dc3b78bc9" }

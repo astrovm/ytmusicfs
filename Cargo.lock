@@ -1822,7 +1822,7 @@ dependencies = [
 [[package]]
 name = "fuser"
 version = "0.23.0"
-source = "git+https://github.com/astrovm/ytmusicfs?rev=f23c2a99d936333bbb4df6c748b91998b9229788#f23c2a99d936333bbb4df6c748b91998b9229788"
+source = "git+https://github.com/astrovm/ytmusicfs?rev=8c1d59f087c5c99c1d0adb74431d139dc3b78bc9#8c1d59f087c5c99c1d0adb74431d139dc3b78bc9"
 dependencies = [
  "bitflags",
  "libc",
@@ -7336,7 +7336,7 @@ dependencies = [
 
 [[package]]
 name = "ytmusicfs"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -7364,7 +7364,7 @@ dependencies = [
 
 [[package]]
 name = "ytmusicfs-gui"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "async-channel",

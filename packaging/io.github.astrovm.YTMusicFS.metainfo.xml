@@ -18,6 +18,11 @@
   <url type="bugtracker">https://github.com/astrovm/ytmusicfs/issues</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.5.1" date="2026-12-28">
+      <description>
+        <p>A Mac unmounts the folder without a wait of five minutes now and then.</p>
+      </description>
+    </release>
     <release version="0.5.0" date="2026-12-28">
       <description>
         <p>A player that finds more music for you.</p>
