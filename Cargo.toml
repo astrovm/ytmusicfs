@@ -5,7 +5,7 @@ default-members = ["."]
 
 [package]
 name = "ytmusicfs"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Mount your YouTube Music library as a folder"
@@ -75,6 +75,11 @@ unwrap_used = "deny"
 # Without optimizations it needs so long to clear its buffers that the sound has holes.
 [profile.dev.package.pulseaudio]
 opt-level = 3
+
+# Without this, the video of a song needs much more time than the song.
+[profile.dev.package.re_rav1d]
+opt-level = 3
+debug-assertions = false
 
 # For cargo-mutants, which builds the program hundreds of times.
 [profile.mutants]

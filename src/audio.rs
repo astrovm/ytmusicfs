@@ -33,6 +33,8 @@ const LOCK_POLL: Duration = Duration::from_millis(200);
 /// Best first. Pieces of a better format are preferred.
 const FORMATS: [&str; 3] = ["141", "140", "139"];
 
+type Body = ureq::BodyReader<'static>;
+
 #[derive(Debug, PartialEq)]
 pub enum FetchError {
     /// The URL is no longer accepted.
@@ -542,8 +544,29 @@ impl AudioCache {
         offset: u64,
         size: u64,
     ) -> Result<(Vec<u8>, Option<u64>), FetchError> {
+        self.fetch_from(id, offset, size, || self.request(id, stream, offset, size))
+    }
+
+    /// Like [`Self::fetch`], for a video. Its size says nothing about the audio of this ID.
+    pub fn fetch_video(
+        &self,
+        id: &str,
+        stream: &Stream,
+        offset: u64,
+        size: u64,
+    ) -> Result<(Vec<u8>, Option<u64>), FetchError> {
+        self.fetch_from(id, offset, size, || self.ask(stream, offset, size))
+    }
+
+    fn fetch_from(
+        &self,
+        id: &str,
+        offset: u64,
+        size: u64,
+        request: impl Fn() -> Result<(Option<Body>, Option<u64>), FetchError>,
+    ) -> Result<(Vec<u8>, Option<u64>), FetchError> {
         self.retry(id, || {
-            let (body, total) = self.request(id, stream, offset, size)?;
+            let (body, total) = request()?;
             let Some(body) = body else {
                 self.stats.count("range_416_eof");
                 return Ok((Vec::new(), total));
@@ -579,15 +602,29 @@ impl AudioCache {
         }
     }
 
-    /// Asks for a part of a stream. No body means that the track ends before it. The number is
-    /// the size of the whole track, if the server says it.
+    /// Like [`Self::ask`], and remembers the size of the track.
     fn request(
         &self,
         id: &str,
         stream: &Stream,
         offset: u64,
         size: u64,
-    ) -> Result<(Option<ureq::BodyReader<'static>>, Option<u64>), FetchError> {
+    ) -> Result<(Option<Body>, Option<u64>), FetchError> {
+        let (body, total) = self.ask(stream, offset, size)?;
+        if let Some(total) = total {
+            self.set_size(id, &stream.format, total);
+        }
+        Ok((body, total))
+    }
+
+    /// Asks for a part of a stream. No body means that the track ends before it. The number is
+    /// the size of the whole track, if the server says it.
+    fn ask(
+        &self,
+        stream: &Stream,
+        offset: u64,
+        size: u64,
+    ) -> Result<(Option<Body>, Option<u64>), FetchError> {
         let mut request = self.http.get(&stream.url);
         for (name, value) in &stream.headers {
             if !OWN_HEADERS.contains(&name.to_lowercase().as_str()) {
@@ -606,9 +643,6 @@ impl AudioCache {
             _ => return Err(FetchError::Failed(format!("HTTP {status}"))),
         };
         let total = total.and_then(|total| total.parse().ok());
-        if let Some(total) = total {
-            self.set_size(id, &stream.format, total);
-        }
         if status == 416 {
             return Ok((None, total));
         }

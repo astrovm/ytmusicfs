@@ -36,6 +36,8 @@ pub struct Scene<'a> {
     pub bars: &'a [Bar],
     pub wave: &'a [usize],
     pub first_row: usize,
+    /// There is a video where MilkDrop usually is.
+    pub is_video: bool,
 }
 
 /// Where the text on the right of the main window is.
@@ -551,7 +553,8 @@ impl Scene<'_> {
         let pane = Pane::Milkdrop;
         let focus = usize::from(self.has_focus);
         let (width, height) = (canvas.width(), canvas.height());
-        let title = self.skin.title("MILKDROP", self.has_focus);
+        let title = if self.is_video { "VIDEO" } else { "MILKDROP" };
+        let title = self.skin.title(title, self.has_focus);
         // The title is on tiles between two ends, with as many tiles on both sides.
         let tiles = width / STEP.0;
         let middle = (title.width().max(1) as u32).div_ceil(STEP.0 as u32) as i32;
@@ -844,6 +847,7 @@ mod tests {
                 bars: &bars,
                 wave: &wave,
                 first_row: 0,
+                is_video: false,
             };
             (self.scene)(&mut scene);
             draw(pane, &scene)
@@ -1106,6 +1110,7 @@ mod tests {
             bars: &bars,
             wave: &[],
             first_row: 0,
+            is_video: false,
         };
         let mut display = Canvas::new(COLUMNS as i32, 16);
         scene.spectrum(&mut display);
@@ -1191,9 +1196,13 @@ mod tests {
         assert_picture("milkdrop", &panels(Skin::usual()));
         // Older skins have none, and it looks like their playlist.
         assert_picture("milkdrop-old", &panels(Skin::old()));
-        // Without letters, there is no title.
         let mut show = show();
         show.settings.panel = Some((0, 0));
+        show.scene = |scene| scene.is_video = true;
+        let video = show.draw_held(Pane::Milkdrop, None, None);
+        assert_picture("video", &video);
+        // Without letters, there is no title.
+        show.scene = |_| {};
         show.skin = Skin::without_letters();
         assert_picture(
             "milkdrop-silent",
@@ -1391,6 +1400,7 @@ mod tests {
                 bars: &[],
                 wave: &[],
                 first_row: 0,
+                is_video: false,
             };
             scene.digits()
         };

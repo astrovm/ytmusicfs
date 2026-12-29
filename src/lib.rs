@@ -25,4 +25,5 @@ pub mod system;
 pub mod tasks;
 pub mod tools;
 pub mod util;
+pub mod video;
 pub mod ytdlp;

@@ -129,6 +129,7 @@ The player gets the songs of a playlist or album again when it has them for more
 - **Likes.** Like a song in its menu, or take the like back. The menu of the song that plays opens with the right button on its title. When you select several songs, **Likes of … songs** in their menu does it for all of them. The folder of YTMusicFS shows the change too.
 - **Skins.** The **Skins** menu has the original skin of Winamp 2, and classic versions of the looks of Winamp 3, 5 and 5.5. The first time you choose one, it downloads it from the [Winamp Skin Museum](https://skins.webamp.org/), and then it is on your computer. You can also open any classic skin (`.wsz`) with `Alt+S`, or drop it on the player. It finds the skins of Audacious too.
 - **MilkDrop.** `Ctrl+Shift+K` shows pictures that move with the music beside the other windows. See [MilkDrop](#milkdrop).
+- **Video of the song.** `Alt+V` shows the music video there instead, in time with the song. See [The video of a song](#the-video-of-a-song).
 - **Eight sizes.** The **Size** menu goes from 100%, which is the size of Winamp, to 400%. `Ctrl++` and `Ctrl+-` go one step, and `Ctrl+D` goes to 100% and back. While that does not fit on your screen, MilkDrop is narrower or everything is smaller. X11 counts all your screens as one. `Ctrl+W` or two clicks on a title show only the title.
 - **Menus.** The right button opens the menu for what is below the pointer: the playback, the visualization, the equalizer, the songs or MilkDrop. `Left` or `Escape` goes back one menu. Leave the pointer on a button to see what it does, and its key.
 
@@ -154,7 +155,7 @@ The keys are those of Winamp:
 | `Ctrl+V` | Paste links |
 | `Ctrl+Tab` | Go to the next window of the player |
 | `Ctrl+Shift+1` `Ctrl+Shift+2` `Ctrl+Shift+3` | Sort by title, artist or length |
-| `Ctrl+Shift+K` | MilkDrop |
+| `Ctrl+Shift+K` `Alt+V` | MilkDrop, video of the song |
 | `Ctrl++` `Ctrl+-` `Ctrl+0` | Larger, smaller, the size of Winamp |
 | `Alt+F` `Alt+S` `Ctrl+P` | Menu, skins, settings |
 | The menu key or `Shift+F10` | The menu of the window that you use |
@@ -191,6 +192,16 @@ These keys work after a click on MilkDrop, or after `Ctrl+Tab` got there.
 - **Do not show again.** This preset does not come back. **Show all again** brings all of them back.
 - The other keys of the player work here too, such as those for the volume and the next song.
 - It draws smaller pictures while your computer is too slow for large ones.
+
+### The video of a song
+
+**Video of the song** in the menu, or `Alt+V`, shows it where MilkDrop usually is. It can have its own window or fill the screen in the same way.
+
+- The first video takes about ten seconds, because YouTube has to be asked for it. MilkDrop plays until then. The video of the next song is ready before that song starts.
+- When the network or your computer is too slow for a video, or something else is wrong with it, the player says why and MilkDrop goes on. The next time that the song starts, the player tries again.
+- A song without a video says so, and MilkDrop plays. Most songs only have the picture of their album.
+- You hear the song, not the sound of the video. A part that is only in the video is left out.
+- It has up to 480 lines. It is not kept on your computer.
 
 ### The settings
 
@@ -416,7 +427,7 @@ ytmusicfs service {install,uninstall,start,stop,restart,status}
 
 ## Features
 
-- **Classic player.** Plays from YouTube Music with an equalizer, a playlist, a spectrum, MilkDrop and Winamp skins.
+- **Classic player.** Plays from YouTube Music with an equalizer, a playlist, a spectrum, MilkDrop, music videos and Winamp skins.
 - **Mixes and likes.** Plays songs like the one you hear, and the mixes that YouTube Music makes for you.
 - **Filesystem interface.** Access your YouTube Music library through a standard filesystem.
 - **Traditional player support.** Play songs with any audio player that can read files.
@@ -499,6 +510,7 @@ scripts/check-container.sh check    # lint and coverage
 - **`gui/`** is the player and its settings. It runs the command for everything, and has no other way to the library.
 - **`gui/src/player/`** has the windows, **`gui/src/skin/`** reads skins, and **`gui/src/sound/`** decodes and plays songs.
 - **`gui/src/visual/`** draws MilkDrop and has its own window, and **`gui/assets/milkdrop/`** has its presets.
+- **`gui/src/video/`** reads and decodes the videos of songs.
 - **`milkdrop/`** draws the presets with projectM, which is in `third_party/projectm/`. This is the only package with unsafe code. `CMakeLists.txt` has our changes to projectM.
 - **`gui/tests/window.rs`** uses the real windows on a virtual screen, and records what they play.
 - **`gui/tests/pictures/`** has pictures of the windows. After a change on purpose, `UPDATE_PICTURES=1 cargo test --package ytmusicfs-gui --lib draw` writes them again.
@@ -528,4 +540,5 @@ To release, set the version in `Cargo.toml`, `gui/Cargo.toml` and the metainfo f
 
 - [projectM](https://github.com/projectM-visualizer/projectm) (LGPL 2.1 or later) draws MilkDrop, which [Ryan Geiss](https://www.geisswerks.com/milkdrop/) made for Winamp.
 - The presets and their textures belong to their authors. The name of a preset usually says who they are. They come from the packs of projectM and state no license.
+- [rav1d](https://github.com/memorysafety/rav1d) (BSD 2-Clause) decodes the videos of songs.
 - [All licenses of MilkDrop and what it uses](milkdrop/LICENSES.txt).

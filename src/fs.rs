@@ -26,6 +26,7 @@ use crate::streams::Streams;
 use crate::tasks::{Pool, Tasks};
 use crate::tools::Tools;
 use crate::util::{is_within, lock, unix_now};
+use crate::video::Video;
 use crate::ytdlp::YtDlp;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -562,6 +563,11 @@ impl Core {
         let size = size.unwrap_or_else(|| estimated_size(seconds));
         let handle = Handle::new(path, id, size, SystemTime::now());
         OpenFile::Track(Box::new(handle))
+    }
+
+    /// Opens a video, which is not a file for anyone else.
+    pub fn open_video(&self, id: String) -> Result<Video> {
+        Video::open(id, Arc::clone(&self.ytdlp), Arc::clone(&self.audio))
     }
 
     /// Downloads a song that will be played soon. Returns whether it is on disk.

@@ -185,6 +185,8 @@ pub enum Act {
     /// Gives MilkDrop a window of its own.
     OwnWindow,
     CloseMilkdrop,
+    /// Shows the videos of the songs instead of MilkDrop, or not anymore.
+    Video,
     /// Goes to another preset of MilkDrop.
     Step(Step),
     /// Goes on without this preset, also the next time.
@@ -860,6 +862,7 @@ impl Act {
             Self::Show(Pane::Equalizer) => "Alt+G",
             Self::Show(Pane::List) => "Alt+E",
             Self::Show(Pane::Milkdrop) | Self::CloseMilkdrop => "Ctrl+Shift+K",
+            Self::Video => "Alt+V",
             Self::FillScreen => "F11",
             Self::Step(Step::Next) => "Space",
             Self::Step(Step::Previous) => "Backspace",
@@ -921,6 +924,7 @@ impl Act {
             Self::CountDown => settings.counts_down,
             Self::Show(Pane::Milkdrop) => settings.has_milkdrop || settings.is_out,
             Self::Show(pane) => is_shown(*pane, settings),
+            Self::Video => settings.shows_video,
             Self::Stay(stay) => settings.stay == *stay,
             Self::Shade(pane) => is_shaded(*pane, settings),
             Self::Large => settings.size() > ORIGINAL,

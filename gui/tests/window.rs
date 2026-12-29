@@ -560,6 +560,15 @@ fn a_person_plays_music() {
     settle();
     screen.press("ctrl+Tab ctrl+Tab ctrl+Tab space F11");
     screen.focus("MilkDrop");
+    // The video of the song takes its place, and gives the window its name.
+    let pair = fake_youtube::pair(["a1", "v1"], ["ATV", "OMV"], &[]);
+    user.youtube.set_answers("next", vec![Answer::Json(pair)]);
+    let video = include_bytes!("video/steps.mp4");
+    user.youtube.set_track("v1", "397", video);
+    screen.press("r x alt+v");
+    screen.focus("Video");
+    screen.press("alt+v");
+    screen.focus("MilkDrop");
     // A preset that loads keeps the graphics busy.
     screen.press("h");
     screen.press("ctrl+q");

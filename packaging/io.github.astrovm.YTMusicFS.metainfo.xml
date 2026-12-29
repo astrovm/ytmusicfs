@@ -4,7 +4,7 @@
   <name>YTMusicFS</name>
   <summary>A classic player for YouTube Music, and your library as a folder</summary>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>MIT AND LGPL-2.1-or-later</project_license>
+  <project_license>MIT AND LGPL-2.1-or-later AND BSD-2-Clause</project_license>
   <developer id="io.github.astrovm">
     <name>astrovm</name>
   </developer>
@@ -18,9 +18,14 @@
   <url type="bugtracker">https://github.com/astrovm/ytmusicfs/issues</url>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="0.5.1" date="2026-12-28">
+    <release version="0.6.0" date="2026-12-28">
       <description>
-        <p>On a Mac, unmounting the folder no longer hangs for five minutes now and then, and the folder still works after you rename a folder above it.</p>
+        <p>A player that shows the video of the song.</p>
+        <ul>
+          <li>The video of a song, in time with it, in the player, in its own window or on the whole screen</li>
+          <li>MilkDrop goes on for a song without a video, and while the video is not there yet</li>
+          <li>On a Mac, unmounting the folder no longer hangs for five minutes now and then, and the folder still works after you rename a folder above it</li>
+        </ul>
       </description>
     </release>
     <release version="0.5.0" date="2026-12-28">
@@ -35,9 +40,8 @@
     </release>
     <release version="0.4.0" date="2026-12-27">
       <description>
-        <p>A player where everything is easier to find, also new music.</p>
+        <p>A player where everything is easier to find.</p>
         <ul>
-          <li>Mixes from any song and those of your account, similar songs after the last one, and likes</li>
           <li>Each part of the player has its own menu, with groups, the current choices and the keys</li>
           <li>Eight sizes from 100% to 400%, and a smaller one by itself while the chosen one does not fit on the screen</li>
           <li>MilkDrop is a panel in the frame of the skin, and can still have its own window or the whole screen</li>

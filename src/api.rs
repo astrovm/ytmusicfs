@@ -40,6 +40,15 @@ pub struct Song {
     pub duration: Option<u64>,
 }
 
+/// The video of a song.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Video {
+    pub id: String,
+    /// Which moment of the song has which moment of the video, both in milliseconds. From each
+    /// one, both go on together until the next. Without any, they begin together.
+    pub parts: Vec<(u64, u64)>,
+}
+
 pub struct Api {
     http: ureq::Agent,
     origin: String,
@@ -149,15 +158,17 @@ impl Api {
             .context("Failed to get the mix")
     }
 
-    /// What the player of the website would play.
-    fn queue(&self, mut body: Value) -> Result<Vec<Song>> {
-        body["enablePersistentPlaylistPanel"] = json!(true);
-        body["isAudioOnly"] = json!(true);
-        let response = self.call("next", &body)?;
-        let panel = find(&response, "playlistPanelRenderer");
-        let panel = panel.context("YouTube Music has none for this")?;
-        let items = panel["contents"].as_array();
-        let songs = items.into_iter().flatten().filter_map(|item| {
+    /// Finds the video of a song, if it has one.
+    pub fn video(&self, id: &str) -> Result<Option<Video>> {
+        let body = json!({"videoId": id, "playlistId": format!("RDAMVM{id}")});
+        let items = self.queued(body).context("Failed to look for the video")?;
+        Ok(items.iter().find_map(|item| parse_video(item, id)))
+    }
+
+    /// The songs that the player of the website would play.
+    fn queue(&self, body: Value) -> Result<Vec<Song>> {
+        let items = self.queued(body)?;
+        let songs = items.iter().filter_map(|item| {
             // A song that also has a video comes with it.
             let both = &item["playlistPanelVideoWrapperRenderer"]["primaryRenderer"];
             let item = if both.is_null() { item } else { both };
@@ -167,6 +178,16 @@ impl Api {
             plays.then(|| parse_queued_song(song)).flatten()
         });
         Ok(songs.collect())
+    }
+
+    /// What is in the list of the player of the website.
+    fn queued(&self, mut body: Value) -> Result<Vec<Value>> {
+        body["enablePersistentPlaylistPanel"] = json!(true);
+        body["isAudioOnly"] = json!(true);
+        let response = self.call("next", &body)?;
+        let panel = find(&response, "playlistPanelRenderer");
+        let panel = panel.context("YouTube Music has none for this")?;
+        Ok(panel["contents"].as_array().cloned().unwrap_or_default())
     }
 
     pub fn like(&self, id: &str) -> Result<()> {
@@ -244,6 +265,58 @@ impl Api {
         let value = serde_json::from_slice(&bytes).context("The response is not JSON")?;
         Ok(Ok(value))
     }
+}
+
+/// The video in something from the list of the player, if it is about this song. A song and its
+/// video come together, and either can be the first one.
+fn parse_video(item: &Value, id: &str) -> Option<Video> {
+    let both = &item["playlistPanelVideoWrapperRenderer"];
+    let first = if both.is_null() {
+        item
+    } else {
+        &both["primaryRenderer"]
+    };
+    let second = &both["counterpart"][0];
+    let sides = [
+        (first, "primaryVideoStartTimeMilliseconds"),
+        (
+            &second["counterpartRenderer"],
+            "counterpartVideoStartTimeMilliseconds",
+        ),
+    ];
+    let id_of = |item: &Value| video_id(&item["playlistPanelVideoRenderer"]["videoId"]);
+    let own = sides
+        .iter()
+        .position(|side| id_of(side.0).as_deref() == Some(id))?;
+    let (own, other) = (sides[own], sides[1 - own]);
+    if has_pictures(own.0) {
+        // Someone wanted to hear a video.
+        return Some(Video {
+            id: id.to_owned(),
+            parts: Vec::new(),
+        });
+    }
+    let video = id_of(other.0).filter(|_| has_pictures(other.0))?;
+    let parts = second["segmentMap"]["segment"].as_array();
+    let parts = parts.into_iter().flatten();
+    let mut parts: Vec<_> = parts
+        .map(|part| (milliseconds(&part[own.1]), milliseconds(&part[other.1])))
+        .collect();
+    parts.sort_unstable();
+    Some(Video { id: video, parts })
+}
+
+/// Whether this is a real video. Most songs only have the picture of their album.
+fn has_pictures(item: &Value) -> bool {
+    let kind = find(item, "musicVideoType").and_then(Value::as_str);
+    let kind = kind.and_then(|kind| kind.strip_prefix("MUSIC_VIDEO_TYPE_"));
+    kind.is_some_and(|kind| ["OMV", "UGC", "OFFICIAL_SOURCE_MUSIC"].contains(&kind))
+}
+
+/// YouTube writes large numbers as text, and leaves out a zero.
+fn milliseconds(value: &Value) -> u64 {
+    let text = || value.as_str()?.parse().ok();
+    value.as_u64().or_else(text).unwrap_or(0)
 }
 
 /// Signs a request the way the web player does.
@@ -633,6 +706,56 @@ mod tests {
             error.starts_with("Failed to look up aaaaaaaaaa1: HTTP 404"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_song_can_have_a_video() {
+        let youtube = YouTube::new();
+        let api = start(&youtube);
+        let find = |id: &str, kinds: [&str; 2], parts: &[(u64, u64)]| {
+            let pair = fake_youtube::pair(["song", "video"], kinds, parts);
+            youtube.set_answers("next", vec![Answer::Json(pair)]);
+            api.video(id).unwrap()
+        };
+        let video = |id: &str, parts: &[(u64, u64)]| {
+            Some(Video {
+                id: id.into(),
+                parts: parts.into(),
+            })
+        };
+        // The video can have other parts between those of the song.
+        let parts = [(9000, 12_000), (0, 2000), (5000, 0)];
+        let sorted = [(0, 2000), (5000, 0), (9000, 12_000)];
+        let found = find("song", ["ATV", "OMV"], &parts);
+        assert_eq!(found, video("video", &sorted));
+        assert_eq!(find("song", ["ATV", "UGC"], &[]), video("video", &[]));
+        let kinds = ["ATV", "OFFICIAL_SOURCE_MUSIC"];
+        assert_eq!(find("song", kinds, &[]), video("video", &[]));
+        // The video can come first.
+        let found = {
+            let pair = fake_youtube::pair(["video", "song"], ["OMV", "ATV"], &parts);
+            youtube.set_answers("next", vec![Answer::Json(pair)]);
+            api.video("song").unwrap()
+        };
+        let turned = [(0, 5000), (2000, 0), (12_000, 9000)];
+        assert_eq!(found, video("video", &turned));
+        // Whoever plays the video sees that one.
+        assert_eq!(find("video", ["ATV", "OMV"], &parts), video("video", &[]));
+        // Pictures of an album are no video.
+        for kinds in [["ATV", "ATV"], ["ATV", "PODCAST_EPISODE"]] {
+            assert_eq!(find("song", kinds, &parts), None);
+        }
+        assert_eq!(find("else", ["ATV", "OMV"], &parts), None);
+        assert_eq!(find("other", ["ATV", "OMV"], &parts), None);
+        let asked = youtube.requests("next");
+        let body = &asked[0].body;
+        assert_eq!(body["videoId"], "song");
+        assert_eq!(body["playlistId"], "RDAMVMsong");
+
+        youtube.set_answers("next", vec![Answer::Json(json!({}))]);
+        let error = format!("{:#}", api.video("song").unwrap_err());
+        let none = "Failed to look for the video: YouTube Music has none for this";
+        assert_eq!(error, none);
     }
 
     #[test]

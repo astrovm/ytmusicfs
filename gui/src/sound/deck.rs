@@ -283,6 +283,14 @@ impl Deck {
         lock(&self.inner).status.clone()
     }
 
+    /// The turn of the current song, and the moment in seconds that someone hears now. Before zero,
+    /// nobody hears this song yet.
+    pub fn position(&self, now: Instant) -> (u64, f64) {
+        let inner = lock(&self.inner);
+        let seconds = inner.status.seconds - inner.lag(now);
+        (inner.status.turn, seconds)
+    }
+
     /// The last frames that someone could hear by now, oldest first.
     pub fn heard(&self, now: Instant) -> Vec<Frame> {
         lock(&self.inner).heard(now)
@@ -445,6 +453,7 @@ impl Inner {
         self.played = 0;
         self.end = None;
         self.taken.clear();
+        self.taken_at = None;
     }
 
     /// How many frames are ready.
@@ -527,28 +536,25 @@ impl Inner {
     fn remember(&mut self, frames: &[Frame], rate: u32) {
         self.taken.extend(frames);
         self.taken_at = Some(Instant::now());
-        let needed = spectrum::FRAMES + delay(rate, 0.);
+        let needed = spectrum::FRAMES + (LATENCY * f64::from(rate)) as usize;
         let old = self.taken.len().saturating_sub(needed);
         self.taken.drain(..old);
     }
 
+    /// How many seconds of what the output has are not heard yet.
+    fn lag(&self, now: Instant) -> f64 {
+        self.taken_at.map_or(0., |then| {
+            let since = now.saturating_duration_since(then);
+            (LATENCY - since.as_secs_f64()).max(0.)
+        })
+    }
+
     fn heard(&self, now: Instant) -> Vec<Frame> {
-        let since = self
-            .taken_at
-            .map(|then| now.saturating_duration_since(then));
-        let since = since.unwrap_or_default().as_secs_f64();
-        let end = self
-            .taken
-            .len()
-            .saturating_sub(delay(self.status.rate, since));
+        let unheard = (self.lag(now) * f64::from(self.status.rate)) as usize;
+        let end = self.taken.len().saturating_sub(unheard);
         let start = end.saturating_sub(spectrum::FRAMES);
         self.taken.range(start..end).copied().collect()
     }
-}
-
-/// How many of the frames that the output took this many seconds ago are still not heard.
-fn delay(rate: u32, seconds: f64) -> usize {
-    ((LATENCY - seconds).max(0.) * f64::from(rate)) as usize
 }
 
 /// The bit rates that songs are made with, in thousands of bits per second.
@@ -657,6 +663,11 @@ pub mod tests {
             heard.extend(frames);
         }
         heard
+    }
+
+    /// The output took the last sound at this time. A test can have a clock of its own.
+    pub fn take_at(deck: &Deck, now: Instant) {
+        lock(&deck.inner).taken_at = Some(now);
     }
 
     /// Listens for this many seconds, to each song with its own rate.
@@ -1311,6 +1322,33 @@ pub mod tests {
         inner.remember(&frames[..10], 1000);
         let waiting = (LATENCY * 1000.) as usize;
         assert_eq!(inner.taken.len(), spectrum::FRAMES + waiting);
+    }
+
+    #[test]
+    fn a_position_is_what_is_heard_now() {
+        let deck = deck();
+        let then = Instant::now();
+        let position = |now| deck.position(now).1;
+        assert!(position(then).abs() < 1e-9);
+        {
+            let mut inner = lock(&deck.inner);
+            inner.status.seconds = 5.;
+            inner.taken_at = Some(then);
+        }
+        for (part, lag) in [(0., 1.), (0.25, 0.75), (1., 0.), (9., 0.)] {
+            let position = position(then + Duration::from_secs_f64(LATENCY * part));
+            assert!((position - (5. - LATENCY * lag)).abs() < 1e-6, "{part}");
+        }
+        // The start of a song comes out of the speakers later.
+        lock(&deck.inner).status.seconds = LATENCY / 2.;
+        assert!((position(then) + LATENCY / 2.).abs() < 1e-9);
+        // The output has nothing of another place yet.
+        let turn = deck.play(&song("tone"));
+        hear(&deck, 0.1, 44_100);
+        deck.pause();
+        deck.seek(1.);
+        let (now, seconds) = deck.position(Instant::now());
+        assert!(now == turn && (seconds - 1.).abs() < 1e-9);
     }
 
     #[test]

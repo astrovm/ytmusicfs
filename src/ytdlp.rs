@@ -24,6 +24,8 @@ use crate::util::{is_within, lock};
 pub const BEST_FORMAT: &str = "141";
 
 const FORMATS: &str = "141/140/bestaudio[ext=m4a]";
+/// Pictures in AV1 without sound, 480 lines high or less. Any computer can draw those in time.
+const VIDEO_FORMATS: &str = "397/396/395/394";
 const PLAYLIST_LIMIT: usize = 10_000;
 const PLAYLIST_ATTEMPTS: usize = 4;
 const STREAM_ATTEMPTS: usize = 3;
@@ -41,6 +43,8 @@ const UNAVAILABLE: [&str; 3] = [
 ];
 /// What `yt-dlp` says when macOS does not give it the key to the cookies.
 const NO_KEY: &str = "find-generic-password failed";
+/// What `yt-dlp` says when a video has none of the wanted formats.
+pub const NO_FORMAT: &str = "Requested format is not available";
 /// YouTube also says "unavailable" to someone who asks too often.
 const RATE_LIMITED: [&str; 2] = ["try again later", "rate-limited"];
 
@@ -362,7 +366,7 @@ impl YtDlp {
     pub fn stream(&self, id: &str) -> Result<Stream, StreamError> {
         let stream = self.stream_with_retries(id)?;
         if self.worth_retrying(&stream) {
-            match self.fetch_stream(id) {
+            match self.fetch_stream(id, FORMATS) {
                 Ok(better) if better.format == BEST_FORMAT => {
                     lock(&self.quality).best_seen = true;
                     info!("Selected format {} for {id} after a retry", better.format);
@@ -372,6 +376,14 @@ impl YtDlp {
             }
         }
         info!("Selected format {} for {id}", stream.format);
+        Ok(stream)
+    }
+
+    /// Finds the pictures of a video, without its sound. Each attempt takes several seconds, and
+    /// the song goes on without them, so there is only one.
+    pub fn video(&self, id: &str) -> Result<Stream, StreamError> {
+        let stream = self.fetch_stream(id, VIDEO_FORMATS)?;
+        info!("Selected format {} for the video {id}", stream.format);
         Ok(stream)
     }
 
@@ -387,10 +399,9 @@ impl YtDlp {
     fn stream_with_retries(&self, id: &str) -> Result<Stream, StreamError> {
         let mut attempt = 1;
         loop {
-            match self.fetch_stream(id) {
+            match self.fetch_stream(id, FORMATS) {
                 Err(StreamError::Failed(reason))
-                    if attempt < STREAM_ATTEMPTS
-                        && reason.contains("Requested format is not available") =>
+                    if attempt < STREAM_ATTEMPTS && reason.contains(NO_FORMAT) =>
                 {
                     warn!("No stream for {id} on attempt {attempt}: {reason}");
                     attempt += 1;
@@ -400,10 +411,10 @@ impl YtDlp {
         }
     }
 
-    fn fetch_stream(&self, id: &str) -> Result<Stream, StreamError> {
+    fn fetch_stream(&self, id: &str, formats: &str) -> Result<Stream, StreamError> {
         let mut options = vec![
             "--format",
-            FORMATS,
+            formats,
             "--extractor-args",
             "youtube:formats=missing_pot",
         ];
@@ -873,6 +884,28 @@ mod tests {
         assert!(
             call.ends_with("--dump-single-json -- https://music.youtube.com/watch?v=aaaaaaaaaa1")
         );
+    }
+
+    /// The song goes on without it.
+    #[test]
+    fn a_video_is_looked_for_once() {
+        let youtube = YouTube::new();
+        let ytdlp = start(&youtube);
+        youtube.set_ytdlp("aaaaaaaaaa1", &[youtube.stream("aaaaaaaaaa1", "397")]);
+        assert_eq!(ytdlp.video("aaaaaaaaaa1").unwrap().format, "397");
+        let calls = youtube.calls();
+        assert!(
+            calls
+                .last()
+                .unwrap()
+                .contains("--format 397/396/395/394 --extractor-args")
+        );
+        // The account can still have the best sound.
+        assert_eq!(lock(&ytdlp.quality).wasted_retries, 0);
+        let missing = "ERROR: [youtube] b: Requested format is not available";
+        youtube.set_ytdlp("b", &[missing.into(), youtube.stream("b", "397")]);
+        assert!(matches!(ytdlp.video("b"), Err(StreamError::Failed(_))));
+        assert_eq!(youtube.calls_about("b"), 1);
     }
 
     #[test]

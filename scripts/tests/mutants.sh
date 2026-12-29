@@ -231,7 +231,7 @@ RUNNER
 chmod +x "$work/runner"
 mkdir "$work/tmp"
 expect_code 7 "$work/runner" bash -c 'ulimit -v; exit 7'
-grep -Fxq 8388608 "$work/output" || fail 'tests run without a memory limit'
+grep -Fxq 12582912 "$work/output" || fail 'tests run without a memory limit'
 [[ -z $(ls -A "$work/tmp") ]] || fail 'the folder of the test was kept'
 # The tests send signals to programs, which must not ignore more of them than usual.
 expect_code 0 "$work/runner" grep SigIgn /proc/self/status
@@ -243,15 +243,63 @@ gone() {
     done
     fail "$2"
 }
+# The first failed test of a mutant ends the program, and nobody waits for the others.
+mkdir -p "$work/changed"/{,gui/,milkdrop/}src
+while read -r source folder; do
+    rm -f "$work/changed"/{,gui/,milkdrop/}src/a.rs
+    echo 'fn a() { /* ~ changed by cargo-mutants ~ */ }' >"$work/changed/$source/a.rs"
+    # shellcheck disable=SC2016
+    expect_code 101 timeout 30 env --chdir="$work/changed/$folder" "$work/runner" bash -c 'echo $$ >"$1"
+        echo "test a ... ok"; echo "test b ... FAILED"; exec sleep 60' _ "$work/started"
+    [[ $(grep '^test ' "$work/output") == $'test a ... ok\ntest b ... FAILED' ]] || fail "wrong results: $(cat "$work/output")"
+    gone "$(cat "$work/started")" 'a program goes on after a failed test'
+    rm "$work/started"
+done <<'FOLDERS'
+src .
+src gui
+gui/src .
+gui/src milkdrop
+milkdrop/src .
+milkdrop/src gui
+FOLDERS
+# Unchanged code goes on, and says at the end why a test failed.
+expect_code 9 "$work/runner" bash -c 'echo "test b ... FAILED"; sleep 0.2; echo why; exit 9'
+grep -Fxq why "$work/output" || fail 'nobody knows why the unchanged code fails'
+# These words mean nothing elsewhere, and the last ones are not lost on a busy computer.
+cat >"$work/bin/sed" <<SED
+#!/bin/bash
+$(command -v sed) "\$@" | { sleep 0.3; cat; }
+SED
+chmod +x "$work/bin/sed"
+printf 'no test ... FAILED yet\nit FAILED\ntest c ... ok\nthe end' >"$work/lines"
+expect_code 0 env --chdir="$work/changed" "$work/runner" cat "$work/lines"
+cmp "$work/lines" "$work/output" || fail 'the results of a test are not complete'
+rm "$work/bin/sed"
+# Something that goes on can hold the output open.
 # shellcheck disable=SC2016
-expect_code 0 "$work/runner" bash -c 'setsid bash -c "echo \$\$ >\"\$1\"; exec sleep 60" _ "$1" &
+expect_code 0 timeout 10 "$work/runner" bash -c 'setsid bash -c "echo \$\$ >\"\$1\"; exec sleep 60" _ "$1" &
     until [[ -s $1 ]]; do sleep 0.05; done' _ "$work/started"
 gone "$(cat "$work/started")" 'a process that left the group goes on'
+rm "$work/started"
+# Neither does one with another environment, as every program has while it starts.
+# shellcheck disable=SC2016
+expect_code 0 "$work/runner" bash -c 'env -u TMPDIR sleep 20 </dev/null >/dev/null 2>&1 &
+    echo $! >"$1"' _ "$work/started"
+gone "$(cat "$work/started")" 'a process of the group goes on'
 rm "$work/started"
 # A test that ignores SIGTERM ends too, with everything it mounted, and nothing else.
 cat >"$work/bin/findmnt" <<'FINDMNT'
 #!/bin/bash
-printf '%s\n' /home/me/music "$TMPDIR/a" "$TMPDIR/b"
+[[ -z ${INTERRUPT:-} ]] || kill -TERM "$PPID"
+if [[ -n ${LATE:-} ]]; then
+    echo >>"$LATE.looks"
+    if [[ $WHEN == always || " $WHEN " == *" $(wc -l <"$LATE.looks") "* ]]; then
+        sleep 20 </dev/null >/dev/null 2>&1 &
+        echo $! >>"$LATE"
+    fi
+fi
+echo /home/me/music
+for folder in "$TMPDIR"/{a,b}; do grep -Fq " $folder" "$CALLS" || echo "$folder"; done
 FINDMNT
 cat >"$work/bin/umount" <<'UMOUNT'
 #!/bin/bash
@@ -265,7 +313,8 @@ FUSERMOUNT
 chmod +x "$work"/bin/{findmnt,umount,fusermount3}
 : >"$work/calls"
 # shellcheck disable=SC2016
-"$work/runner" bash -c 'trap "" TERM; echo "$TMPDIR $$" >"$1"; while :; do sleep 0.1; done' _ "$work/started" &
+"$work/runner" bash -c 'trap "" TERM; echo "test d ... ok"; setsid sleep 20 & sleep 0.2; echo "$TMPDIR $$" >"$1"
+    while :; do sleep 0.1; done' _ "$work/started" >"$work/output" 2>&1 &
 running=$!
 until [[ -s $work/started ]]; do sleep 0.05; done
 read -r folder process <"$work/started"
@@ -274,9 +323,26 @@ status=0
 wait "$running" || status=$?
 [[ $status == 143 ]] || fail "a test that was ended says $status"
 gone "$process" 'a test that ignores SIGTERM goes on'
+grep -Fxq 'test d ... ok' "$work/output" || fail 'the results before the limit are lost'
 [[ $(cat "$work/calls") == "umount --force --lazy $folder/a
 umount --force --lazy $folder/b
 fusermount3 -uz $folder/b" ]] || fail "wrong mounts removed: $(cat "$work/calls")"
+# The limit can end while the runner cleans up.
+expect_code 101 env --chdir="$work/changed" INTERRUPT=1 "$work/runner" bash -c 'echo "test b ... FAILED"; sleep 60'
+[[ -z $(ls -A "$work/tmp") ]] || fail 'something is left after a signal'
+# So can a program start that left the group. This runner looks for such programs more than once.
+late() {
+    rm -f "$work/late"*
+    expect_code 101 timeout --kill-after 1 20 env --chdir="$work/changed" LATE="$work/late" WHEN="$1" "$work/runner" \
+        bash -c 'echo "test b ... FAILED"; sleep 60'
+}
+late '1 3'
+[[ $(wc -l <"$work/late") == 2 ]] || fail 'the cleaning ended too early'
+while read -r process; do gone "$process" 'something that started during the cleaning goes on'; done <"$work/late"
+late always
+# It does not look longer than it has to.
+late never
+[[ $(wc -l <"$work/late.looks") -lt 10 ]] || fail 'the cleaning takes too long'
 # Each test program has its own mount table where that is possible.
 cat >"$work/bin/unshare" <<'UNSHARE'
 #!/bin/bash

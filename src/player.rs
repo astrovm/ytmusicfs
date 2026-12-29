@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use log::{debug, warn};
 use nix::errno::Errno;
 use serde::Deserialize;
@@ -18,6 +18,7 @@ use crate::api::{LibraryItem, Song, join_artists};
 use crate::fs::{Core, OpenFile};
 use crate::library::{Folder, Kind, Listing, NAMELESS};
 use crate::util::{lock, unix_now};
+use crate::video::Video;
 use crate::ytdlp::{Entry, video_id};
 
 /// The most that one request can read.
@@ -79,6 +80,10 @@ enum Task {
         path: String,
         seconds: Option<u64>,
     },
+    /// Opens the video of a song, if it has one. The ID of this request is its number too.
+    Video {
+        song: String,
+    },
     Read {
         file: u64,
         offset: u64,
@@ -95,6 +100,14 @@ enum Task {
     },
 }
 
+/// A request that this command does not know.
+#[derive(Deserialize)]
+struct Unknown {
+    id: u64,
+}
+
+const UNKNOWN: &str = "The ytmusicfs command is too old for this window. Update it";
+
 /// What a link leads to.
 #[derive(Debug, PartialEq)]
 enum Link {
@@ -103,11 +116,18 @@ enum Link {
     Album(String),
 }
 
+/// What the window reads.
+#[derive(Clone)]
+enum Open {
+    Song(Arc<OpenFile>),
+    Video(Arc<Video>),
+}
+
 struct Player<'a> {
     core: &'a Arc<Core>,
     is_current: &'a (dyn Fn() -> bool + Sync),
     output: Mutex<&'a mut (dyn Write + Send)>,
-    files: Mutex<HashMap<u64, Arc<OpenFile>>>,
+    files: Mutex<HashMap<u64, Open>>,
     /// When the window last asked for what is new. Songs from before that are fetched again.
     asked: Mutex<f64>,
 }
@@ -143,7 +163,13 @@ pub fn serve(
                     // Some wait for the network, and the others must not wait for them.
                     scope.spawn(move || player.answer(request));
                 }
-                Err(error) => warn!("The window sent something strange: {error}"),
+                Err(error) => {
+                    warn!("The window sent something strange: {error}");
+                    // It waits for an answer, also when it is newer than this command.
+                    if let Ok(Unknown { id }) = serde_json::from_str(&line) {
+                        player.tell(id, Err(anyhow!(UNKNOWN)));
+                    }
+                }
             }
         }
         // Ends requests that nobody waits for anymore.
@@ -153,8 +179,11 @@ pub fn serve(
 
 impl Player<'_> {
     fn answer(&self, request: Request) {
-        let id = request.id;
-        let (answer, bytes) = match self.perform(id, request.task) {
+        self.tell(request.id, self.perform(request.id, request.task));
+    }
+
+    fn tell(&self, id: u64, answer: Result<(Value, Vec<u8>)>) {
+        let (answer, bytes) = match answer {
             Ok((value, bytes)) => (json!({"id": id, "ok": value}), bytes),
             Err(error) => {
                 debug!("Request {id} failed: {error:#}");
@@ -229,12 +258,20 @@ impl Player<'_> {
                 self.check_again(&song, &path);
                 let file = Arc::new(self.core.open_song(&song, &path, seconds));
                 let size = self.core.open_attributes(&file).size;
-                lock(&self.files).insert(id, file);
+                lock(&self.files).insert(id, Open::Song(file));
                 json!({"size": size})
             }
+            Task::Video { song } => match self.core.api.video(&valid(&song)?)? {
+                Some(video) => {
+                    let file = self.core.open_video(video.id)?;
+                    lock(&self.files).insert(id, Open::Video(Arc::new(file)));
+                    json!({"parts": video.parts})
+                }
+                None => Value::Null,
+            },
             Task::Read { file, offset, size } => return self.read(file, offset, size),
             Task::Close { file } => {
-                if let Some(file) = lock(&self.files).remove(&file) {
+                if let Some(Open::Song(file)) = lock(&self.files).remove(&file) {
                     self.core.close(&file);
                 }
                 Value::Null
@@ -361,9 +398,16 @@ impl Player<'_> {
     }
 
     fn read(&self, file: u64, offset: u64, size: usize) -> Result<(Value, Vec<u8>)> {
+        let size = size.min(MAX_READ);
         let file = lock(&self.files).get(&file).cloned();
-        let file = file.context("This song is not open")?;
-        let bytes = self.core.read(&file, offset, size.min(MAX_READ));
+        let file = match file.context("This song is not open")? {
+            Open::Song(file) => file,
+            Open::Video(video) => {
+                let (bytes, total) = video.read(offset, size)?;
+                return Ok((json!({"bytes": bytes.len(), "size": total}), bytes));
+            }
+        };
+        let bytes = self.core.read(&file, offset, size);
         let bytes = bytes.map_err(|error| match error {
             Errno::ENOENT => anyhow::anyhow!("This song is not available anymore"),
             _ => {
@@ -1039,6 +1083,94 @@ mod tests {
     }
 
     #[test]
+    fn the_window_reads_the_video_of_a_song() {
+        let mut window = window();
+        let youtube = &window.setup.youtube;
+        let pair = fake_youtube::pair(["a1", "v1"], ["ATV", "OMV"], &[(0, 2000), (9000, 0)]);
+        youtube.set_answers("next", vec![Answer::Json(pair)]);
+        let pictures: Vec<u8> = (0..=u8::MAX).cycle().take(3000).collect();
+        youtube.set_track("v1", "397", &pictures);
+        let ask = json!({"do": "video", "song": "a1"});
+        let video = window.ask(ask.clone());
+        assert_eq!(video["ok"], json!({"parts": [[0, 2000], [9000, 0]]}));
+        let video = video["id"].as_u64().unwrap();
+        for (offset, size, expected) in [
+            (0, 1000, 0..1000),
+            (2500, 1000, 2500..3000),
+            (2999, MAX_READ, 2999..3000),
+            (3000, 10, 3000..3000),
+        ] {
+            let count = expected.len();
+            let part = (
+                json!({"bytes": count, "size": 3000}),
+                pictures[expected].into(),
+            );
+            assert_eq!(window.read(video, offset, size), part);
+        }
+        let nothing = json!({"bytes": 0, "size": null});
+        for (offset, size) in [(5, 0), (u64::MAX, 10)] {
+            assert_eq!(window.read(video, offset, size), (nothing.clone(), vec![]));
+        }
+        // Its audio is something else, and no song has to be on the disk.
+        let core = &window.setup.core;
+        let size = |id: &str| core.open_attributes(&core.open_song(id, "", None)).size;
+        assert_eq!(size("v1"), size("never heard"));
+        assert!(!window.setup.is_downloaded("v1"));
+
+        // The address works only for some hours.
+        let youtube = &window.setup.youtube;
+        let refused = Answer::Error(403, String::new());
+        let answers = vec![refused.clone(), Answer::Audio(pictures.clone())];
+        youtube.set_answers("/audio/v1", answers);
+        assert_eq!(window.read(video, 0, 10).1, pictures[..10]);
+        assert_eq!(window.setup.youtube.calls_about("v1"), 2);
+        let youtube = &window.setup.youtube;
+        youtube.set_answers("/audio/v1", vec![refused]);
+        let read = json!({"do": "read", "file": video, "offset": 0, "size": 10});
+        let error = "YouTube did not send this video: the stream URL expired";
+        assert_eq!(window.error(read.clone()), error);
+        assert_eq!(window.setup.youtube.calls_about("v1"), 3);
+        // Another address does not help against everything.
+        let broken = vec![Answer::Error(500, String::new())];
+        window.setup.youtube.set_answers("/audio/v1", broken);
+        let error = window.error(read.clone());
+        assert!(
+            error.starts_with("YouTube did not send this video: "),
+            "{error}"
+        );
+        assert_eq!(window.setup.youtube.calls_about("v1"), 3);
+        let answers = vec![Answer::Error(403, String::new())];
+        window.setup.youtube.set_answers("/audio/v1", answers);
+        window.setup.youtube.set_ytdlp("v1", &[]);
+        let error = window.error(read.clone());
+        assert!(
+            error.starts_with("YouTube has no pictures for this: "),
+            "{error}"
+        );
+
+        // The song has another number, so it goes on.
+        let song = window.ask(json!({"do": "open", "song": "a1"}));
+        let song = song["id"].as_u64().unwrap();
+        assert_eq!(
+            window.ask(json!({"do": "close", "file": video}))["ok"],
+            Value::Null
+        );
+        assert_eq!(window.error(read), "This song is not open");
+        assert_eq!(window.read(song, 0, 10).1.len(), 10);
+
+        let error = window.error(ask);
+        assert!(
+            error.starts_with("YouTube has no pictures for this: "),
+            "{error}"
+        );
+        let none = window.ask(json!({"do": "video", "song": "a2"}));
+        assert_eq!(none["ok"], Value::Null);
+        let error = window.error(json!({"do": "video", "song": "../a"}));
+        assert_eq!(error, "This is not a song");
+        window.close();
+    }
+
+    #[test]
     fn a_song_is_liked_and_not_anymore() {
         let mut window = window();
         let youtube = &window.setup.youtube;
@@ -1371,6 +1503,7 @@ mod tests {
         window.setup.youtube.set_ytdlp("slow", &["HANG".into()]);
         let requests = window.requests.as_mut().unwrap();
         requests.write_all(b"nonsense\n").unwrap();
+        assert_eq!(window.error(json!({"do": "dance"})), UNKNOWN);
         let file = window.ask(json!({"do": "open", "song": "slow"}))["id"].clone();
         window.send(json!({"do": "read", "file": file, "offset": 0, "size": 1}));
         let youtube = &window.setup.youtube;

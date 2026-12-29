@@ -137,7 +137,7 @@ pub fn cards(known: &Known) -> Vec<Card> {
         groups.filter(|(_, items)| !items.is_empty())
     };
     let any = |_: &Act| true;
-    let is_window = |act: &Act| matches!(act, Act::Show(_));
+    let is_window = |act: &Act| matches!(act, Act::Show(_) | Act::Video);
     let windows = part(Menu::Main, is_window).chain(part(Menu::Options, any));
     let mut cards = [
         ("Windows", windows.collect::<Vec<_>>()),
@@ -153,7 +153,7 @@ pub fn cards(known: &Known) -> Vec<Card> {
         (
             "Visualization",
             part(Menu::Pictures, |act| {
-                !matches!(act, Act::Show(_) | Act::Menu(_))
+                !matches!(act, Act::Show(_) | Act::Video | Act::Menu(_))
             })
             .collect(),
         ),
@@ -225,6 +225,7 @@ fn groups(menu: Menu, known: &Known) -> Vec<Group> {
                     item("Equalizer", Act::Show(Pane::Equalizer)),
                     item("Playlist", Act::Show(Pane::List)),
                     item("MilkDrop", Act::Show(Pane::Milkdrop)),
+                    item("Video of the song", Act::Video),
                 ],
             ),
             (
@@ -392,6 +393,7 @@ fn groups(menu: Menu, known: &Known) -> Vec<Group> {
                 Menu::Milkdrop.name(),
                 vec![
                     item("Show MilkDrop", Act::Show(Pane::Milkdrop)),
+                    item("Video of the song", Act::Video),
                     item("Presets and full screen", Act::Menu(Menu::Milkdrop)),
                 ],
             ),
@@ -505,6 +507,7 @@ fn milkdrop(known: &Known) -> Vec<Group> {
     };
     let whole = if known.is_whole { LEAVE_WHOLE } else { WHOLE };
     let mut places = vec![
+        Item::new("Video of the song", Act::Video),
         Item::new(whole, Act::FillScreen),
         Item::new(other, Act::OwnWindow),
     ];
@@ -899,17 +902,17 @@ mod tests {
         let settings = Settings::default();
         let mut known = known(&settings, &[]);
         for (menu, first, items, groups) in [
-            (Menu::Main, "Search music…", 16, 3),
+            (Menu::Main, "Search music…", 17, 3),
             (Menu::Playback, "Previous song", 17, 4),
             (Menu::Now, "Like", 3, 0),
             (Menu::Options, "Settings…", 6, 2),
             (Menu::Size, "Larger", 10, 1),
-            (Menu::Pictures, "--Show", 13, 4),
+            (Menu::Pictures, "--Show", 14, 4),
             (Menu::Remove, "Remove repeated songs", 2, 0),
             (Menu::Sort, "Sort by title", 5, 0),
             (Menu::Misc, "Jump to a song…", 5, 0),
             (Menu::Song, "Play", 8, 2),
-            (Menu::Milkdrop, STAYS[0].1, 7, 1),
+            (Menu::Milkdrop, STAYS[0].1, 8, 1),
         ] {
             let names = names(menu, &known);
             assert_eq!(names[0], first);
@@ -1123,7 +1126,7 @@ mod tests {
             };
             assert_eq!(found, Some(act), "{name}");
         }
-        assert_eq!(count, 62);
+        assert_eq!(count, 65);
     }
 
     #[test]
@@ -1337,6 +1340,7 @@ mod tests {
             Act::Show(Pane::Equalizer),
             Act::Show(Pane::List),
             Act::Show(Pane::Milkdrop),
+            Act::Video,
             Act::CountDown,
             Act::Shade(Pane::Main),
         ];

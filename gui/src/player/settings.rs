@@ -119,6 +119,8 @@ pub struct Settings {
     /// MilkDrop has a window of its own now, and is not beside the others.
     #[serde(skip)]
     pub is_out: bool,
+    /// The videos of songs are where MilkDrop is, as long as it is there.
+    pub shows_video: bool,
     pub is_equalizer_on: bool,
     /// Uses the preset of each song.
     pub is_automatic: bool,
@@ -172,6 +174,7 @@ impl Default for Settings {
             has_milkdrop: false,
             panel: None,
             is_out: false,
+            shows_video: false,
             is_equalizer_on: true,
             is_automatic: false,
             sliders: Sliders::default(),
@@ -238,6 +241,7 @@ impl Settings {
         if !SIZES[1..].contains(&settings.larger) {
             settings.larger = USUAL;
         }
+        settings.shows_video &= settings.has_milkdrop;
         settings.volume = settings.volume.clamp(0, 100);
         settings.balance = settings.balance.clamp(-100, 100);
         settings.columns = settings.columns.clamp(0, MOST_COLUMNS);
@@ -827,6 +831,26 @@ mod tests {
             std::fs::write(&path, text).unwrap();
             let settings = Settings::load(&path);
             assert_eq!((settings.size, settings.larger), (size, larger), "{text}");
+        }
+    }
+
+    /// Someone can close it with its own window, which does not come back.
+    #[test]
+    fn a_video_needs_a_place() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("player.json");
+        for (has_milkdrop, shows_video, expected) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+        ] {
+            let settings = Settings {
+                has_milkdrop,
+                shows_video,
+                ..Settings::default()
+            };
+            settings.save(&path).unwrap();
+            assert_eq!(Settings::load(&path).shows_video, expected);
         }
     }
 

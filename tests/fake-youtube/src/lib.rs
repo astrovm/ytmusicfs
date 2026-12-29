@@ -539,6 +539,39 @@ pub fn queue(tracks: &[Track]) -> Value {
     json!({"contents": {"musicQueueRenderer": {"content": panel}}})
 }
 
+/// What the player of the website plays for a song that has a video, or the other way around. The
+/// parts say which milliseconds of both belong together. YouTube leaves out a zero.
+pub fn pair(ids: [&str; 2], kinds: [&str; 2], parts: &[(u64, u64)]) -> Value {
+    let [song, video] = [0, 1].map(|side| {
+        let mut item = in_queue((ids[side], "Title", "Artist", 61));
+        let kind = json!({"musicVideoType": format!("MUSIC_VIDEO_TYPE_{}", kinds[side])});
+        item["playlistPanelVideoRenderer"]["navigationEndpoint"] = json!({
+            "watchEndpoint": {"watchEndpointMusicSupportedConfigs": {
+                "watchEndpointMusicConfig": kind,
+            }},
+        });
+        item
+    });
+    let parts = parts.iter().map(|(first, second)| {
+        let mut part = json!({"durationMilliseconds": "1000"});
+        for (name, start) in [("primary", first), ("counterpart", second)] {
+            if *start > 0 {
+                part[format!("{name}VideoStartTimeMilliseconds")] = json!(start.to_string());
+            }
+        }
+        part
+    });
+    let parts: Vec<_> = parts.collect();
+    let mut queue = queue(&[("other", "Other", "Someone", 9)]);
+    let items = "/contents/musicQueueRenderer/content/playlistPanelRenderer/contents";
+    let items = queue.pointer_mut(items).unwrap().as_array_mut().unwrap();
+    items.push(json!({"playlistPanelVideoWrapperRenderer": {
+        "counterpart": [{"counterpartRenderer": video, "segmentMap": {"segment": parts}}],
+        "primaryRenderer": song,
+    }}));
+    queue
+}
+
 fn in_queue((id, title, names, seconds): Track) -> Value {
     let mut byline: Vec<_> = artists(names)
         .iter()
