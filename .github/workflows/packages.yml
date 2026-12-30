@@ -4,6 +4,11 @@ name: Packages
 
 on:
   workflow_call:
+    inputs:
+      mac:
+        description: Also build the apps for Macs
+        type: boolean
+        default: true
     secrets:
       # Without them, the app for Macs has no certificate.
       MACOS_SIGNING_P12:
@@ -96,6 +101,7 @@ jobs:
 
   mac:
     name: Package for Macs (${{ matrix.arch }})
+    if: inputs.mac
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
