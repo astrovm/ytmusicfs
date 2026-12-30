@@ -15,6 +15,32 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # It can take hours until GitHub has a free Mac. A pull request that only has a new version for
+  # Homebrew does not wait for one.
+  changes:
+    name: Look at the changed files
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      mac: ${{ steps.files.outputs.mac }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The merge commit and its first parent, which is main.
+          fetch-depth: 2
+      - name: Does it need a Mac?
+        id: files
+        # Named, bash also fails when git does.
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          mac=true
+          if [[ $EVENT == pull_request ]]; then
+            mac=$(git diff --name-only --no-renames HEAD^1 HEAD | scripts/needs-mac.sh)
+          fi
+          echo "mac=$mac" | tee -a "$GITHUB_OUTPUT"
+
   checks:
     runs-on: ubuntu-26.04
     timeout-minutes: 15
@@ -44,12 +70,16 @@ jobs:
           shellcheck packaging/AppRun scripts/*.sh scripts/tests/*.sh tests/fake-youtube/src/*.sh
           scripts/tests/mutants.sh
           scripts/mutants-post.test.sh
+          scripts/tests/needs-mac.sh
       - name: Tests
         run: cargo test --locked
 
   # Also builds both programs the way they are released.
   packages:
+    needs: changes
     uses: ./.github/workflows/packages.yml
+    with:
+      mac: ${{ needs.changes.outputs.mac == 'true' }}
 
   # Runs the tests of both programs.
   coverage:
@@ -85,6 +115,8 @@ jobs:
   # folder needs macOS 27, which only this runner has.
   mac:
     name: checks on a Mac
+    needs: changes
+    if: needs.changes.outputs.mac == 'true'
     runs-on: xcode-27
     timeout-minutes: 45
     steps:
@@ -113,6 +145,7 @@ jobs:
     # Always report a result, including when a prerequisite failed or was skipped.
     if: ${{ always() && github.event_name == 'pull_request' }}
     needs:
+      - changes
       - checks
       - packages
       - coverage
@@ -123,6 +156,13 @@ jobs:
     steps:
       - name: Require every PR validation job to pass
         # A job that found no runner is "abandoned", which is neither a failure nor cancelled.
+        # The checks on a Mac are only skipped when the change does not need them.
         env:
-          RESULTS: ${{ toJSON(needs.*.result) }}
-        run: jq --exit-status 'length > 0 and all(. == "success")' <<< "$RESULTS"
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq --exit-status '
+            (.changes.outputs.mac == "false") as $without_mac
+            | length > 0 and all(to_entries[];
+                .value.result == "success"
+                or ($without_mac and .key == "mac" and .value.result == "skipped"))
+          ' <<< "$NEEDS"
