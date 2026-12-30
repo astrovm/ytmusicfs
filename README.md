@@ -531,7 +531,7 @@ It uses [cargo-mutants](https://mutants.rs), set up in `.cargo/mutants.toml` and
 `scripts/mutants.sh`. Changes that no test can notice go into that file, each with the reason.
 
 `scripts/package.sh build` makes the programs, on Linux in a container. Then `archive`, `appimage` and `flatpak` pack them, or `mac` on a Mac.
-CI does that for every pull request, for both kinds of processor, and `scripts/tests/packages.sh` and `scripts/tests/mac-package.sh` try the results.
+CI does that for every pull request, for both kinds of processor, and `scripts/tests/packages.sh` and `scripts/tests/mac-package.sh` try the results. Only a new version for Homebrew skips the Macs, because it does not change the app.
 To release, set the version in `Cargo.toml`, `gui/Cargo.toml` and the metainfo file in `packaging/`, merge, and push a tag such as `v0.2.0`.
 
 </details>
