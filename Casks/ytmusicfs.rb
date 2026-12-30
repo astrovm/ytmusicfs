@@ -1,7 +1,7 @@
 cask "ytmusicfs" do
   arch arm: "aarch64", intel: "x86_64"
 
-  version "0.6.0"
+  version "0.6.1"
   sha256 arm:   "a9f78209857361c4776b51dd15ab5d919083b1bc118c0839f5c3f2b879d772e3",
          intel: "032753c405aa4862ee1edbafaafce5f3d32e10f6936631c3bb4d19848c3ac4f8"
 
